@@ -166,6 +166,83 @@ class PrometheusMetricsOutput:
             is not None
         )
 
+    def get_declared_type_families(self) -> List[str]:
+        """Get the metric family names declared on ``# TYPE`` lines.
+
+        A family can be declared with zero samples, so this answers "does the
+        exporter declare the family" independently of its data lines.
+
+        Returns:
+            List[str]: Family names in the order their ``# TYPE <name> <type>`` lines appear.
+        """
+        families = []
+        for line in self._lines:
+            if line.startswith("# TYPE "):
+                parts = line.split()
+                if len(parts) >= 3:
+                    families.append(parts[2])
+        return families
+
+    def get_label_sets_for_metric(self, metric_name: str) -> List[Dict[str, str]]:
+        """Get the label set of every sample of a metric family.
+
+        The name is matched against the sample name, which must be equal to it, so
+        ``ptp_offset`` does not match ``ptp_offset_from_master_ns``. A counter family
+        is declared without ``_total`` but its samples carry it, so pass the sample
+        name (``<family>_total``) to read a counter.
+
+        Args:
+            metric_name (str): Exact sample name.
+
+        Returns:
+            List[Dict[str, str]]: One label dictionary per sample line; an empty
+            dictionary for a sample without a label block.
+        """
+        label_sets = []
+        for line in self._lines:
+            if self._is_data_line(line) and re.split(r"[{\s]", line.strip(), maxsplit=1)[0] == metric_name:
+                label_sets.append(self._parse_sample_labels(line))
+        return label_sets
+
+    def get_help_line_count(self) -> int:
+        """Count the ``# HELP`` lines.
+
+        Returns:
+            int: Number of ``# HELP`` lines.
+        """
+        return sum(1 for line in self._lines if line.startswith("# HELP"))
+
+    def get_type_line_count(self) -> int:
+        """Count the ``# TYPE`` lines.
+
+        Returns:
+            int: Number of ``# TYPE`` lines.
+        """
+        return sum(1 for line in self._lines if line.startswith("# TYPE"))
+
+    def ends_with_eof_marker(self) -> bool:
+        """Check if the last non-empty line is the OpenMetrics ``# EOF`` terminator.
+
+        Returns:
+            bool: True if the document ends with ``# EOF``.
+        """
+        non_empty_lines = [line.strip() for line in self._lines if line.strip()]
+        return bool(non_empty_lines) and non_empty_lines[-1] == "# EOF"
+
+    def _parse_sample_labels(self, line: str) -> Dict[str, str]:
+        """Parse the label block of a sample line into a dictionary.
+
+        Args:
+            line (str): A Prometheus sample line (e.g. 'name{key="value"} 1').
+
+        Returns:
+            Dict[str, str]: Label key to value; empty when the line has no label block.
+        """
+        match = re.search(r"\{(.*)\}", line)
+        if not match:
+            return {}
+        return dict(re.findall(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"', match.group(1)))
+
     def _is_data_line(self, line: str) -> bool:
         """Check if a line is a data line (not a comment or empty).
 

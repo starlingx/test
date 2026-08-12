@@ -105,6 +105,10 @@ class AppConfig:
         if "ptp_notification_app_name" in app_dict:
             self.ptp_notification_app_name = app_dict["ptp_notification_app_name"]
 
+        self.ptp_metrics_exporter_app_name = "ptp-metrics-exporter"
+        if "ptp_metrics_exporter_app_name" in app_dict:
+            self.ptp_metrics_exporter_app_name = app_dict["ptp_metrics_exporter_app_name"]
+
         self.cert_manager_name = "cert-manager"
         if "cert_manager_name" in app_dict:
             self.cert_manager_name = app_dict["cert_manager_name"]
@@ -369,6 +373,16 @@ class AppConfig:
 
         """
         return self.ptp_notification_app_name
+
+    def get_ptp_metrics_exporter_app_name(self) -> str:
+        """
+        Getter for ptp metrics exporter app name
+
+        Returns:
+            str: the ptp metrics exporter app name
+
+        """
+        return self.ptp_metrics_exporter_app_name
 
     def get_cert_manager_name(self) -> str:
         """
