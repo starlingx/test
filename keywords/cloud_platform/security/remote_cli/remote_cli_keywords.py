@@ -1,4 +1,5 @@
 import os
+import shlex
 import shutil
 import subprocess
 import threading
@@ -6,6 +7,7 @@ import time
 
 import paramiko
 
+from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.resources.resource_finder import get_stx_resource_path
 from framework.ssh.ssh_connection import SSHConnection
@@ -14,6 +16,7 @@ from framework.web.webdriver_core import WebDriverCore
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.security.keycloak.objects.keycloak_kubectl_result_object import KubectlResultObject
 from keywords.cloud_platform.security.remote_cli.object.remote_cli_tarball_info_output import RemoteCliTarballInfoOutput
+from keywords.cloud_platform.system.show.system_show_keywords import SystemShowKeywords
 from keywords.files.file_keywords import FileKeywords
 from keywords.files.yaml_keywords import YamlKeywords
 from keywords.k8s.clusterrolebinding.kubectl_create_clusterrolebinding_keywords import KubectlCreateClusterRoleBindingKeywords
@@ -42,6 +45,7 @@ class RemoteCliKeywords(BaseKeyword):
     SERVICE_ACCOUNT_NAMESPACE = "kube-system"
     TEMP_KUBECONFIG_NAME = "temp-kubeconfig"
     ADMIN_LOGIN_YAML = "admin-login.yaml"
+    CA_CERT_NAME = "root-ca-secret.crt"
 
     def __init__(self, ssh_connection: SSHConnection):
         """Constructor.
@@ -56,6 +60,9 @@ class RemoteCliKeywords(BaseKeyword):
         self.kubectl_token = KubectlCreateTokenKeywords(ssh_connection)
         self.kubectl_crb = KubectlCreateClusterRoleBindingKeywords(ssh_connection)
         self.kubectl_delete_sa = KubectlDeleteServiceAccountKeywords(ssh_connection)
+        # Set by setup() once the ServiceAccount and ClusterRoleBinding may exist, so teardown()
+        # only deletes them when setup got that far.
+        self.admin_login_applied = False
 
     def setup(self, oam_ip: str, build_server_user: str, build_server_password: str, install_dir: str, working_dir: str, docker_image: str, tarball_remote_path: str = "", build_server_ip: str = "") -> None:
         """Set up the remote CLI container on the test machine.
@@ -118,6 +125,10 @@ class RemoteCliKeywords(BaseKeyword):
         get_logger().log_info("Step 3: Resolve docker image from docker_image_version.sh")
         if not docker_image:
             docker_image = self.resolve_docker_image(install_dir)
+        else:
+            # No need to edit docker_image_version.sh: configure_client.sh -p (step 8) writes this
+            # image into remote_client_platform.sh after it sources docker_image_version.sh.
+            get_logger().log_info(f"Using configured docker image: {docker_image}")
 
         get_logger().log_info("Step 4: Create ServiceAccount and ClusterRoleBinding on controller")
         template = get_stx_resource_path("resources/cloud_platform/security/remote_cli/admin-login.yaml")
@@ -126,6 +137,8 @@ class RemoteCliKeywords(BaseKeyword):
             "service_account_namespace": self.SERVICE_ACCOUNT_NAMESPACE,
         }
         self.yaml_keywords.generate_yaml_file_from_template(template, replacement_dict, self.ADMIN_LOGIN_YAML, "/tmp", copy_to_remote=True)
+        # Set before applying: a failed apply can still leave the ServiceAccount created.
+        self.admin_login_applied = True
         self.kubectl_file_apply.apply_resource_from_yaml(f"/tmp/{self.ADMIN_LOGIN_YAML}")
 
         get_logger().log_info("Step 5: Generate temp-kubeconfig with token")
@@ -151,16 +164,14 @@ class RemoteCliKeywords(BaseKeyword):
         validate_equals(os.path.isfile(local_kubeconfig), True, f"temp-kubeconfig should be downloaded to '{local_kubeconfig}'")
 
         get_logger().log_info("Step 7: Extract system-local-ca certificate from controller")
-        self.ssh_connection.send(export_k8s_config("kubectl get secret system-local-ca -n cert-manager -o jsonpath='{.data.ca\\.crt}' | base64 -d > root-ca-secret.crt"))
+        self.ssh_connection.send(export_k8s_config(f"kubectl get secret system-local-ca -n cert-manager -o jsonpath='{{.data.ca\\.crt}}' | base64 -d > {self.CA_CERT_NAME}"))
         self.validate_success_return_code(self.ssh_connection)
 
         get_logger().log_info("Step 8: Run configure_client.sh on test machine")
         openrc_file = os.path.join(install_dir, "admin-openrc.sh")
         if not os.path.isfile(openrc_file):
-            floating_ip = oam_ip.strip("[]")
-            openrc_content = f"export OS_AUTH_URL=http://{floating_ip}:5000/v3\n" "export OS_PROJECT_NAME=admin\n" "export OS_USER_DOMAIN_NAME=Default\n" "export OS_PROJECT_DOMAIN_NAME=Default\n" "export OS_USERNAME=admin\n" f"export OS_PASSWORD={self.ssh_connection.password}\n" "export OS_INTERFACE=internalURL\n" "export OS_IDENTITY_API_VERSION=3\n"
             with open(openrc_file, "w") as f:
-                f.write(openrc_content)
+                f.write(self._build_admin_openrc(oam_ip))
         os.chmod(configure_client_script, 0o755)
         cfg_result = subprocess.run(
             [configure_client_script, "-k", local_kubeconfig, "-w", working_dir, "-p", docker_image],
@@ -172,14 +183,14 @@ class RemoteCliKeywords(BaseKeyword):
         validate_equals(cfg_result.returncode, 0, f"configure_client.sh should succeed: {cfg_result.stdout} {cfg_result.stderr}")
 
         get_logger().log_info("Step 9: Copy CA cert to working_dir and append OS_CACERT to admin-openrc.sh")
-        ca_cert_dest = os.path.join(working_dir, "root-ca-secret.crt")
-        self.file_keywords.download_file("root-ca-secret.crt", ca_cert_dest)
+        ca_cert_dest = os.path.join(working_dir, self.CA_CERT_NAME)
+        self.file_keywords.download_file(self.CA_CERT_NAME, ca_cert_dest)
         validate_equals(os.path.isfile(ca_cert_dest), True, f"CA cert should be downloaded to '{ca_cert_dest}'")
         with open(openrc_file) as f:
             existing = f.read()
         if "OS_CACERT" not in existing:
             with open(openrc_file, "a") as f:
-                f.write("\nexport OS_CACERT=root-ca-secret.crt\n")
+                f.write(f"\nexport OS_CACERT={self.CA_CERT_NAME}\n")
 
         get_logger().log_info("Step 10: Create .helm and .cache directories in working_dir")
         subprocess.run(["mkdir", "-p", os.path.join(working_dir, ".helm"), os.path.join(working_dir, ".cache")], capture_output=True, text=True)
@@ -188,6 +199,39 @@ class RemoteCliKeywords(BaseKeyword):
         pull_result = subprocess.run(["docker", "pull", docker_image], capture_output=True, text=True, timeout=300)
         validate_equals(pull_result.returncode, 0, f"Docker image pull should succeed: {pull_result.stderr}")
         get_logger().log_info("Remote CLI setup complete")
+
+    def _build_admin_openrc(self, oam_ip: str) -> str:
+        """Build the admin-openrc.sh content for the remote CLI container.
+
+        The remote CLI runs outside the cluster, so it can only reach the public
+        Keystone endpoint on the OAM network; the admin and internal endpoints are
+        on the management network. The protocol follows the system's https_enabled
+        setting, and the region comes from 'system show', which is the region the
+        platform openrc uses.
+
+        Args:
+            oam_ip (str): OAM floating IP of the controller (bracket-wrapped for IPv6).
+
+        Returns:
+            str: Content to write to admin-openrc.sh.
+        """
+        system_show = SystemShowKeywords(self.ssh_connection).system_show().get_system_show_object()
+        protocol = "https" if str(system_show.get_https_enabled()).lower() == "true" else "http"
+        floating_ip = oam_ip.strip("[]")
+        openrc_lines = [
+            f"export OS_AUTH_URL={protocol}://{floating_ip}:5000/v3",
+            "export OS_PROJECT_NAME=admin",
+            "export OS_USER_DOMAIN_NAME=Default",
+            "export OS_PROJECT_DOMAIN_NAME=Default",
+            "export OS_USERNAME=admin",
+            f"export OS_PASSWORD={self.ssh_connection.password}",
+            "export OS_INTERFACE=public",
+            "export OS_IDENTITY_API_VERSION=3",
+        ]
+        region_name = system_show.get_region_name()
+        if region_name:
+            openrc_lines.append(f"export OS_REGION_NAME={region_name}")
+        return "\n".join(openrc_lines) + "\n"
 
     def run_kubectl_in_container_with_browser_login(self, install_dir: str, working_dir: str, kubectl_cmd: str, container_kubeconfig_path: str, username: str, password: str, totp_secret: str = None, url_timeout: int = 60, completion_timeout: int = 60) -> KubectlResultObject:
         """Run kubectl inside the remote CLI container and authenticate via Keycloak browser login.
@@ -348,7 +392,7 @@ class RemoteCliKeywords(BaseKeyword):
         get_logger().log_info(f"Connecting to build server {host} via paramiko")
         ssh_client = paramiko.SSHClient()
         ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        ssh_client.connect(host, username=username, password=password, timeout=30)
+        ssh_client.connect(host, username=username, password=password, timeout=30, look_for_keys=False, allow_agent=False)
 
         remote_dir = os.path.dirname(remote_glob_path)
         pattern = os.path.basename(remote_glob_path)
@@ -403,3 +447,150 @@ class RemoteCliKeywords(BaseKeyword):
             capture_output=True,
             text=True,
         )
+
+    def run_command_in_container(self, install_dir: str, command: str, timeout: int = 300) -> list[str]:
+        """Run a command inside the remote CLI container and fail if it does not succeed.
+
+        Sources remote_client_platform.sh (which sets the openrc, docker image, working
+        directory and kubeconfig) and then runs client_wrapper.sh with the command, the
+        same way an operator uses the remote CLI. The working directory mounted as /wd
+        comes from remote_client_platform.sh, as configured by setup().
+
+        Works for any command the remote CLI supports, for example:
+        - software list/show/deploy (USM commands)
+        - system host-list/show (platform commands)
+        - openstack server list (OpenStack commands)
+        - kubectl get pods (Kubernetes commands)
+
+        Use run_command_in_container_with_error() for commands that are expected to fail.
+
+        Args:
+            install_dir (str): Directory containing client_wrapper.sh, remote_client_platform.sh,
+                and admin-openrc.sh (generated by configure_client.sh).
+            command (str): The command to run (e.g., "software list", "system host-list"). It is
+                split into arguments like a shell would, but shell operators such as pipes are not
+                interpreted.
+            timeout (int): Maximum seconds to wait for command completion. Defaults to 300.
+
+        Returns:
+            list[str]: Command output lines (stdout).
+        """
+        return_code, output_lines, stderr = self._run_in_container(install_dir, command, timeout)
+        validate_equals(return_code, 0, f"Remote CLI command '{command}' should succeed. stderr: {stderr}")
+        return output_lines
+
+    def run_command_in_container_with_error(self, install_dir: str, command: str, timeout: int = 300) -> list[str]:
+        """Run a command inside the remote CLI container without checking its exit code.
+
+        For negative tests where the command is expected to fail. See
+        run_command_in_container() for how the command is run.
+
+        Args:
+            install_dir (str): Directory containing client_wrapper.sh and remote_client_platform.sh.
+            command (str): The command to run.
+            timeout (int): Maximum seconds to wait for command completion. Defaults to 300.
+
+        Returns:
+            list[str]: Output lines, stdout followed by stderr, so the error message can be checked.
+        """
+        _, output_lines, stderr = self._run_in_container(install_dir, command, timeout)
+        return output_lines + stderr.splitlines()
+
+    def _run_in_container(self, install_dir: str, command: str, timeout: int) -> tuple[int, list[str], str]:
+        """Run a command inside the remote CLI container.
+
+        Args:
+            install_dir (str): Directory containing client_wrapper.sh and remote_client_platform.sh.
+            command (str): The command to run.
+            timeout (int): Maximum seconds to wait for command completion.
+
+        Returns:
+            tuple[int, list[str], str]: Exit code, stdout lines, and stderr.
+
+        Raises:
+            KeywordException: If the command does not finish within the timeout.
+        """
+        get_logger().log_info(f"Running command in remote CLI container: {command}")
+
+        # Quote every argument: the command line goes through 'bash -c', and client_wrapper.sh
+        # re-quotes each argument it receives, so the arguments reach the container unchanged.
+        quoted_command = " ".join(shlex.quote(arg) for arg in shlex.split(command))
+        platform_script = shlex.quote(os.path.join(install_dir, "remote_client_platform.sh"))
+        wrapper_script = shlex.quote(os.path.join(install_dir, "client_wrapper.sh"))
+        shell_cmd = f"source {platform_script} && bash {wrapper_script} {quoted_command}"
+
+        try:
+            result = subprocess.run(
+                ["bash", "-c", shell_cmd],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=install_dir,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise KeywordException(f"Remote CLI command '{command}' did not finish within {timeout} seconds") from e
+
+        if result.returncode != 0:
+            get_logger().log_warning(f"Remote CLI command '{command}' returned exit code {result.returncode}. stderr: {result.stderr}")
+        return result.returncode, result.stdout.splitlines(), result.stderr
+
+    def teardown(self, install_dir: str = "", working_dir: str = "") -> None:
+        """Remove what setup() created on the controller and on the test machine.
+
+        Deletes the ServiceAccount and ClusterRoleBinding if setup() got far enough to
+        create them, removes the files setup() left on the controller (temp-kubeconfig,
+        the CA certificate and /tmp/admin-login.yaml), and removes the local install and
+        working directories when they are given. Meant to be registered with
+        request.addfinalizer() right after creating this object.
+
+        Every step runs even if an earlier one fails, so one failure does not leave the
+        rest behind. The failures are then raised together, so a failed cleanup fails the
+        caller instead of only being logged.
+
+        Args:
+            install_dir (str): Local directory where the tarball was extracted. Removed if provided.
+            working_dir (str): Local working directory. Removed if provided.
+
+        Raises:
+            KeywordException: If one or more cleanup steps failed.
+        """
+        get_logger().log_info("Tearing down remote CLI environment")
+
+        cleanup_steps = []
+        if self.admin_login_applied:
+            cleanup_steps.append(("delete ClusterRoleBinding", self.kubectl_crb.delete_clusterrolebinding, (self.SERVICE_ACCOUNT_NAME,)))
+            cleanup_steps.append(("delete ServiceAccount", self.kubectl_delete_sa.delete_serviceaccount, (self.SERVICE_ACCOUNT_NAME, self.SERVICE_ACCOUNT_NAMESPACE)))
+        for controller_file in (self.TEMP_KUBECONFIG_NAME, self.CA_CERT_NAME, f"/tmp/{self.ADMIN_LOGIN_YAML}"):
+            cleanup_steps.append((f"remove {controller_file} from the controller", self._delete_controller_file, (controller_file,)))
+
+        failures = []
+        for description, cleanup_function, args in cleanup_steps:
+            # Catching Exception is deliberate: the validate_* helpers raise plain Exception or
+            # AssertionError, and SSH errors come in several types, so a narrower except would let
+            # one failure skip the remaining steps. The failure is not swallowed: it is raised below.
+            try:
+                cleanup_function(*args)
+            except Exception as e:
+                get_logger().log_error(f"Remote CLI teardown: failed to {description}: {e}")
+                failures.append(f"{description}: {e}")
+
+        for local_dir in (install_dir, working_dir):
+            if local_dir and os.path.isdir(local_dir):
+                shutil.rmtree(local_dir, ignore_errors=True)
+                get_logger().log_info(f"Removed local directory: {local_dir}")
+
+        if failures:
+            raise KeywordException(f"Remote CLI teardown failed: {'; '.join(failures)}")
+        self.admin_login_applied = False
+        get_logger().log_info("Remote CLI teardown complete")
+
+    def _delete_controller_file(self, file_path: str) -> None:
+        """Delete a file on the controller if it exists, and check that it is gone.
+
+        Args:
+            file_path (str): Path on the controller, absolute or relative to the home directory.
+        """
+        if not self.file_keywords.file_exists(file_path):
+            return
+        self.file_keywords.delete_file(file_path)
+        validate_equals(self.file_keywords.file_exists(file_path), False, f"{file_path} should be removed from the controller")
