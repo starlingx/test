@@ -36,6 +36,7 @@ from keywords.k8s.rollout.kubectl_rollout_restart_keywords import KubectlRollout
 from keywords.k8s.secret.kubectl_create_secret_keywords import KubectlCreateSecretsKeywords
 from keywords.k8s.secret.kubectl_delete_secret_keywords import KubectlDeleteSecretsKeywords
 from keywords.k8s.secret.kubectl_get_secret_keywords import KubectlGetSecretsKeywords
+from keywords.k8s.service.kubectl_delete_service_keywords import KubectlDeleteServiceKeywords
 from keywords.k8s.service.kubectl_get_service_keywords import KubectlGetServiceKeywords
 from keywords.k8s.vm.kubectl_datavolume_keywords import KubectlDatavolumeKeywords
 from keywords.k8s.vm.kubectl_delete_vm_keywords import KubectlDeleteVmKeywords
@@ -2811,3 +2812,94 @@ def test_setup_remote_management_of_vms(request: FixtureRequest):
         timeout=180,
         polling_sleep_time=10,
     )
+
+
+@mark.p3
+def test_launch_vm_windows(request: FixtureRequest):
+    """Launch a Windows Server 2019 VM via CDI upload and verify it is reachable.
+
+    Uploads a Windows Server 2019 image into a DataVolume via the CDI Upload Proxy,
+    launches the VM, exposes RDP (3389) via a NodePort service, and verifies the VM
+    reaches Running with a console accessible.
+
+    The Windows image (winserv2019.qcow2.tar.gz) location is provided via the
+    kubevirt_image_server* app config; CDI image-upload consumes the .tar.gz directly.
+
+    Args:
+        request (FixtureRequest): Pytest fixture request for teardown registration.
+
+    Preconditions:
+        - The KubeVirt image server, its credentials and the Windows image path are set in the
+          app config (kubevirt_image_server, kubevirt_image_server_username,
+          kubevirt_image_server_password, kubevirt_winserv_image_path)
+
+    Setup:
+        - Cleanup and set up the kubevirt environment
+
+    Test Steps:
+        1. Upload the winserv2019 VM manifest and render the winserv2019-disk DataVolume
+           manifest to the controller
+        2. Create the winserv2019-disk DataVolume (upload target)
+        3. Copy the Windows image from the configured image server
+        4. Upload the Windows image into the DataVolume via CDI
+        5. Delete the local copy of the image to free disk space
+        6. Ensure the registry pull secret is available in the cdi namespace
+        7. Apply the winserv2019 VirtualMachine manifest
+        8. Expose the VM RDP port (3389) via a NodePort service
+        9. Verify the VM and VMI reach Running and the VM console is accessible
+
+    Teardown (one finalizer each, so a failed delete does not skip the rest):
+        - Delete the winserv2019 VM
+        - Delete its RDP service
+        - Delete the winserv2019-disk DataVolume
+        - Delete the remote VM directory
+        - Clean up the kubevirt environment (VMs, kubevirt-app, registry pull secret, virtctl)
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+
+    vm_name = WINDOWS_VM_NAME
+    vm_disk_name = WINDOWS_VM_DISK_NAME
+    rdp_service_name = f"{vm_name}-rdp"
+
+    get_logger().log_setup_step("Cleanup kubevirt environment")
+    cleanup_kubevirt_environment(ssh_connection)
+
+    # One finalizer per resource: pytest runs finalizers in LIFO order and runs each one
+    # even if an earlier one raised, so a failed delete (e.g. "no resource type" when setup
+    # failed before KubeVirt/CDI were installed) cannot skip the others. They are registered
+    # in reverse of the order they run: VM, RDP service, DataVolume, remote VM directory,
+    # then the kubevirt environment.
+    def teardown_kubevirt_environment():
+        get_logger().log_teardown_step("Cleaning up kubevirt environment")
+        cleanup_kubevirt_environment(LabConnectionKeywords().get_active_controller_ssh())
+
+    request.addfinalizer(teardown_kubevirt_environment)
+
+    def teardown_remote_vm_dir():
+        get_logger().log_teardown_step("Cleaning up remote VM directory")
+        FileKeywords(LabConnectionKeywords().get_active_controller_ssh()).delete_directory(KUBEVIRT_VM_DIR)
+
+    request.addfinalizer(teardown_remote_vm_dir)
+
+    def teardown_datavolume():
+        get_logger().log_teardown_step(f"Deleting DataVolume {vm_disk_name}")
+        KubectlDatavolumeKeywords(LabConnectionKeywords().get_active_controller_ssh()).delete_datavolume(vm_disk_name, namespace=CDI_NAMESPACE)
+
+    request.addfinalizer(teardown_datavolume)
+
+    def teardown_rdp_service():
+        get_logger().log_teardown_step(f"Deleting RDP service {rdp_service_name}")
+        KubectlDeleteServiceKeywords(LabConnectionKeywords().get_active_controller_ssh()).delete_service(rdp_service_name, namespace=CDI_NAMESPACE, ignore_not_found=True)
+
+    request.addfinalizer(teardown_rdp_service)
+
+    def teardown_vm():
+        get_logger().log_teardown_step(f"Deleting VM {vm_name}")
+        KubectlDeleteVmKeywords(LabConnectionKeywords().get_active_controller_ssh()).delete_vm(vm_name, namespace=CDI_NAMESPACE, ignore_not_found=True)
+
+    request.addfinalizer(teardown_vm)
+
+    get_logger().log_setup_step("Setting up kubevirt environment")
+    setup_kubevirt_environment(ssh_connection)
+
+    launch_windows_vm(ssh_connection)
