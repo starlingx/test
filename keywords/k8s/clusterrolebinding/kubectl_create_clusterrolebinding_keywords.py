@@ -82,3 +82,20 @@ class KubectlCreateClusterRoleBindingKeywords(K8sBaseKeyword):
         cmd = f"kubectl delete clusterrolebinding {binding_name} --ignore-not-found"
         self.ssh_connection.send(self.k8s_config.export(cmd))
         get_logger().log_info(f"Best-effort cleanup of ClusterRoleBinding '{binding_name}' attempted.")
+
+    def clusterrolebinding_exists(self, binding_name: str) -> bool:
+        """Return True when a cluster role binding with the given name exists.
+
+        Args:
+            binding_name (str): Name of the cluster role binding to check.
+
+        Returns:
+            bool: True if the cluster role binding exists, otherwise False.
+        """
+        cmd = f"kubectl get clusterrolebinding {binding_name} -o jsonpath='{{.metadata.name}}' --ignore-not-found"
+        output = self.ssh_connection.send(self.k8s_config.export(cmd))
+        self.validate_success_return_code(self.ssh_connection)
+        # Exact match on a whole output line, so a longer name (e.g. '<name>-2') or an echoed
+        # command line containing the name is not mistaken for the binding.
+        lines = output if isinstance(output, list) else str(output).splitlines()
+        return any(line.strip() == binding_name for line in lines)

@@ -12,6 +12,7 @@ from keywords.cloud_platform.system.application.system_application_apply_keyword
 from keywords.cloud_platform.system.application.system_application_list_keywords import SystemApplicationListKeywords
 from keywords.cloud_platform.system.application.system_application_remove_keywords import SystemApplicationRemoveKeywords
 from keywords.cloud_platform.system.application.system_application_upload_keywords import SystemApplicationUploadKeywords
+from keywords.cloud_platform.system.host.system_host_label_keywords import SystemHostLabelKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_lock_keywords import SystemHostLockKeywords
 from keywords.cloud_platform.system.host.system_host_reboot_keywords import SystemHostRebootKeywords
@@ -20,15 +21,18 @@ from keywords.cloud_platform.virtctl.virtctl_keywords import VirtctlKeywords
 from keywords.files.file_keywords import FileKeywords
 from keywords.files.yaml_keywords import YamlKeywords
 from keywords.k8s.cat.cat_cpu_manager_state_keywords import CatCpuManagerStateKeywords
+from keywords.k8s.clusterrolebinding.kubectl_create_clusterrolebinding_keywords import KubectlCreateClusterRoleBindingKeywords
 from keywords.k8s.crd.kubectl_wait_crd_keywords import KubectlWaitCrdKeywords
 from keywords.k8s.files.kubectl_file_apply_keywords import KubectlFileApplyKeywords
 from keywords.k8s.files.kubectl_file_delete_keywords import KubectlFileDeleteKeywords
 from keywords.k8s.helm.kubectl_get_helm_keywords import KubectlGetHelmKeywords
 from keywords.k8s.node.kubectl_label_node_keywords import KubectlLabelNodeKeywords
 from keywords.k8s.node.kubectl_node_taint_keywords import KubectlNodeTaintKeywords
+from keywords.k8s.node.kubectl_nodes_keywords import KubectlNodesKeywords
 from keywords.k8s.patch.kubectl_apply_patch_keywords import KubectlApplyPatchKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 from keywords.k8s.pods.kubectl_wait_pod_keywords import KubectlWaitPodKeywords
+from keywords.k8s.rollout.kubectl_rollout_restart_keywords import KubectlRolloutRestartKeywords
 from keywords.k8s.secret.kubectl_create_secret_keywords import KubectlCreateSecretsKeywords
 from keywords.k8s.secret.kubectl_delete_secret_keywords import KubectlDeleteSecretsKeywords
 from keywords.k8s.secret.kubectl_get_secret_keywords import KubectlGetSecretsKeywords
@@ -334,6 +338,176 @@ def ensure_cpumanager_enabled(ssh_connection: SSHConnection) -> None:
         validation_description="At least one node should have cpumanager=true label",
         timeout=30,
         polling_sleep_time=5,
+    )
+
+
+def register_unlock_host_finalizer(request: FixtureRequest, host_name: str) -> None:
+    """Register a finalizer that unlocks a host if a lock/unlock step leaves it locked.
+
+    A lock -> label-assign -> unlock sequence leaves the host locked when the assign (or the
+    unlock) fails part-way, and nothing else recovers it; on AIO-SX that takes the whole platform
+    out. Register this BEFORE locking the host so the recovery still runs when the step raises.
+    The finalizer is a no-op when the host is already unlocked, and it opens a fresh connection to
+    whichever controller is active because a swact may have moved the active role since the host
+    was locked.
+
+    Args:
+        request (FixtureRequest): Pytest request object for registering teardown.
+        host_name (str): Name of the host that is about to be locked.
+    """
+
+    def recover_locked_host():
+        get_logger().log_teardown_step(f"Ensuring host {host_name} is unlocked")
+        SystemHostLockKeywords(LabConnectionKeywords().get_active_controller_ssh()).ensure_host_unlocked(host_name)
+
+    request.addfinalizer(recover_locked_host)
+
+
+def ensure_kubevirt_cpumanager_enabled(ssh_connection: SSHConnection, request: FixtureRequest) -> None:
+    """Ensure the KubeVirt CPU Manager is enabled on a worker node (static-policy flow).
+
+    Stronger variant of ensure_cpumanager_enabled for labs where the KubeVirt-managed
+    ``kubevirt.io/cpumanager: "true"`` label (required by a VM with
+    ``dedicatedCpuPlacement: true``) is only set by virt-handler once the host kubelet
+    runs the ``static`` CPU Manager policy. On this platform that static policy is a host
+    configuration enabled via the ``kube-cpu-mgr-policy=static`` platform label, which
+    requires a host lock/unlock to take effect.
+
+    This function:
+        1. Returns early if a node already reports ``kubevirt.io/cpumanager=true``.
+        2. Picks one worker. A worker whose ``kube-cpu-mgr-policy`` is already ``static`` is
+           reused without a lock/unlock; otherwise one worker is locked, assigned
+           ``kube-cpu-mgr-policy=static``, and unlocked. A worker that is not the active
+           controller is preferred (the standby controller on AIO-DX), because the platform
+           refuses to lock the active controller. Only one node is changed: the caller runs a
+           single VM with dedicated CPUs, so one node is enough.
+        3. Waits for the kubelet static policy to be active on that worker.
+        4. If the label is not set yet, re-applies the KubeVirt feature gates (virt-handler
+           only reports ``kubevirt.io/cpumanager=true`` while the ``CPUManager`` gate is set,
+           and the gates were found reset to kubevirt-app's defaults after they had been
+           applied), nudges virt-handler (rollout restart), and waits for virt-handler itself
+           to set the label. The label is never applied by hand, so a virt-handler detection
+           problem fails the test.
+
+    Note:
+        On AIO-SX the only controller is also the worker; locking it is disruptive and
+        drops SSH, so the connection is re-established after unlock.
+
+        When this function assigns ``kube-cpu-mgr-policy=static`` itself, it registers a
+        finalizer that removes the label again (another lock/unlock of that worker), so the
+        lab is left as it was found. A worker that already had the static policy is reused
+        and left untouched.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to active controller.
+        request (FixtureRequest): Pytest request object for registering the teardown that
+            removes the label this function assigned and unlocks any host left locked if a
+            lock/label/unlock step fails.
+
+    Raises:
+        TimeoutError: If ``kubevirt.io/cpumanager=true`` is not set within the timeout.
+    """
+    label_keywords = KubectlLabelNodeKeywords(ssh_connection)
+
+    def has_kubevirt_cpumanager_nodes() -> bool:
+        """Return True when a node carries kubevirt.io/cpumanager=true."""
+        nodes = label_keywords.get_node_names_by_label("kubevirt.io/cpumanager", "true")
+        if nodes:
+            get_logger().log_info(f"Nodes with kubevirt.io/cpumanager=true: {nodes}")
+        return bool(nodes)
+
+    # Fast path: KubeVirt CPU Manager already enabled on some node.
+    if has_kubevirt_cpumanager_nodes():
+        get_logger().log_info("KubeVirt CPU Manager already enabled (kubevirt.io/cpumanager=true present)")
+        return
+
+    # Only one node is needed: the caller runs a single VM with dedicated CPUs. Reuse a worker whose
+    # kube-cpu-mgr-policy is already static; otherwise enable it on just one worker, so a lab with
+    # many workers is not locked and unlocked host by host.
+    host_list = SystemHostListKeywords(ssh_connection)
+    worker_names = [worker.get_host_name() for worker in host_list.get_workers()]
+    validate_equals(bool(worker_names), True, "The system should have at least one host with the worker subfunction")
+    static_workers = []
+    for worker_name in worker_names:
+        policy = SystemHostLabelKeywords(ssh_connection).get_system_host_label_list(worker_name).get_label_value("kube-cpu-mgr-policy")
+        get_logger().log_info(f"{worker_name} kube-cpu-mgr-policy label = {policy}")
+        if policy == "static":
+            static_workers.append(worker_name)
+
+    if static_workers:
+        target_worker = static_workers[0]
+        get_logger().log_info(f"{target_worker} already has kube-cpu-mgr-policy=static; no lock/unlock needed")
+    else:
+        # get_workers() returns every host with the worker subfunction, which on AIO-DX includes the
+        # active controller, and the platform refuses to lock the active controller. Prefer a worker
+        # that is not active (the standby controller on AIO-DX). On AIO-SX the only controller is
+        # also the only worker and is locked directly.
+        active_controller = host_list.get_active_controller().get_host_name()
+        candidate_workers = [name for name in worker_names if name != active_controller] or worker_names
+        target_worker = candidate_workers[0]
+        get_logger().log_info(f"Enabling static CPU Manager policy on {target_worker} (lock/unlock required)")
+        # Register the recovery before locking so a failed label assign cannot leave the host locked.
+        register_unlock_host_finalizer(request, target_worker)
+
+        # Remove the label again in teardown so the test leaves the lab as it found it. Registered
+        # after the unlock recovery, so it runs first (pytest runs finalizers in LIFO order) and the
+        # recovery still unlocks the host if this removal fails part-way. A fresh connection is
+        # used because the lock/unlock below may drop the current one.
+        def restore_cpu_manager_policy() -> None:
+            get_logger().log_teardown_step(f"Removing kube-cpu-mgr-policy from {target_worker} (lock/unlock)")
+            SystemHostLabelKeywords(LabConnectionKeywords().get_active_controller_ssh()).lock_host_remove_labels_and_unlock(target_worker, ["kube-cpu-mgr-policy"])
+
+        request.addfinalizer(restore_cpu_manager_policy)
+        SystemHostLabelKeywords(ssh_connection).lock_host_assign_labels_and_unlock(target_worker, ["kube-cpu-mgr-policy=static"])
+
+    # Locking/unlocking the active controller (AIO-SX) drops SSH; re-establish it.
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    label_keywords = KubectlLabelNodeKeywords(ssh_connection)
+
+    # The lock/unlock reboots the controller, which clears the virtctl symlink in
+    # /home/sysadmin/bin (virtctl is not on the default PATH after a reboot). Re-establish
+    # it so later steps (e.g. 'virtctl console') can run.
+    setup_virtctl(ssh_connection)
+
+    # Wait for the kubelet static CPU Manager policy to be active on the chosen worker.
+    get_logger().log_info(f"Waiting for kubelet static CPU Manager policy to be active on {target_worker}")
+    worker_ssh = LabConnectionKeywords().get_ssh_for_hostname(target_worker)
+
+    def is_static_policy_active() -> bool:
+        """Return True when the chosen worker's kubelet CPU Manager policy is 'static'."""
+        cpu_manager_state = CatCpuManagerStateKeywords(worker_ssh).get_cpu_manager_state().get_cpu_manager_state_object()
+        is_static = cpu_manager_state.get_policy_name() == "static"
+        get_logger().log_info(f"Node {target_worker} CPU Manager static policy active: {is_static}")
+        return is_static
+
+    validate_equals_with_retry(
+        function_to_execute=is_static_policy_active,
+        expected_value=True,
+        validation_description=f"Node {target_worker} kubelet CPU Manager policy should be 'static'",
+        timeout=300,
+        polling_sleep_time=10,
+    )
+
+    # Nudge virt-handler to re-detect the static policy if the label is not set yet. virt-handler
+    # only reports kubevirt.io/cpumanager=true while the KubeVirt CR has the CPUManager feature gate,
+    # and the gates applied earlier were found reset to kubevirt-app's defaults (["Snapshot"]),
+    # so re-apply them first.
+    if not has_kubevirt_cpumanager_nodes():
+        override_helm_with_feature_gates(ssh_connection)
+        get_logger().log_info("kubevirt.io/cpumanager not set yet; restarting virt-handler to force re-detection")
+        rollout_keywords = KubectlRolloutRestartKeywords(ssh_connection)
+        rollout_keywords.rollout_restart_daemonset(KUBEVIRT_NAMESPACE, "virt-handler")
+        rollout_keywords.rollout_status_daemonset(KUBEVIRT_NAMESPACE, "virt-handler", timeout_seconds=180)
+
+    # Wait for virt-handler itself to set the label; it may do so only some time after its pods
+    # are Ready, so poll. The label is not applied by hand, so a virt-handler that never
+    # detects the static policy fails here instead of being masked.
+    validate_equals_with_retry(
+        function_to_execute=has_kubevirt_cpumanager_nodes,
+        expected_value=True,
+        validation_description=f"virt-handler should set kubevirt.io/cpumanager=true on {target_worker} (kubelet CPU Manager policy is static)",
+        timeout=300,
+        polling_sleep_time=10,
     )
 
 
@@ -2433,3 +2607,207 @@ def verify_jammy_vm_running(
         # The keyword retries the console attach and fails the test if it never reaches the
         # guest, so the in-guest file check always runs.
         VirtctlKeywords(ssh_connection).verify_file_in_vm(vm_name, username="ubuntu", password="ubuntu", namespace=namespace, content=file_content)
+
+
+def setup_remote_management_clients(ssh_connection: SSHConnection, request: FixtureRequest) -> None:
+    """
+    Configure the remote management prerequisites for KubeVirt VMs.
+
+    Implements the automatable portion of the StarlingX "Set up remote management
+    of VMs" procedure.
+
+    Configure kubectl:
+      - create the 'admin-user' ClusterRoleBinding granting cluster-admin
+      - verify the ClusterRoleBinding exists
+      - verify kubectl access (nodes report Ready)
+    Configure virtctl:
+      - verify the virtctl client is installed and on PATH
+
+    Out of scope (cannot be driven from a controller SSH session, and NOT faked):
+    installing kubectl/helm/virtctl/virt-viewer on a separate remote operator
+    workstation, retrieving an OIDC (dex) token, and the virt-viewer graphical
+    console, which all require a remote X workstation with oidc-auth-apps
+    configured. The framework only drives the StarlingX controller via SSH, so
+    those workstation-side steps remain manual.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to active controller.
+        request (FixtureRequest): Pytest request object for registering teardown.
+    """
+    rolebinding_name = "kubevirt-remote-mgmt-test-rolebinding"
+    rolebinding_yaml = "admin-user-rolebinding.yaml"
+    remote_rolebinding_path = f"{KUBEVIRT_VM_DIR}/{rolebinding_yaml}"
+
+    # Register the cleanup before creating the binding so a partial setup is still torn
+    # down (the delete uses --ignore-not-found, so it is safe if creation never happened).
+    def teardown_rolebinding():
+        get_logger().log_teardown_step(f"Deleting ClusterRoleBinding {rolebinding_name}")
+        KubectlCreateClusterRoleBindingKeywords(ssh_connection).cleanup_clusterrolebinding(rolebinding_name)
+
+    request.addfinalizer(teardown_rolebinding)
+
+    get_logger().log_info("Creating admin-user ClusterRoleBinding for remote kubectl/helm access")
+    FileKeywords(ssh_connection).create_directory(KUBEVIRT_VM_DIR)
+    FileKeywords(ssh_connection).upload_file(
+        get_stx_resource_path(f"resources/cloud_platform/containers/kubevirt/{rolebinding_yaml}"),
+        remote_rolebinding_path,
+    )
+    KubectlFileApplyKeywords(ssh_connection).apply_resource_from_yaml(remote_rolebinding_path)
+
+    get_logger().log_info(f"Verifying ClusterRoleBinding {rolebinding_name} exists")
+    rb_exists = KubectlCreateClusterRoleBindingKeywords(ssh_connection).clusterrolebinding_exists(rolebinding_name)
+    validate_equals(rb_exists, True, f"ClusterRoleBinding {rolebinding_name} should exist")
+
+    get_logger().log_info("Verifying kubectl remote-style access (kubectl get nodes)")
+    nodes = KubectlNodesKeywords(ssh_connection).get_kubectl_nodes().get_nodes()
+    ready_nodes = [node.get_name() for node in nodes if node.get_status() == "Ready"]
+    get_logger().log_info(f"Ready nodes: {ready_nodes}")
+    validate_equals(len(ready_nodes) > 0, True, "kubectl get nodes should list at least one node with status exactly 'Ready'")
+
+    get_logger().log_info("Verifying virtctl client is installed and on PATH")
+    WhichKeywords(ssh_connection).which_process("virtctl")
+
+    # The following StarlingX doc steps require a separate remote operator
+    # workstation (with X Windows, and oidc-auth-apps/dex configured) and cannot be
+    # driven from this controller SSH session. They are logged here so the doc
+    # procedure is fully accounted for, and MUST be performed manually:
+    #   - Retrieve an OIDC (dex) authentication token
+    #   - On the remote workstation: install kubectl, set up ~/.kube/config, test access
+    #   - On the remote workstation: install the virtctl binary
+    #   - On the remote workstation: use virt-viewer for the graphical VM console
+    get_logger().log_info("MANUAL (remote workstation, out of automation scope): OIDC dex token retrieval; remote kubectl/helm/virtctl binary install and kubeconfig setup; virt-viewer graphical console. Requires a remote X workstation with oidc-auth-apps.")
+
+
+@mark.p3
+def test_setup_remote_management_of_vms(request: FixtureRequest):
+    """
+    Test setting up remote management of a VM launched with dedicated CPU placement.
+
+    Covers the automatable portion of the StarlingX "Set up remote management of VMs"
+    procedure.
+
+    Launches a VM with 'dedicatedCpuPlacement: true' in the VM spec and verifies it
+    can be remotely managed. The VM exposes SSH (port 22) via masquerade networking
+    on the pod network. This test configures remote management clients (admin-user
+    ClusterRoleBinding, kubectl/virtctl/helm), enables the CPUManager feature gate
+    via the KubeVirt CR, enables the host static CPU Manager policy, deploys the VM
+    with dedicatedCpuPlacement, verifies it reaches Running state with dedicated CPU
+    pinning on the host, and verifies remote management access via the virtctl
+    console.
+
+    Note:
+        The doc steps that require a separate remote operator workstation are out
+        of scope for this controller-driven test and must be done manually:
+        installing kubectl/helm/virtctl/virt-viewer ON THE REMOTE HOST, retrieving
+        an OIDC (dex) token, remote kubeconfig setup, and the virt-viewer graphical
+        console. The framework only drives the StarlingX controller via SSH, so
+        there is no remote workstation to connect to.
+
+    Args:
+        request (FixtureRequest): Pytest fixture request for teardown registration.
+
+    Preconditions:
+        - At least one host has the worker subfunction
+        - If no worker already has kube-cpu-mgr-policy=static, the lab allows one worker to be
+          locked and unlocked to enable it (the label is left in place afterwards)
+
+    Setup:
+        - Cleanup and set up the kubevirt environment
+        - Create the registry secret for image pulls
+
+    Test Steps:
+        1. Set up remote management clients (StarlingX doc procedure, controller side):
+           create the admin-user ClusterRoleBinding, verify kubectl access (nodes Ready),
+           verify the virtctl client is on PATH
+        2. Apply the KubeVirt CR with the CPUManager feature gate
+        3. Enable the host static CPU Manager policy and the KubeVirt CPU Manager
+           (kube-cpu-mgr-policy=static, kubevirt.io/cpumanager=true)
+        4. Upload the VM manifest to the controller
+        5. Deploy the VM with dedicatedCpuPlacement: true
+        6. Verify the VM and VMI reach Running and the VMI is ready
+        7. Verify dedicated CPU pinning on the host
+        8. Verify remote management access via the virtctl console
+
+    Teardown:
+        - Unlock any host left locked by the CPU Manager policy step
+        - Delete the admin-user ClusterRoleBinding
+        - Delete the registry pull secret
+        - Delete the VM and the remote VM directory
+        - Clean up the kubevirt environment
+    """
+    vm_name = "vm-remote-mgmt"
+    vm_yaml_resource = "resources/cloud_platform/containers/kubevirt/cirros-vm-remote-mgmt.yaml"
+    remote_yaml_path = f"{KUBEVIRT_VM_DIR}/cirros-vm-remote-mgmt.yaml"
+    vm_namespace = "default"
+
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+
+    get_logger().log_setup_step("Cleanup kubevirt environment")
+    cleanup_kubevirt_environment(ssh_connection)
+
+    # Separate finalizers (pytest runs them in LIFO order, each even if a previous one
+    # raised): if setup failed before KubeVirt was installed, deleting the VM raises
+    # ("no resource type vm"), but the kubevirt environment cleanup must still run.
+    def teardown_kubevirt_environment():
+        get_logger().log_teardown_step("Cleaning up kubevirt environment")
+        cleanup_kubevirt_environment(ssh_connection)
+
+    request.addfinalizer(teardown_kubevirt_environment)
+
+    def teardown_vm():
+        get_logger().log_teardown_step(f"Deleting VM {vm_name}")
+        KubectlDeleteVmKeywords(ssh_connection).delete_vm(vm_name, ignore_not_found=True)
+
+        get_logger().log_teardown_step("Cleaning up remote VM directory")
+        FileKeywords(ssh_connection).delete_directory(KUBEVIRT_VM_DIR)
+
+    request.addfinalizer(teardown_vm)
+
+    get_logger().log_setup_step("Setting up kubevirt environment")
+    setup_kubevirt_environment(ssh_connection)
+
+    get_logger().log_setup_step("Creating registry secret for image pulls")
+    setup_registry_secret(ssh_connection, request, vm_namespace)
+
+    get_logger().log_test_case_step("Setting up remote management clients (admin-user rolebinding, kubectl/virtctl/helm)")
+    setup_remote_management_clients(ssh_connection, request)
+
+    get_logger().log_test_case_step("Applying KubeVirt CR with feature gates")
+    override_helm_with_feature_gates(ssh_connection)
+
+    get_logger().log_test_case_step("Enabling the host static CPU Manager policy and the KubeVirt CPU Manager")
+    ensure_kubevirt_cpumanager_enabled(ssh_connection, request)
+
+    get_logger().log_test_case_step("Uploading the VM manifest to the controller")
+    file_keywords = FileKeywords(ssh_connection)
+    file_keywords.create_directory(KUBEVIRT_VM_DIR)
+    file_keywords.upload_file(get_stx_resource_path(vm_yaml_resource), remote_yaml_path)
+
+    get_logger().log_test_case_step(f"Deploying VM {vm_name} with dedicatedCpuPlacement")
+    # The virt-api mutating webhook must be serving before creating a VM, otherwise
+    # 'kubectl apply' fails with a webhook 'connection refused'. Restarting
+    # virt-handler earlier can briefly disrupt virt-api, so wait for it to be Ready.
+    KubectlWaitPodKeywords(ssh_connection).wait_for_pods_ready(label="kubevirt.io=virt-api", namespace=KUBEVIRT_NAMESPACE, timeout=180)
+    KubectlFileApplyKeywords(ssh_connection).apply_resource_from_yaml(remote_yaml_path)
+
+    get_logger().log_test_case_step(f"Verifying VM {vm_name} and its VMI reach Running and the VMI is ready")
+    KubectlGetVmKeywords(ssh_connection).wait_for_vm_and_vmi_running(vm_name, namespace=vm_namespace, vm_timeout=120, vmi_timeout=120, ready_timeout=60)
+
+    get_logger().log_test_case_step(f"Verifying VM {vm_name} is using dedicated CPU placement")
+    verify_vm_dedicated_cpus(ssh_connection, vm_name, expected_cpu_count=2)
+
+    get_logger().log_test_case_step(f"Verifying remote management access to VM {vm_name} via virtctl console")
+    # Right after the VM comes up (and after the earlier virt-handler restart) the
+    # virt-api console endpoint can briefly return 'connection refused', so poll until
+    # the console connects. The keyword bounds each attempt and returns False (logging
+    # the console output) while it cannot connect yet, and raises at once if virtctl or
+    # the VM is missing, so the poll only waits on transient failures.
+    virtctl = VirtctlKeywords(ssh_connection)
+
+    validate_equals_with_retry(
+        function_to_execute=lambda: virtctl.is_vm_console_accessible(vm_name),
+        expected_value=True,
+        validation_description=f"virtctl console to {vm_name} should connect (remote management access)",
+        timeout=180,
+        polling_sleep_time=10,
+    )
