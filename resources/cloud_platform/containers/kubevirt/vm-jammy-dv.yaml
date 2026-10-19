@@ -1,0 +1,41 @@
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  labels:
+    kubevirt.io/vm: vm-jammy-dv
+  name: vm-jammy-dv
+  namespace: default
+spec:
+  running: true
+  template:
+    metadata:
+      labels:
+        kubevirt.io/vm: vm-jammy-dv
+    spec:
+      domain:
+        devices:
+          disks:
+          - disk:
+              bus: virtio
+            name: myrootdisk
+          - disk:
+              bus: virtio
+            name: cloudinitdisk
+        machine:
+          type: ""
+        resources:
+          requests:
+            memory: 1G
+      terminationGracePeriodSeconds: 0
+      volumes:
+      - name: myrootdisk
+        dataVolume:
+          name: jammy-vm-dv-disk
+      - cloudInitNoCloud:
+          userData: |-
+            #cloud-config
+            user: ubuntu
+            password: ubuntu
+            chpasswd: { expire: False }
+            ssh_pwauth: True
+        name: cloudinitdisk
