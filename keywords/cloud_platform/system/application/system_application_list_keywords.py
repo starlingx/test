@@ -193,3 +193,38 @@ class SystemApplicationListKeywords(BaseKeyword):
             return None
         application = applications.get_application(application_name)
         return application.get_version(), application.get_status()
+
+    def get_app_status(self, application_name: str) -> str:
+        """Return the current status of an application, or an empty string if it is not present.
+
+        Args:
+            application_name (str): Name of the application.
+
+        Returns:
+            str: The application's status (for example 'applied', 'upload-failed'), or '' when
+                the application is not in the application list.
+        """
+        application_list = self.get_system_application_list()
+        if not application_list.is_in_application_list(application_name):
+            return ""
+        return application_list.get_application(application_name).get_status()
+
+    def is_app_in_failed_state(self, application_name: str) -> bool:
+        """Return True when an application is in an upload/apply/remove failed state.
+
+        A failed application must be force-removed before it can be re-uploaded or
+        re-applied cleanly; callers use this to decide whether to clean up first.
+
+        Args:
+            application_name (str): Name of the application.
+
+        Returns:
+            bool: True if the application's status is upload-failed, apply-failed or
+                remove-failed; False otherwise (including when it is not present).
+        """
+        failed_states = (
+            SystemApplicationStatusEnum.UPLOAD_FAILED.value,
+            SystemApplicationStatusEnum.APPLY_FAILED.value,
+            SystemApplicationStatusEnum.REMOVE_FAILED.value,
+        )
+        return self.get_app_status(application_name) in failed_states

@@ -152,3 +152,29 @@ class SystemApplicationRemoveKeywords(BaseKeyword):
             delete_input.set_app_name(app_name)
             delete_input.set_force_deletion(force_deletion)
             SystemApplicationDeleteKeywords(self.ssh_connection).get_system_application_delete(delete_input)
+
+    def cleanup_app_if_failed(self, app_name: str, force_removal: bool = False, force_deletion: bool = False, timeout_in_seconds: int = -1, check_interval_in_seconds: int = -1) -> bool:
+        """
+        Remove and delete an application only when it is in a failed state.
+
+        A failed application (upload-failed, apply-failed or remove-failed) must be cleaned up before
+        it can be uploaded and applied again. An absent application, or one in any other state, is
+        left untouched, so a healthy application can be reused as is.
+
+        Args:
+            app_name (str): Name of the application to clean up.
+            force_removal (bool): Whether to force the removal operation.
+            force_deletion (bool): Whether to force the deletion operation.
+            timeout_in_seconds (int): Timeout in seconds for the remove operation.
+            check_interval_in_seconds (int): Check interval in seconds for the remove operation.
+
+        Returns:
+            bool: True if the application was in a failed state and has been cleaned up, False if it
+                was absent or not in a failed state.
+        """
+        if not SystemApplicationListKeywords(self.ssh_connection).is_app_in_failed_state(app_name):
+            return False
+
+        get_logger().log_info(f"{app_name} is in a failed state; cleaning it up")
+        self.cleanup_app_if_present(app_name, force_removal, force_deletion, timeout_in_seconds, check_interval_in_seconds)
+        return True

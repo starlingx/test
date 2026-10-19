@@ -9,7 +9,7 @@ from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKey
 from keywords.cloud_platform.system.application.system_application_apply_keywords import SystemApplicationApplyKeywords
 from keywords.cloud_platform.system.application.system_application_list_keywords import SystemApplicationListKeywords
 from keywords.cloud_platform.system.application.system_application_remove_keywords import SystemApplicationRemoveKeywords
-from keywords.cloud_platform.system.application.system_application_upload_keywords import SystemApplicationUploadInput, SystemApplicationUploadKeywords
+from keywords.cloud_platform.system.application.system_application_upload_keywords import SystemApplicationUploadKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_lock_keywords import SystemHostLockKeywords
 from keywords.cloud_platform.system.host.system_host_reboot_keywords import SystemHostRebootKeywords
@@ -52,37 +52,44 @@ KUBE_SYSTEM_NAMESPACE = "kube-system"
 # Expected pod name patterns
 KUBEVIRT_EXPECTED_PODS = ["virt-api", "virt-operator", "kubevirt-daemonset"]
 CDI_EXPECTED_PODS = ["cdi-apiserver", "cdi-deployment", "cdi-operator", "cdi-uploadproxy"]
+# Seconds to wait for the CDI and KubeVirt pods and the kv CR to become ready. Observed
+# startup across lab runs: pods Running within 44 s, kv CR Available within 66 s.
+KUBEVIRT_READY_TIMEOUT = 120
+
 
 # For virtctl setup
 PATH_VARIABLE = "/home/sysadmin/bin"
 VIRTCTL_PATH = "/home/sysadmin/bin/virtctl"
+# On current builds the kubevirt-app installs the virtctl binary here rather than
+# directly in /home/sysadmin/bin; setup_virtctl_on_controller symlinks it.
+VIRTCTL_INSTALL_PATH = "/var/opt/kubevirt/virtctl"
 
 
-def setup_virtctl_on_controller(ssh_connection: SSHConnection) -> bool:
+def setup_virtctl_on_controller(ssh_connection: SSHConnection) -> None:
     """
     Setup virtctl on a single controller.
 
-    Newer kubevirt-app installs virtctl directly at /home/sysadmin/bin/virtctl.
-    This function verifies it exists there.
+    The kubevirt-app installs the virtctl binary at /var/opt/kubevirt/virtctl.
+    This function ensures a usable virtctl at /home/sysadmin/bin/virtctl: if it is
+    already present there it is used as-is; otherwise a symlink is created from the
+    install location. Some older builds install directly to /home/sysadmin/bin.
+    Each failure is validated where it happens, so the error names the cause.
 
     Args:
         ssh_connection (SSHConnection): SSH connection to controller.
-
-    Returns:
-        bool: True if virtctl setup successfully, False otherwise.
     """
     file_keywords = FileKeywords(ssh_connection)
     file_keywords.create_directory(PATH_VARIABLE)
 
-    get_logger().log_info(f"Verifying virtctl exists at {VIRTCTL_PATH}")
-    ls_keywords = LsKeywords(ssh_connection)
-    actual_virtctl_path = ls_keywords.get_first_matching_file(VIRTCTL_PATH)
+    if file_keywords.file_exists(VIRTCTL_PATH):
+        get_logger().log_info(f"virtctl already present at {VIRTCTL_PATH}")
+    else:
+        get_logger().log_info(f"virtctl not at {VIRTCTL_PATH}; checking install location {VIRTCTL_INSTALL_PATH}")
+        validate_equals(file_keywords.file_exists(VIRTCTL_INSTALL_PATH), True, f"virtctl should be installed at {VIRTCTL_INSTALL_PATH} (it is not at {VIRTCTL_PATH} either)")
+        get_logger().log_info(f"Symlinking {VIRTCTL_INSTALL_PATH} -> {VIRTCTL_PATH}")
+        LnKeywords(ssh_connection).create_symbolic_link_to_a_file(VIRTCTL_INSTALL_PATH, VIRTCTL_PATH, sudo=True)
+        validate_equals(file_keywords.file_exists(VIRTCTL_PATH), True, f"virtctl symlink {VIRTCTL_PATH} -> {VIRTCTL_INSTALL_PATH} should exist after creating it")
 
-    if not actual_virtctl_path:
-        get_logger().log_info(f"virtctl not found at {VIRTCTL_PATH}")
-        return False
-
-    get_logger().log_info(f"virtctl found at {actual_virtctl_path}")
     ssh_connection.close()
 
 
@@ -137,29 +144,27 @@ def setup_kubevirt_environment(ssh_connection: SSHConnection) -> None:
         ssh_connection (SSHConnection): SSH connection to active controller.
     """
     get_logger().log_info(f"Uploading {APP_NAME} application")
-    ls_keywords = LsKeywords(ssh_connection)
-    actual_chart = ls_keywords.get_first_matching_file(CHART_PATH)
-    upload_input = SystemApplicationUploadInput()
-    upload_input.set_tar_file_path(actual_chart)
-    upload_input.set_app_name(APP_NAME)
-    system_app_upload = SystemApplicationUploadKeywords(ssh_connection)
-    system_app_upload.system_application_upload(upload_input)
+    apply_keywords = SystemApplicationApplyKeywords(ssh_connection)
+    actual_chart = LsKeywords(ssh_connection).get_first_matching_file(CHART_PATH)
+    SystemApplicationUploadKeywords(ssh_connection).upload_app_if_needed(APP_NAME, actual_chart)
 
     get_logger().log_info(f"Applying {APP_NAME} application")
-    system_app_apply = SystemApplicationApplyKeywords(ssh_connection)
-    system_app_apply.system_application_apply(APP_NAME)
+    if apply_keywords.is_already_applied(APP_NAME):
+        get_logger().log_info(f"{APP_NAME} already applied; skipping apply")
+    else:
+        apply_keywords.system_application_apply(APP_NAME)
 
     # Verify all kubevirt and cdi pods are running
     get_logger().log_info("Verifying kubevirt pods are running")
     kubectl_pods = KubectlGetPodsKeywords(ssh_connection)
-    kubectl_pods.wait_for_pods_to_reach_status(expected_status="Running", pod_names=CDI_EXPECTED_PODS, namespace=CDI_NAMESPACE, timeout=30)
-    kubectl_pods.wait_for_pods_to_reach_status(expected_status="Running", pod_names=KUBEVIRT_EXPECTED_PODS, namespace=KUBEVIRT_NAMESPACE, timeout=30)
+    kubectl_pods.wait_for_pods_to_reach_status(expected_status="Running", pod_names=CDI_EXPECTED_PODS, namespace=CDI_NAMESPACE, timeout=KUBEVIRT_READY_TIMEOUT)
+    kubectl_pods.wait_for_pods_to_reach_status(expected_status="Running", pod_names=KUBEVIRT_EXPECTED_PODS, namespace=KUBEVIRT_NAMESPACE, timeout=KUBEVIRT_READY_TIMEOUT)
 
     # Wait for kubevirt to be fully ready (virt-api pods ready + KubeVirt CR available)
     get_logger().log_info("Waiting for kubevirt to be fully ready")
     kubectl_wait = KubectlWaitPodKeywords(ssh_connection)
-    kubectl_wait.wait_for_pods_ready(label="kubevirt.io=virt-api", namespace=KUBEVIRT_NAMESPACE, timeout=120)
-    KubectlWaitCrdKeywords(ssh_connection).wait_for_condition(resource="kv", resource_name="kubevirt", condition="Available", namespace=KUBEVIRT_NAMESPACE, timeout=120)
+    kubectl_wait.wait_for_pods_ready(label="kubevirt.io=virt-api", namespace=KUBEVIRT_NAMESPACE, timeout=KUBEVIRT_READY_TIMEOUT)
+    KubectlWaitCrdKeywords(ssh_connection).wait_for_condition(resource="kv", resource_name="kubevirt", condition="Available", namespace=KUBEVIRT_NAMESPACE, timeout=KUBEVIRT_READY_TIMEOUT)
 
     # setting up virtctl
     get_logger().log_info("Setting up virtctl on all controllers")

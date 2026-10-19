@@ -100,6 +100,30 @@ class SystemApplicationUploadKeywords(BaseKeyword):
             get_logger().log_exception(f"An error occurred while verifying whether the application named {app_name} is already uploaded.")
             raise ex
 
+    def upload_app_if_needed(self, app_name: str, tar_file_path: str, timeout: int = 300, polling_sleep_time: int = 5) -> None:
+        """
+        Upload an application unless a usable copy of it is already present.
+
+        An application in a failed state (upload-failed, apply-failed or remove-failed) is
+        cleaned up first and then uploaded again; an absent application is uploaded; an
+        application present in any other state is left as is and the upload is skipped.
+
+        Args:
+            app_name (str): Name of the application.
+            tar_file_path (str): Path of the application tarball on the target host.
+            timeout (int): Seconds to wait for the cleanup and for the upload to complete.
+            polling_sleep_time (int): Seconds between upload status polls.
+        """
+        was_failed_app_cleaned_up = SystemApplicationRemoveKeywords(self.ssh_connection).cleanup_app_if_failed(app_name, force_removal=True, force_deletion=True, timeout_in_seconds=timeout)
+        if not was_failed_app_cleaned_up and SystemApplicationListKeywords(self.ssh_connection).is_app_present(app_name):
+            get_logger().log_info(f"{app_name} already present; skipping upload")
+            return
+
+        upload_input = SystemApplicationUploadInput()
+        upload_input.set_tar_file_path(tar_file_path)
+        upload_input.set_app_name(app_name)
+        self.system_application_upload(upload_input, timeout=timeout, polling_sleep_time=polling_sleep_time)
+
     def get_command(self, system_application_upload_input: SystemApplicationUploadInput) -> str:
         """
         Generates a string representing the 'system application-upload' command with parameters based on the values in
