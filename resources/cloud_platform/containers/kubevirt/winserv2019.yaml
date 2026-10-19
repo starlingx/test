@@ -1,0 +1,30 @@
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  labels:
+    kubevirt.io/vm: winserv2019
+  name: winserv2019
+  namespace: cdi
+spec:
+  running: true
+  template:
+    metadata:
+      labels:
+        kubevirt.io/vm: winserv2019
+    spec:
+      domain:
+        devices:
+          disks:
+          - disk:
+              bus: virtio
+            name: myrootdisk
+        machine:
+          type: q35
+        resources:
+          requests:
+            memory: 8G
+      terminationGracePeriodSeconds: 0
+      volumes:
+      - name: myrootdisk
+        dataVolume:
+          name: winserv2019-disk

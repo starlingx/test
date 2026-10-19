@@ -1,4 +1,3 @@
-import os
 from typing import Optional
 
 from pytest import FixtureRequest, mark
@@ -7,7 +6,7 @@ from config.configuration_manager import ConfigurationManager
 from framework.logging.automation_logger import get_logger
 from framework.resources.resource_finder import get_stx_resource_path
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_list_contains, validate_none, validate_not_equals, validate_str_contains
+from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_list_contains, validate_none
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.application.system_application_apply_keywords import SystemApplicationApplyKeywords
 from keywords.cloud_platform.system.application.system_application_list_keywords import SystemApplicationListKeywords
@@ -58,6 +57,11 @@ CDI_EXPECTED_PODS = ["cdi-apiserver", "cdi-deployment", "cdi-operator", "cdi-upl
 # Seconds to wait for the CDI and KubeVirt pods and the kv CR to become ready. Observed
 # startup across lab runs: pods Running within 44 s, kv CR Available within 66 s.
 KUBEVIRT_READY_TIMEOUT = 120
+
+# Windows Server VM; these must match resources/cloud_platform/containers/kubevirt/winserv2019.yaml.
+WINDOWS_VM_NAME = "winserv2019"
+WINDOWS_VM_DISK_NAME = "winserv2019-disk"
+WINDOWS_VM_MANIFEST = "winserv2019.yaml"
 
 # For virtctl setup
 PATH_VARIABLE = "/home/sysadmin/bin"
@@ -2292,52 +2296,16 @@ def launch_jammy_vm(
     get_logger().log_test_case_step(f"Creating DataVolume {vm_disk_name}")
     KubectlDatavolumeKeywords(ssh_connection).create_datavolume(remote_dv_yaml, vm_disk_name, namespace=namespace, timeout=300)
 
-    get_logger().log_test_case_step("Copying the jammy image from the configured image server")
-    app_config = ConfigurationManager.get_app_config()
-    image_server = app_config.get_kubevirt_image_server()
-    image_server_user = app_config.get_kubevirt_image_server_username()
-    image_server_password = app_config.get_kubevirt_image_server_password()
-    image_server_path = app_config.get_kubevirt_jammy_image_path()
-    # Check each option separately so a failure names the one that is unset (the
-    # committed defaults are empty strings, hence 'value or ""' also covers None).
-    for option, value in (
-        ("kubevirt_image_server", image_server),
-        ("kubevirt_image_server_username", image_server_user),
-        ("kubevirt_image_server_password", image_server_password),
-        ("kubevirt_jammy_image_path", image_server_path),
-    ):
-        validate_not_equals(value or "", "", f"{option} should be set in the app config")
-    # Derive the local filename from the configured image path so a differently-named
-    # image on the server is honoured rather than assuming a fixed filename.
-    image_file = f"{KUBEVIRT_VM_DIR}/{os.path.basename(image_server_path)}"
-    FileKeywords(ssh_connection).rsync_from_remote_server(
-        remote_server=image_server,
-        remote_user=image_server_user,
-        remote_password=image_server_password,
-        remote_path=image_server_path,
-        local_dest_path=image_file,
-        command_timeout=1200,
-    )
-
-    get_logger().log_test_case_step(f"Uploading jammy image to DataVolume {vm_disk_name} via CDI")
-    endpoint = KubectlGetServiceKeywords(ssh_connection).get_service_endpoint("cdi-uploadproxy", namespace=CDI_NAMESPACE)
-    upload_output = VirtctlKeywords(ssh_connection).image_upload(
-        image_path=image_file,
+    VirtctlKeywords(ssh_connection).upload_image_from_server_to_datavolume(
+        image_label="jammy",
+        image_server_path=ConfigurationManager.get_app_config().get_kubevirt_jammy_image_path(),
+        local_dir=KUBEVIRT_VM_DIR,
         pvc_name=vm_disk_name,
         pvc_size=pvc_size,
-        uploadproxy_url=f"https://{endpoint}",
-        insecure=True,
         access_mode=access_mode,
         namespace=namespace,
-        no_create=True,
-        command_timeout=1200,
+        uploadproxy_namespace=CDI_NAMESPACE,
     )
-    validate_str_contains(upload_output, "completed successfully", f"CDI image upload to {vm_disk_name} should complete successfully")
-
-    # The image has been uploaded into the DataVolume via CDI and is no longer needed on
-    # the controller; delete it to free disk space (large images otherwise fill the fs).
-    get_logger().log_test_case_step(f"Deleting the jammy image {image_file} to free disk space")
-    FileKeywords(ssh_connection).delete_file(image_file)
 
     get_logger().log_test_case_step(f"Verifying DataVolume {vm_disk_name} reached phase Succeeded (image upload complete)")
     KubectlDatavolumeKeywords(ssh_connection).wait_for_datavolume_phase(vm_disk_name, "Succeeded", namespace, 600)
@@ -2355,6 +2323,84 @@ def launch_jammy_vm(
         # The keyword retries the console attach and fails the test if it never reaches the guest.
         get_logger().log_test_case_step(f"Logging into jammy VM {vm_name} and creating a test file (functional check)")
         VirtctlKeywords(ssh_connection).create_file_in_vm(vm_name, username="ubuntu", password="ubuntu", namespace=namespace, content=file_content)
+
+
+def launch_windows_vm(ssh_connection: SSHConnection) -> None:
+    """Launch the Windows Server 2019 VM via CDI upload and verify it is running.
+
+    Shared helper used by the backup/restore and USM-rollback scenarios so the
+    "create a Windows VM" step is identical across tests. Copies the Windows image
+    from the configured image server, uploads it into a DataVolume via the CDI Upload
+    Proxy, applies the VM, exposes RDP (3389) via NodePort, and verifies the VM
+    reaches Running with a console accessible.
+
+    Preconditions:
+        A reachable image server hosting the Windows Server image must be configured
+        in the app config via kubevirt_image_server, kubevirt_image_server_username,
+        kubevirt_image_server_password and kubevirt_winserv_image_path. The image is
+        pulled from that server (rsync over SSH); the test fails fast if any of these
+        are unset.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to the active controller.
+    """
+    vm_name = WINDOWS_VM_NAME
+    vm_disk_name = WINDOWS_VM_DISK_NAME
+    rdp_service_name = f"{vm_name}-rdp"
+    pvc_size = "100Gi"
+    access_mode = "ReadWriteOnce"
+    vm_manifest = WINDOWS_VM_MANIFEST
+    remote_vm_yaml = f"{KUBEVIRT_VM_DIR}/{vm_manifest}"
+
+    get_logger().log_test_case_step("Uploading Windows VM manifest and rendering the DataVolume manifest to controller")
+    FileKeywords(ssh_connection).create_directory(KUBEVIRT_VM_DIR)
+    remote_dv_yaml = YamlKeywords(ssh_connection).generate_yaml_file_from_template(
+        get_stx_resource_path("resources/cloud_platform/containers/kubevirt/datavolume-template.yaml.j2"),
+        {"dv_name": vm_disk_name, "size": pvc_size, "access_mode": access_mode, "storage_class": None},
+        f"dv-{vm_disk_name}.yaml",
+        KUBEVIRT_VM_DIR,
+    )
+    FileKeywords(ssh_connection).upload_file(
+        get_stx_resource_path(f"resources/cloud_platform/containers/kubevirt/{vm_manifest}"),
+        remote_vm_yaml,
+    )
+
+    get_logger().log_test_case_step(f"Creating DataVolume {vm_disk_name}")
+    KubectlDatavolumeKeywords(ssh_connection).create_datavolume(remote_dv_yaml, vm_disk_name, namespace=CDI_NAMESPACE, timeout=300)
+
+    VirtctlKeywords(ssh_connection).upload_image_from_server_to_datavolume(
+        image_label="Windows",
+        image_server_path=ConfigurationManager.get_app_config().get_kubevirt_winserv_image_path(),
+        local_dir=KUBEVIRT_VM_DIR,
+        pvc_name=vm_disk_name,
+        pvc_size=pvc_size,
+        access_mode=access_mode,
+        namespace=CDI_NAMESPACE,
+        uploadproxy_namespace=CDI_NAMESPACE,
+    )
+
+    get_logger().log_test_case_step(f"Ensuring registry pull secret is available in namespace {CDI_NAMESPACE}")
+    setup_registry_secret(ssh_connection, namespace=CDI_NAMESPACE)
+
+    get_logger().log_test_case_step(f"Deploying Windows VM {vm_name}")
+    KubectlFileApplyKeywords(ssh_connection).apply_resource_from_yaml(remote_vm_yaml)
+
+    get_logger().log_test_case_step(f"Exposing VM {vm_name} RDP (3389) via NodePort service")
+    VirtctlKeywords(ssh_connection).expose_vm(vm_name, rdp_service_name, port=3389, target_port=3389, service_type="NodePort", namespace=CDI_NAMESPACE)
+
+    get_logger().log_test_case_step(f"Verifying Windows VM {vm_name} reaches Running state with an accessible console")
+    verify_windows_vm_running(ssh_connection)
+
+
+def verify_windows_vm_running(ssh_connection: SSHConnection) -> None:
+    """Verify the Windows VM recovers to Running with an accessible console.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to the active controller.
+    """
+    vm_name = WINDOWS_VM_NAME
+    KubectlGetVmKeywords(ssh_connection).wait_for_vm_and_vmi_running(vm_name, namespace=CDI_NAMESPACE, ready_timeout=120)
+    VirtctlKeywords(ssh_connection).verify_vm_console_accessible(vm_name, namespace=CDI_NAMESPACE)
 
 
 def verify_jammy_vm_running(
