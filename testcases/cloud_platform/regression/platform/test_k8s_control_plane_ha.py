@@ -3,15 +3,17 @@ import time
 from pytest import FixtureRequest, mark
 
 from framework.logging.automation_logger import get_logger
-from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains
+from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_str_contains
 from keywords.cloud_platform.etcd.etcd_address_keywords import EtcdAddressKeywords
 from keywords.cloud_platform.etcd.etcd_destructive_test_keywords import EtcdDestructiveTestKeywords
 from keywords.cloud_platform.etcd.etcd_fixed_member_keywords import EtcdFixedMemberKeywords
 from keywords.cloud_platform.etcd.etcd_keywords import ETCD_EXPECTED_MEMBER_COUNT, EtcdKeywords
 from keywords.cloud_platform.fault_management.alarms.alarm_list_keywords import AlarmListKeywords
+from keywords.cloud_platform.fault_management.alarms.objects.alarm_list_object import AlarmListObject
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
+from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.api_health.kube_api_health_keywords import KubeApiHealthKeywords
 from keywords.linux.pgrep.pgrep_keywords import PgrepKeywords
 from keywords.network.ip_address_keywords import IPAddressKeywords
@@ -20,6 +22,8 @@ ETCD_RECOVERY_TIMEOUT = 120
 CONTROLLER_REBOOT_TIMEOUT = 1800
 API_RECOVERY_TIMEOUT = 300
 SWACT_CYCLES = 3
+ALARM_850_003 = "850.003"
+ETCD_EVENTS_CONFIG_PATH = "/etc/fm/events.yaml"
 
 
 def get_etcd_process_count(host_name: str) -> int:
@@ -329,3 +333,73 @@ def test_etcd_cluster_health_reflects_member_state(request: FixtureRequest) -> N
 
     get_logger().log_test_case_step("Confirming the etcd cluster is healthy again after recovery")
     validate_equals(etcd_keywords.get_healthy_endpoint_count(), ETCD_EXPECTED_MEMBER_COUNT, "Validate that all etcd members are healthy again after recovery")
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+@mark.lab_is_aio
+def test_etcd_alarm_850003_raised_on_degraded_cluster(request: FixtureRequest):
+    """
+    Verifies that alarm 850.003 is raised when an etcd member is stopped and clears after recovery.
+
+    The alarm must have major severity while the member is down, and it must clear automatically once
+    the member is started again.
+
+    Preconditions:
+        - Healthy AIO-DX system with a 3-member etcd cluster
+        - Platform fault-management events configuration is present
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Validate destructive-test preconditions
+
+    Test Steps:
+        1. Verify 850.003 is defined in the events configuration
+        2. Verify no 850.003 alarm is active at baseline
+        3. Stop fixed-1 and wait for alarm 850.003 to be raised
+        4. Verify the alarm severity is major
+        5. Start fixed-1 again
+        6. Verify alarm 850.003 clears
+
+    Teardown:
+        - Restart the stopped etcd member and wait for the etcd cluster to be healthy
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
+    EtcdDestructiveTestKeywords(active_ssh, endpoints).validate_preconditions()
+    alarm_keywords = AlarmListKeywords(active_ssh)
+    etcd_keywords = EtcdKeywords(active_ssh, endpoints=endpoints)
+    fixed_member_keywords = EtcdFixedMemberKeywords(active_ssh, endpoints=endpoints)
+    expected_alarm = AlarmListObject()
+    expected_alarm.set_alarm_id(ALARM_850_003)
+
+    # Safety net: if the test fails before its explicit recovery step runs, make sure fixed-1 is
+    # started again so the cluster is not left degraded on the lab. Starting a member that is
+    # already running is not an error, so this also runs after the explicit recovery step.
+    def _ensure_fixed_member_started() -> None:
+        get_logger().log_teardown_step("Ensure etcd member fixed-1 is started and the cluster is healthy")
+        fixed_member_keywords.start_fixed_member(1)
+        etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+    request.addfinalizer(_ensure_fixed_member_started)
+
+    get_logger().log_test_case_step("Verifying 850.003 is defined in events configuration")
+    events_config = FileKeywords(active_ssh).grep_file_with_sudo(ETCD_EVENTS_CONFIG_PATH, ALARM_850_003)
+    validate_str_contains(events_config, ALARM_850_003, f"Validate that alarm {ALARM_850_003} is defined in {ETCD_EVENTS_CONFIG_PATH}")
+
+    get_logger().log_test_case_step("Baseline: confirming no 850.003 alarm active")
+    validate_equals(alarm_keywords.is_alarm_present(ALARM_850_003), False, "Validate that no 850.003 alarm is active at baseline")
+
+    get_logger().log_test_case_step("Stopping etcd member fixed-1 and waiting for alarm 850.003 to be raised")
+    fixed_member_keywords.stop_fixed_member(1)
+    raised_alarms = alarm_keywords.wait_for_alarms_to_appear([expected_alarm])
+
+    get_logger().log_test_case_step("Verifying alarm severity is major")
+    validate_greater_than(len(raised_alarms), 0, "Validate that alarm 850.003 was raised before checking its severity")
+    validate_equals(raised_alarms[0].get_severity().lower(), "major", "Validate that alarm 850.003 has major severity")
+
+    get_logger().log_test_case_step("Recovering etcd member fixed-1")
+    fixed_member_keywords.start_fixed_member(1)
+
+    get_logger().log_test_case_step("Verifying alarm 850.003 clears after recovery")
+    alarm_keywords.wait_for_alarms_cleared([expected_alarm])
