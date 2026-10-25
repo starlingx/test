@@ -3,18 +3,20 @@ import time
 from pytest import FixtureRequest, mark
 
 from framework.logging.automation_logger import get_logger
-from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_str_contains
+from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_not_equals, validate_str_contains
 from keywords.cloud_platform.etcd.etcd_address_keywords import EtcdAddressKeywords
 from keywords.cloud_platform.etcd.etcd_destructive_test_keywords import EtcdDestructiveTestKeywords
 from keywords.cloud_platform.etcd.etcd_fixed_member_keywords import EtcdFixedMemberKeywords
 from keywords.cloud_platform.etcd.etcd_keywords import ETCD_EXPECTED_MEMBER_COUNT, EtcdKeywords
 from keywords.cloud_platform.fault_management.alarms.alarm_list_keywords import AlarmListKeywords
 from keywords.cloud_platform.fault_management.alarms.objects.alarm_list_object import AlarmListObject
+from keywords.cloud_platform.haproxy.haproxy_config_keywords import HaproxyConfigKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
 from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.api_health.kube_api_health_keywords import KubeApiHealthKeywords
+from keywords.k8s.apiserver.kube_apiserver_keywords import KubeApiserverKeywords
 from keywords.linux.pgrep.pgrep_keywords import PgrepKeywords
 from keywords.network.ip_address_keywords import IPAddressKeywords
 
@@ -22,6 +24,8 @@ ETCD_RECOVERY_TIMEOUT = 120
 ETCD_QUORUM_MEMBER_COUNT = 2
 CONTROLLER_REBOOT_TIMEOUT = 1800
 API_RECOVERY_TIMEOUT = 300
+HAPROXY_HEALTH_CHECK_INTERVAL = 15
+HAPROXY_FAILOVER_TIMEOUT = 30
 SWACT_CYCLES = 3
 ALARM_850_003 = "850.003"
 ETCD_EVENTS_CONFIG_PATH = "/etc/fm/events.yaml"
@@ -494,3 +498,130 @@ def test_three_member_etcd_cluster_is_healthy_and_fault_tolerant(request: Fixtur
     get_logger().log_test_case_step("Restarting fixed-1 and verifying full recovery")
     fixed_member_keywords.start_fixed_member(1)
     etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_haproxy_backend_configuration_dual_apiserver(request: FixtureRequest):
+    """
+    Validates that HAProxy is configured with both kube-apiserver endpoints as backends and that the API keeps working after one backend process is killed.
+
+    The standby kube-apiserver is killed and restarted by kubelet within seconds, so the test shows that the API is
+    reachable through HAProxy after the kill and that the backend is listening again afterwards. It does not read the
+    backend state that HAProxy itself reports.
+
+    Preconditions:
+        - Healthy AIO-DX system with HAProxy load balancing both kube-apiservers
+
+    Setup:
+        - Establish an SSH connection to the active and standby controllers
+        - Validate destructive-test preconditions
+
+    Test Steps:
+        1. Verify the HAProxy configuration has a backend server line for each controller
+        2. Verify kube-apiserver is listening on both controllers
+        3. Verify kubectl commands work through HAProxy
+        4. Kill kube-apiserver on the standby controller
+        5. Verify kubectl keeps working after the kill
+        6. Verify the killed kube-apiserver process was replaced
+        7. Wait for kube-apiserver to listen again so that HAProxy can re-add it
+        8. Verify every backend server line enables health checks with an interval and a rise or fall threshold
+
+    Teardown:
+        - Wait for the standby kube-apiserver to be running again
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    address_keywords = EtcdAddressKeywords(ssh_connection)
+    endpoints = address_keywords.get_all_etcd_endpoints()
+    EtcdDestructiveTestKeywords(ssh_connection, endpoints).validate_preconditions()
+    host_list_keywords = SystemHostListKeywords(ssh_connection)
+    active_name = host_list_keywords.get_active_controller().get_host_name()
+    standby_name = host_list_keywords.get_standby_controller().get_host_name()
+    standby_ssh = LabConnectionKeywords().get_ssh_for_hostname(standby_name)
+    cluster_host_addresses = address_keywords.get_cluster_host_addresses()
+    active_addresses = cluster_host_addresses.get_unit_addresses(active_name)
+    standby_addresses = cluster_host_addresses.get_unit_addresses(standby_name)
+
+    get_logger().log_test_case_step("Verifying HAProxy configuration includes both kube-apiserver endpoints")
+    haproxy_config = HaproxyConfigKeywords(ssh_connection).get_config()
+    active_servers = haproxy_config.get_servers_with_addresses(active_addresses)
+    standby_servers = haproxy_config.get_servers_with_addresses(standby_addresses)
+    validate_greater_than(len(active_servers), 0, f"Validate that HAProxy has a backend server line for {active_name} unit address {active_addresses}")
+    validate_greater_than(len(standby_servers), 0, f"Validate that HAProxy has a backend server line for {standby_name} unit address {standby_addresses}")
+
+    get_logger().log_test_case_step("Confirming kube-apiserver is listening on both controllers")
+    validate_equals(KubeApiserverKeywords(ssh_connection).is_listening(active_name), True, f"Validate kube-apiserver listening on {active_name}")
+    validate_equals(KubeApiserverKeywords(standby_ssh).is_listening(standby_name), True, f"Validate kube-apiserver listening on {standby_name}")
+
+    get_logger().log_test_case_step("Validating kubectl commands routed through HAProxy")
+    validate_equals(KubeApiHealthKeywords(ssh_connection).is_api_functional(), True, "Validate that kubectl commands succeed through HAProxy")
+
+    # kubelet restarts the killed static pod on its own, so the teardown waits for the standby kube-apiserver to be
+    # running again rather than restarting it. This leaves the lab healthy even when a validation below fails.
+    def _wait_for_apiserver_running() -> None:
+        get_logger().log_teardown_step("Wait for the standby kube-apiserver to be running again")
+        validate_equals_with_retry(
+            lambda: KubeApiserverKeywords(standby_ssh).is_process_running(),
+            True,
+            f"Validate that kube-apiserver is running again on {standby_name} after the test",
+            timeout=ETCD_RECOVERY_TIMEOUT,
+            polling_sleep_time=10,
+        )
+
+    request.addfinalizer(_wait_for_apiserver_running)
+
+    get_logger().log_test_case_step(f"Killing kube-apiserver on {standby_name}")
+    pre_kill_pid = KubeApiserverKeywords(standby_ssh).get_process_pid()
+    get_logger().log_info(f"Kube-apiserver PID before kill: {pre_kill_pid}")
+    validate_not_equals(pre_kill_pid, "", f"Validate that kube-apiserver was running on {standby_name} before it was killed")
+    KubeApiserverKeywords(standby_ssh).kill_process()
+
+    # The call is retried until the timeout, because HAProxy can keep routing requests to the killed backend until its
+    # health check marks it down. kubelet restarts kube-apiserver within seconds, so this shows that the API is
+    # reachable after the kill. It cannot tell whether the request was served by the surviving backend or by the
+    # restarted one.
+    get_logger().log_test_case_step("Verifying kubectl keeps working after the standby kube-apiserver was killed")
+    validate_equals_with_retry(
+        lambda: KubeApiHealthKeywords(ssh_connection).is_api_functional(),
+        True,
+        f"Validate that the Kubernetes API is functional after the {standby_name} kube-apiserver was killed",
+        timeout=HAPROXY_FAILOVER_TIMEOUT,
+        polling_sleep_time=2,
+    )
+
+    # The restart itself is checked further below, once the kube-apiserver is listening again.
+    get_logger().log_test_case_step(f"Verifying the killed kube-apiserver process {pre_kill_pid} on {standby_name} was replaced")
+    validate_equals_with_retry(
+        lambda: KubeApiserverKeywords(standby_ssh).get_process_pid() != pre_kill_pid,
+        True,
+        f"Validate that kube-apiserver on {standby_name} no longer runs with the killed process id {pre_kill_pid}",
+        timeout=HAPROXY_FAILOVER_TIMEOUT,
+        polling_sleep_time=2,
+    )
+
+    get_logger().log_test_case_step("Waiting for apiserver to restart and HAProxy to re-add it")
+    validate_equals_with_retry(
+        lambda: KubeApiserverKeywords(standby_ssh).is_listening(standby_name),
+        True,
+        f"Validate that kube-apiserver restarted on {standby_name} and HAProxy can re-add it",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+        polling_sleep_time=10,
+    )
+
+    # Poll until the API is functional again through HAProxy, which replaces a fixed
+    # health-check-interval sleep with a condition-driven wait for the re-added backend.
+    validate_equals_with_retry(
+        lambda: KubeApiHealthKeywords(ssh_connection).is_api_functional(),
+        True,
+        "Validate that API is fully functional after backend recovery",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+        polling_sleep_time=HAPROXY_HEALTH_CHECK_INTERVAL,
+    )
+
+    get_logger().log_test_case_step("Verifying health check configuration in haproxy.cfg")
+    for server in active_servers + standby_servers:
+        server_options = server.get_options()
+        validate_list_contains("check", server_options, f"Validate that the HAProxy backend line '{server}' enables health checks")
+        validate_list_contains("inter", server_options, f"Validate that the HAProxy backend line '{server}' sets the health check interval")
+        rise_or_fall_options = [option for option in server_options if option in ("rise", "fall")]
+        validate_greater_than(len(rise_or_fall_options), 0, f"Validate that the HAProxy backend line '{server}' sets the rise or fall health check threshold")
