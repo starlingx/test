@@ -1,9 +1,8 @@
-from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import validate_equals, validate_greater_than_or_equal
+from framework.validation.validation import validate_greater_than_or_equal
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.etcd.etcd_keywords import ETCD_EXPECTED_MEMBER_COUNT, EtcdKeywords
-from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
+from keywords.cloud_platform.system.host.system_host_controller_health_keywords import SystemHostControllerHealthKeywords
 
 
 class EtcdDestructiveTestKeywords(BaseKeyword):
@@ -34,10 +33,7 @@ class EtcdDestructiveTestKeywords(BaseKeyword):
         The conditions come from the preconditions of the test cases themselves: a healthy system with two controllers and a 3 member
         etcd cluster, both controllers unlocked, enabled and available.
         """
-        for controller in SystemHostListKeywords(self.ssh_connection).get_controllers():
-            host_state = f"{controller.get_administrative()}/{controller.get_operational()}/{controller.get_availability()}"
-            get_logger().log_info(f"Precondition check - {controller.get_host_name()} is {host_state}")
-            validate_equals(controller.is_host_healthy(), True, f"Validate that {controller.get_host_name()} is unlocked, enabled and available before it is taken down, it is {host_state}")
+        SystemHostControllerHealthKeywords(self.ssh_connection).validate_controllers_healthy()
 
         etcd_keywords = EtcdKeywords(self.ssh_connection, endpoints=self.endpoints)
         started_member_count = len(etcd_keywords.get_member_list().get_started_members())

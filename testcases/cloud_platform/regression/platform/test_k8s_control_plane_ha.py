@@ -17,6 +17,7 @@ from keywords.cloud_platform.fault_management.alarms.objects.alarm_list_object i
 from keywords.cloud_platform.haproxy.haproxy_config_keywords import HaproxyConfigKeywords
 from keywords.cloud_platform.sm.sm_keywords import SMKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
+from keywords.cloud_platform.system.host.system_host_controller_health_keywords import SystemHostControllerHealthKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_reboot_keywords import SystemHostRebootKeywords
 from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
@@ -1640,3 +1641,95 @@ def test_etcd_quorum_lost_when_two_members_down(request: FixtureRequest) -> None
     get_logger().log_test_case_step("Restarting fixed-1; verifying full cluster (3/3)")
     fixed_member_keywords.start_fixed_member(1)
     etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_FULL_QUORUM_RECOVERY_TIMEOUT)
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_api_available_during_single_backend_outage(request: FixtureRequest) -> None:
+    """
+    Verifies that the API keeps working through HAProxy while one kube-apiserver backend is down, and after that backend is restored.
+
+    The kube-apiserver of the standby controller is stopped by moving its static pod manifest out of the
+    manifests directory. Whether HAProxy spreads requests over both backends again is covered by
+    test_both_kube_apiservers_actively_serving_requests.
+
+    Preconditions:
+        - Healthy system with two controllers and HAProxy load balancing both kube-apiservers
+
+    Setup:
+        - Establish an SSH connection to the active and standby controllers
+        - Validate that both controllers are unlocked, enabled and available
+
+    Test Steps:
+        1. Verify both kube-apiserver backends are listening
+        2. Stop kube-apiserver on the standby controller
+        3. Wait for the standby kube-apiserver to stop listening
+        4. Verify the API keeps working through the remaining backend
+        5. Restore kube-apiserver on the standby controller
+        6. Wait for the standby kube-apiserver to listen again
+        7. Verify the API works through HAProxy after the backend recovered
+
+    Teardown:
+        - Restore the kube-apiserver manifest on the standby controller
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    SystemHostControllerHealthKeywords(active_ssh).validate_controllers_healthy()
+    host_list_keywords = SystemHostListKeywords(active_ssh)
+    active_name = host_list_keywords.get_active_controller().get_host_name()
+    standby_name = host_list_keywords.get_standby_controller().get_host_name()
+    standby_ssh = LabConnectionKeywords().get_standby_controller_ssh()
+
+    get_logger().log_test_case_step("Confirming both kube-apiserver backends are listening")
+    active_apiserver_listening = KubeApiserverKeywords(active_ssh).is_listening(active_name)
+    standby_apiserver_listening = KubeApiserverKeywords(standby_ssh).is_listening(standby_name)
+    validate_equals(active_apiserver_listening, True, f"Validate that kube-apiserver is listening on {active_name}")
+    validate_equals(standby_apiserver_listening, True, f"Validate that kube-apiserver is listening on {standby_name}")
+
+    # The standby kube-apiserver manifest is restored even if a validation below fails, so a failed run does not
+    # leave the standby backend disabled. restore_manifest does nothing once the manifest is back in place.
+    def _restore_manifest() -> None:
+        get_logger().log_teardown_step(f"Restore kube-apiserver manifest on {standby_name}")
+        KubeApiserverKeywords(standby_ssh).restore_manifest()
+
+    request.addfinalizer(_restore_manifest)
+
+    get_logger().log_test_case_step(f"Stopping kube-apiserver on standby controller {standby_name}")
+    KubeApiserverKeywords(standby_ssh).disable_manifest()
+
+    get_logger().log_test_case_step(f"Waiting for kube-apiserver on {standby_name} to stop listening")
+    validate_equals_with_retry(
+        lambda: KubeApiserverKeywords(standby_ssh).is_listening(standby_name),
+        False,
+        f"Validate that kube-apiserver is no longer listening on {standby_name}",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+        polling_sleep_time=10,
+    )
+
+    # HAProxy can keep routing requests to the stopped backend until its health check marks it down, so the
+    # call is retried until the timeout instead of being made once.
+    get_logger().log_test_case_step("Verifying the API keeps working through the remaining backend")
+    validate_equals_with_retry(
+        lambda: KubeApiHealthKeywords(active_ssh).is_api_functional(),
+        True,
+        f"Validate that the API works through HAProxy while the {standby_name} backend is down",
+        timeout=HAPROXY_FAILOVER_TIMEOUT,
+        polling_sleep_time=2,
+    )
+
+    get_logger().log_test_case_step(f"Restoring kube-apiserver on standby controller {standby_name}")
+    KubeApiserverKeywords(standby_ssh).restore_manifest()
+
+    get_logger().log_test_case_step(f"Waiting for kube-apiserver on {standby_name} to listen again")
+    validate_equals_with_retry(
+        lambda: KubeApiserverKeywords(standby_ssh).is_listening(standby_name),
+        True,
+        f"Validate that kube-apiserver is listening again on {standby_name}",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+        polling_sleep_time=10,
+    )
+
+    get_logger().log_test_case_step("Verifying the API works through HAProxy after the backend recovered")
+    api_functional = KubeApiHealthKeywords(active_ssh).wait_for_api_functional(timeout=API_RECOVERY_TIMEOUT)
+    validate_equals(api_functional, True, "Validate that the API works through HAProxy after the standby backend recovered")
+    active_apiserver_listening = KubeApiserverKeywords(active_ssh).is_listening(active_name)
+    validate_equals(active_apiserver_listening, True, f"Validate that kube-apiserver is still listening on {active_name}")
