@@ -33,6 +33,7 @@ from keywords.k8s.deployments.kubectl_patch_deployments_keywords import KubectlP
 from keywords.k8s.node.kubectl_nodes_keywords import KubectlNodesKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 from keywords.linux.containerd.containerd_config_keywords import ContainerdConfigKeywords
+from keywords.linux.drbd.drbd_keywords import DrbdKeywords
 from keywords.linux.pgrep.pgrep_keywords import PgrepKeywords
 from keywords.linux.ss.ss_keywords import SsKeywords
 from keywords.network.ip_address_keywords import IPAddressKeywords
@@ -52,6 +53,9 @@ ETCD_FULL_QUORUM_RECOVERY_TIMEOUT = 300
 CONTROLLER_REBOOT_TIMEOUT = 1800
 SWACT_TIMEOUT = 300
 WORKLOAD_TEST_REPLICAS = 3
+ETCD_FIXED_DATA_DIR = "/opt/etcd-fixed/"
+ETCD_FLOATING_DATA_DIR = "/opt/etcd/"
+ETCD_DRBD_RESOURCE_NAME = "drbd-etcd"
 API_RECOVERY_TIMEOUT = 300
 HAPROXY_LOAD_BALANCER_PORT = 6443
 HAPROXY_SERVICE_NAME = "haproxy"
@@ -1968,3 +1972,49 @@ def test_etcd_quorum_maintained_one_member_down(request: FixtureRequest) -> None
     fixed_1_endpoints = EtcdKeywords.build_endpoints(fixed_1_unit_addresses[:1])
     rejoined_member_value = EtcdKeywords(active_ssh, endpoints=fixed_1_endpoints).get(test_key)
     validate_equals(rejoined_member_value, test_value, f"Validate that fixed-1 on {fixed_1_host_name} at {fixed_1_endpoints} holds {test_key} that was written while it was down")
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_fixed_etcd_local_storage_floating_on_drbd() -> None:
+    """
+    Verifies the storage architecture: fixed etcd members use local storage (/opt/etcd-fixed/)
+    that is NOT on DRBD, while the floating etcd member uses DRBD-replicated storage (/opt/etcd/).
+
+    Preconditions:
+        - Healthy AIO-DX system with fixed and floating etcd members
+
+    Setup:
+        - Establish an SSH connection to the active and standby controllers
+
+    Test Steps:
+        1. Verify the fixed etcd data directory exists on both controllers
+        2. Verify the fixed etcd data directory is not on a DRBD device on either controller
+        3. Verify the floating etcd data directory is on a DRBD device on the active controller
+        4. Verify the drbd-etcd resource is connected and UpToDate
+
+    Teardown:
+        - None
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    host_list_keywords = SystemHostListKeywords(active_ssh)
+    active_name = host_list_keywords.get_active_controller().get_host_name()
+    standby_name = host_list_keywords.get_standby_controller().get_host_name()
+    standby_ssh = LabConnectionKeywords().get_standby_controller_ssh()
+    controller_connections = {active_name: active_ssh, standby_name: standby_ssh}
+
+    get_logger().log_test_case_step(f"Checking {ETCD_FIXED_DATA_DIR} exists on {active_name} and {standby_name}")
+    for host_name, host_ssh in controller_connections.items():
+        validate_equals(FileKeywords(host_ssh).path_exists(ETCD_FIXED_DATA_DIR), True, f"Validate that {ETCD_FIXED_DATA_DIR} exists on {host_name}")
+
+    get_logger().log_test_case_step(f"Verifying {ETCD_FIXED_DATA_DIR} is NOT on DRBD on {active_name} and {standby_name}")
+    for host_name, host_ssh in controller_connections.items():
+        validate_equals(DrbdKeywords(host_ssh).is_path_on_drbd(ETCD_FIXED_DATA_DIR), False, f"Validate that {ETCD_FIXED_DATA_DIR} is NOT mounted on a DRBD device on {host_name}")
+
+    get_logger().log_test_case_step(f"Verifying {ETCD_FLOATING_DATA_DIR} IS on DRBD on {active_name}")
+    validate_equals(DrbdKeywords(active_ssh).is_path_on_drbd(ETCD_FLOATING_DATA_DIR), True, f"Validate that {ETCD_FLOATING_DATA_DIR} IS mounted on a DRBD device on {active_name}")
+
+    get_logger().log_test_case_step("Verifying drbdadm status shows connected/synced")
+    drbd_keywords = DrbdKeywords(active_ssh)
+    validate_equals(drbd_keywords.is_resource_connected(ETCD_DRBD_RESOURCE_NAME), True, f"Validate that DRBD {ETCD_DRBD_RESOURCE_NAME} shows a connected/healthy connection state")
+    validate_equals(drbd_keywords.is_resource_synced(ETCD_DRBD_RESOURCE_NAME), True, f"Validate that DRBD {ETCD_DRBD_RESOURCE_NAME} shows UpToDate (synced) state")
