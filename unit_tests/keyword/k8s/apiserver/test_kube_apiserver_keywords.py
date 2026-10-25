@@ -1,4 +1,4 @@
-"""Unit tests for the kube-apiserver keywords: whether it is listening on its direct port."""
+"""Unit tests for the kube-apiserver keywords: manifest parsing and whether it is listening on its direct port."""
 
 from unittest.mock import MagicMock, NonCallableMagicMock, patch
 
@@ -9,24 +9,40 @@ from keywords.k8s.apiserver.kube_apiserver_keywords import KUBE_APISERVER_DIRECT
 
 SS_KEYWORDS = "keywords.k8s.apiserver.kube_apiserver_keywords.SsKeywords"
 
+MANIFEST = [
+    "spec:\n",
+    "  containers:\n",
+    "  - command:\n",
+    "    - kube-apiserver\n",
+    "    # - --bind-address=10.9.9.9\n",
+    "    - --advertise-address=192.168.206.2\n",
+    "    - --etcd-servers=https://192.168.206.1:2379\n",
+    '    - "--bind-address=FD01:0:0:0:0:0:0:2"\n',
+    "    - --audit-log-path=/var/log/--bind-address=10.8.8.8\n",
+]
 
-def build_keywords() -> KubeApiserverKeywords:
-    """Build the keywords on a mocked SSH connection.
+
+def build_keywords(manifest: list[str] = ()) -> KubeApiserverKeywords:
+    """Build the keywords on a mocked SSH connection that reads the given manifest.
 
     A non-callable mock is required because BaseKeyword.__getattribute__ wraps callable attributes with its
     keyword-logging hook.
+
+    Args:
+        manifest (list[str]): the lines of the manifest that the mocked connection returns, for the tests that read it.
 
     Returns:
         KubeApiserverKeywords: keywords built on the mocked connection.
     """
     ssh_connection = NonCallableMagicMock(spec=SSHConnection)
+    ssh_connection.send_as_sudo.return_value = list(manifest)
     return KubeApiserverKeywords(ssh_connection)
 
 
 @pytest.fixture(autouse=True)
 def mock_loggers():
     """Replace the loggers, which need a logger configuration that unit tests do not have."""
-    with patch("keywords.base_keyword.get_logger"):
+    with patch("keywords.k8s.apiserver.kube_apiserver_keywords.get_logger"), patch("keywords.base_keyword.get_logger"), patch("framework.validation.validation.get_logger"):
         yield
 
 
@@ -42,6 +58,27 @@ def build_listening_socket(port: int) -> MagicMock:
     listening_socket = MagicMock()
     listening_socket.get_port.return_value = port
     return listening_socket
+
+
+def test_bind_address_ignores_comments_and_unrelated_arguments():
+    """Only the line that is the flag itself is read, and the address is normalized."""
+    assert build_keywords(MANIFEST).get_bind_address("controller-0") == "fd01::2"
+
+
+def test_advertise_address_is_read_on_its_own():
+    """The advertise address is its own lookup, so the caller knows which flag the address came from."""
+    assert build_keywords(MANIFEST).get_advertise_address("controller-0") == "192.168.206.2"
+
+
+def test_missing_flag_returns_none():
+    """A manifest that does not declare the flag gives None."""
+    assert build_keywords(["    - --etcd-servers=https://192.168.206.1:2379\n"]).get_bind_address("controller-0") is None
+
+
+def test_duplicated_flag_fails():
+    """A flag declared twice is an error."""
+    with pytest.raises(Exception):
+        build_keywords(["    - --bind-address=10.0.0.1\n", "    - --bind-address=10.0.0.2\n"]).get_bind_address("controller-0")
 
 
 def test_is_listening_true_when_the_direct_port_is_among_the_sockets():
