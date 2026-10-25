@@ -1,8 +1,11 @@
 import time
+from urllib.parse import urlparse
 
+import yaml
 from pytest import FixtureRequest, mark
 
 from framework.logging.automation_logger import get_logger
+from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_not_equals, validate_str_contains
 from keywords.cloud_platform.etcd.etcd_address_keywords import EtcdAddressKeywords
 from keywords.cloud_platform.etcd.etcd_destructive_test_keywords import EtcdDestructiveTestKeywords
@@ -17,13 +20,18 @@ from keywords.cloud_platform.system.host.system_host_swact_keywords import Syste
 from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.api_health.kube_api_health_keywords import KubeApiHealthKeywords
 from keywords.k8s.apiserver.kube_apiserver_keywords import KubeApiserverKeywords
+from keywords.k8s.node.kubectl_nodes_keywords import KubectlNodesKeywords
 from keywords.linux.pgrep.pgrep_keywords import PgrepKeywords
 from keywords.network.ip_address_keywords import IPAddressKeywords
 
+ADMIN_CONF_PATH = "/etc/kubernetes/admin.conf"
+# A compute has no admin.conf. Its kubelet reaches the kube-apiserver through the server of kubelet.conf.
+KUBELET_CONF_PATH = "/etc/kubernetes/kubelet.conf"
 ETCD_RECOVERY_TIMEOUT = 120
 ETCD_QUORUM_MEMBER_COUNT = 2
 CONTROLLER_REBOOT_TIMEOUT = 1800
 API_RECOVERY_TIMEOUT = 300
+HAPROXY_LOAD_BALANCER_PORT = 6443
 HAPROXY_HEALTH_CHECK_INTERVAL = 15
 HAPROXY_FAILOVER_TIMEOUT = 30
 SWACT_CYCLES = 3
@@ -88,6 +96,48 @@ def cleanup_etcd_key(endpoints: list[str], key: str) -> None:
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
     deleted_count = EtcdKeywords(ssh_connection, endpoints=endpoints).delete(key)
     validate_equals(deleted_count, 1, f"Validate that the test key {key} was deleted from etcd")
+
+
+def get_kubeconfig_server_url(ssh_connection: SSHConnection, host_name: str, kubeconfig_path: str) -> str:
+    """
+    Gets the 'server' URL that a kubeconfig file uses to reach the kube-apiserver on the given host
+
+    Args:
+        ssh_connection (SSHConnection): the ssh connection to the host
+        host_name (str): the name of the host, used for logging purposes
+        kubeconfig_path (str): the kubeconfig file to read, for example admin.conf on a controller or kubelet.conf on a compute
+
+    Returns:
+        str: the server URL configured in the kubeconfig file
+    """
+    # The file is read through the non interactive sudo path. The interactive one returns the login banner, the prompt
+    # and the sudo password prompt together with the file, which the yaml parser cannot read. A kubeconfig embeds its
+    # certificates and is a few kilobytes, so the 1 MiB limit only guards against reading a wrong file.
+    kubeconfig_content = FileKeywords(ssh_connection).read_file_patterns([kubeconfig_path], max_file_bytes=1048576, use_sudo=True).get_file_content(kubeconfig_path)
+    kubeconfig = yaml.safe_load(kubeconfig_content)
+    clusters = kubeconfig["clusters"]
+    validate_equals(len(clusters), 1, f"Validate that a single cluster entry was found in {kubeconfig_path} on {host_name}")
+    server_url = clusters[0]["cluster"]["server"]
+    get_logger().log_info(f"{host_name} - {kubeconfig_path} server entry is {server_url}")
+    return server_url
+
+
+def validate_server_url_is_load_balancer(server_url: str, expected_addresses: list[str], host_name: str) -> None:
+    """
+    Validates that the given admin.conf server URL points to the HAProxy load balancer
+
+    The scheme, the address and the port are validated in that order, and the first one that is wrong
+    fails the validation with a message that names the host and the part of the URL that is wrong.
+
+    Args:
+        server_url (str): the server URL taken from admin.conf
+        expected_addresses (list[str]): the cluster-host floating addresses the load balancer listens on
+        host_name (str): the name of the host, used for logging purposes
+    """
+    parsed_url = urlparse(server_url)
+    validate_equals(parsed_url.scheme, "https", f"Validate that the {host_name} server URL uses https")
+    validate_list_contains(IPAddressKeywords.normalize_ip_address(parsed_url.hostname), expected_addresses, f"Validate that the {host_name} server URL uses the cluster-host floating address")
+    validate_equals(parsed_url.port, HAPROXY_LOAD_BALANCER_PORT, f"Validate that the {host_name} server URL uses the HAProxy load balancer port")
 
 
 @mark.p2
@@ -625,3 +675,99 @@ def test_haproxy_backend_configuration_dual_apiserver(request: FixtureRequest):
         validate_list_contains("inter", server_options, f"Validate that the HAProxy backend line '{server}' sets the health check interval")
         rise_or_fall_options = [option for option in server_options if option in ("rise", "fall")]
         validate_greater_than(len(rise_or_fall_options), 0, f"Validate that the HAProxy backend line '{server}' sets the rise or fall health check threshold")
+
+
+@mark.p1
+@mark.lab_has_standby_controller
+def test_admin_conf_uses_haproxy_load_balancer_address() -> None:
+    """
+    Test case to validate that admin.conf points at the HAProxy load balancer instead of a single kube-apiserver
+
+    On an active/active control plane, HAProxy runs on the active controller and spreads the API requests
+    over the kube-apiserver instances of both controllers. For that to happen, kubectl must reach the cluster
+    through the load balancer address rather than through the address of one specific kube-apiserver.
+
+    Preconditions:
+        - Healthy system with two controllers (AIO-DX or standard, with or without workers) and HAProxy load balancing the kube-apiservers
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Collect the cluster-host floating addresses
+
+    Test Steps:
+        1. Verify the admin.conf server URL of each controller is the HAProxy load balancer address and is the same on both
+        2. Verify kubectl reaches the cluster through the load balancer from each controller and lists every node as Ready
+
+    Teardown:
+        - None
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    expected_addresses = EtcdAddressKeywords(ssh_connection).get_cluster_host_addresses().get_floating_addresses()
+    controllers = SystemHostListKeywords(ssh_connection).get_system_host_list().get_controllers()
+
+    server_urls = {}
+    for controller in controllers:
+        host_name = controller.get_host_name()
+        get_logger().log_test_case_step(f"Validating the {ADMIN_CONF_PATH} server entry on {host_name}")
+        controller_ssh = LabConnectionKeywords().get_ssh_for_hostname(host_name)
+        server_urls[host_name] = get_kubeconfig_server_url(controller_ssh, host_name, ADMIN_CONF_PATH)
+        validate_server_url_is_load_balancer(server_urls[host_name], expected_addresses, host_name)
+
+    # The load balancer address must not depend on which controller is currently active.
+    unique_server_urls = set(server_urls.values())
+    validate_equals(len(unique_server_urls), 1, f"Validate that every controller uses the same server URL, found {server_urls}")
+
+    expected_node_names = [controller.get_host_name() for controller in controllers]
+    for controller in controllers:
+        host_name = controller.get_host_name()
+        get_logger().log_test_case_step(f"Validating that kubectl reaches the cluster through the load balancer from {host_name}")
+        controller_ssh = LabConnectionKeywords().get_ssh_for_hostname(host_name)
+        # Query nodes from this controller through its own admin.conf. openrc is not sourced, so the
+        # standby controller does not print the "credentials can only be loaded from the active
+        # controller" banner, and kubectl only needs the KUBECONFIG that admin.conf provides.
+        nodes = KubectlNodesKeywords(controller_ssh, ADMIN_CONF_PATH, use_openrc=False).get_kubectl_nodes().get_nodes()
+        node_names = [node.get_name() for node in nodes]
+        for expected_node_name in expected_node_names:
+            validate_list_contains(expected_node_name, node_names, f"Validate that {expected_node_name} is listed by kubectl on {host_name}")
+
+        for node in nodes:
+            validate_equals(node.get_status(), "Ready", f"Validate that node {node.get_name()} is Ready when queried from {host_name}")
+
+
+@mark.p1
+@mark.lab_has_standby_controller
+@mark.lab_has_compute
+def test_compute_kubelet_uses_cluster_host_floating_address() -> None:
+    """
+    Test case to validate that the kubelet of each compute reaches the kube-apiserver through the cluster-host floating address
+
+    A compute has no admin.conf, and its kubelet reaches the kube-apiserver through the server of kubelet.conf.
+    That server has to be the cluster-host floating address, which follows the active controller, rather than the
+    address of one controller, so that the compute keeps reaching the API after a swact or the loss of a controller.
+    The port is not validated, because the kubelet of a compute uses the kube-apiserver port rather than the HAProxy
+    load balancer port that admin.conf uses on a controller.
+
+    Preconditions:
+        - Healthy system with two controllers and at least one compute
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Collect the cluster-host floating addresses
+
+    Test Steps:
+        1. Verify the kubelet.conf server URL of each compute uses https and the cluster-host floating address
+
+    Teardown:
+        - None
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    expected_addresses = EtcdAddressKeywords(ssh_connection).get_cluster_host_addresses().get_floating_addresses()
+    computes = SystemHostListKeywords(ssh_connection).get_system_host_list().get_computes()
+
+    for compute in computes:
+        host_name = compute.get_host_name()
+        get_logger().log_test_case_step(f"Validating the {KUBELET_CONF_PATH} server entry on {host_name}")
+        compute_ssh = LabConnectionKeywords().get_ssh_for_hostname(host_name)
+        server_url = urlparse(get_kubeconfig_server_url(compute_ssh, host_name, KUBELET_CONF_PATH))
+        validate_equals(server_url.scheme, "https", f"Validate that the {KUBELET_CONF_PATH} server URL of {host_name} uses https")
+        validate_list_contains(IPAddressKeywords.normalize_ip_address(server_url.hostname), expected_addresses, f"Validate that the {KUBELET_CONF_PATH} server URL of {host_name} uses the cluster-host floating address")
