@@ -1,6 +1,7 @@
 import json
 import shlex
 import time
+from typing import Optional
 
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
@@ -8,7 +9,9 @@ from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import fail, validate_greater_than_or_equal
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.etcd.objects.etcd_certificate_san_output import EtcdCertificateSanOutput
+from keywords.cloud_platform.etcd.objects.etcd_delete_output import EtcdDeleteOutput
 from keywords.cloud_platform.etcd.objects.etcd_endpoint_health_object import EtcdEndpointHealthObject
+from keywords.cloud_platform.etcd.objects.etcd_get_output import EtcdGetOutput
 
 ETCD_CA_CERT_PATH = "/etc/etcd/ca.crt"
 ETCD_CLIENT_CERT_PATH = "/etc/etcd/etcd-client.crt"
@@ -133,6 +136,65 @@ class EtcdKeywords(BaseKeyword):
         """
         endpoint_health_objects = self.get_endpoint_health(endpoints=endpoints)
         return len(list(filter(lambda health: health.is_healthy(), endpoint_health_objects)))
+
+    def put(self, key: str, value: str) -> None:
+        """
+        Writes a key into etcd
+
+        Args:
+            key (str): the key to write
+            value (str): the value to write
+        """
+        output = self._run_etcdctl(f"put {shlex.quote(key)} {shlex.quote(value)}").strip()
+        get_logger().log_info(f"etcd put {key} -> {output}")
+
+    def put_allow_errors(self, key: str, value: str) -> str:
+        """
+        Writes a key into etcd and returns the etcdctl output, which holds the error message when the write fails
+
+        A failed write is a valid outcome for a negative test, for example when the etcd cluster has lost its quorum, so the
+        return code is not validated and the caller checks the returned text.
+
+        Args:
+            key (str): the key to write
+            value (str): the value to write
+
+        Returns:
+            str: the output of etcdctl, 'OK' when etcd confirmed the write and the error message otherwise
+        """
+        output = self._run_etcdctl(f"put {shlex.quote(key)} {shlex.quote(value)}", allow_failure=True).strip()
+        get_logger().log_info(f"etcd put {key} -> {output}")
+        return output
+
+    def get(self, key: str) -> Optional[str]:
+        """
+        Reads a key from etcd
+
+        Args:
+            key (str): the key to read
+
+        Returns:
+            Optional[str]: the value stored under the key, or None when the key does not exist
+        """
+        output = self._run_etcdctl(f"get {shlex.quote(key)} -w json")
+        value = EtcdGetOutput(output).get_value()
+        get_logger().log_info(f"etcd get {key} -> {value!r}")
+        return value
+
+    def delete(self, key: str) -> int:
+        """
+        Deletes a key from etcd
+
+        Args:
+            key (str): the key to delete
+
+        Returns:
+            int: the number of deleted keys, 0 when the key did not exist
+        """
+        output = self._run_etcdctl(f"del {shlex.quote(key)} -w json")
+        deleted_count = EtcdDeleteOutput(output).get_deleted_count()
+        get_logger().log_info(f"etcd del {key} -> {deleted_count} deleted")
+        return deleted_count
 
     def wait_for_healthy_endpoints(self, expected_count: int, endpoints: list[str] = None, timeout: int = 300, polling_interval: int = 10) -> int:
         """
