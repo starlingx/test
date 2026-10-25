@@ -1880,3 +1880,91 @@ def test_etcd_data_consistency_across_all_members(request: FixtureRequest) -> No
 
     get_logger().log_test_case_step("Verifying all members are healthy after the cross-member writes")
     EtcdKeywords(active_ssh, endpoints=endpoints).wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_etcd_quorum_maintained_one_member_down(request: FixtureRequest) -> None:
+    """
+    Verifies that etcd quorum is maintained when one member is stopped, that writes still succeed
+    with 2 out of 3 members, the Kubernetes API is unaffected, and the stopped member rejoins
+    as a healthy voter after restart.
+
+    Preconditions:
+        - Healthy AIO-DX system with a 3-member etcd cluster
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Build the etcd endpoints for the system
+        - Validate destructive-test preconditions
+
+    Test Steps:
+        1. Verify all 3 etcd members are healthy
+        2. Stop fixed-1
+        3. Verify the cluster stays operational with 2 healthy members
+        4. Write a new key while one member is down
+        5. Verify the Kubernetes API is unaffected
+        6. Start fixed-1 again
+        7. Verify fixed-1 rejoined as a voting member and holds the key written while it was down
+
+    Teardown:
+        - Ensure the stopped fixed member is started and remove the test key
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    address_keywords = EtcdAddressKeywords(active_ssh)
+    endpoints = address_keywords.get_all_etcd_endpoints()
+    EtcdDestructiveTestKeywords(active_ssh, endpoints).validate_preconditions()
+    etcd_keywords = EtcdKeywords(active_ssh, endpoints=endpoints)
+    fixed_member_keywords = EtcdFixedMemberKeywords(active_ssh, endpoints=endpoints)
+    test_key = "/ha-test/quorum-one-down"
+    test_value = f"quorum-one-down-{int(time.time())}"
+
+    # fixed-1 is started again even when the test fails partway through, so a mid test failure
+    # does not leave the cluster with a stopped member on the lab.
+    def _restore_member() -> None:
+        get_logger().log_teardown_step("Ensure fixed-1 etcd member is started")
+        fixed_member_keywords.start_fixed_member(1)
+        etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+    request.addfinalizer(_restore_member)
+
+    get_logger().log_test_case_step("Confirming 3 etcd members are healthy")
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+    get_logger().log_test_case_step("Stopping fixed-1")
+    fixed_member_keywords.stop_fixed_member(1)
+
+    get_logger().log_test_case_step("Verifying cluster operational with 2 healthy members")
+    validate_equals_with_retry(
+        etcd_keywords.get_healthy_endpoint_count,
+        ETCD_QUORUM_MEMBER_COUNT,
+        f"Validate that {ETCD_QUORUM_MEMBER_COUNT} members are healthy after stopping fixed-1",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+    )
+
+    get_logger().log_test_case_step("Writing a new key with one member down")
+    # put fails on a non zero return code, so a write that etcd did not commit stops the test here. The key is
+    # deleted by a finalizer that runs while the cluster still holds quorum.
+    etcd_keywords.put(test_key, test_value)
+    request.addfinalizer(lambda: cleanup_etcd_key(endpoints, test_key))
+
+    get_logger().log_test_case_step("Verifying Kubernetes API is unaffected")
+    api_functional = KubeApiHealthKeywords(active_ssh).is_api_functional()
+    validate_equals(api_functional, True, "Validate that Kubernetes API is functional with one etcd member down")
+
+    get_logger().log_test_case_step("Restarting fixed-1")
+    fixed_member_keywords.start_fixed_member(1)
+
+    get_logger().log_test_case_step("Verifying member rejoins as healthy voter")
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+    voting_member_count = etcd_keywords.get_member_list().get_voting_member_count()
+    validate_equals(voting_member_count, ETCD_EXPECTED_MEMBER_COUNT, f"Validate that all {ETCD_EXPECTED_MEMBER_COUNT} etcd members are voting members after the restart")
+
+    # The controller that hosts fixed-1 is read from the etcd member list, and the client url of the member is built
+    # from the unit address of that controller. A linearizable read served by that member only returns once the member
+    # has applied the write, which proves it caught up with the key that was written while it was down.
+    fixed_1_host_name = fixed_member_keywords.get_fixed_member_host_name(1)
+    fixed_1_unit_addresses = address_keywords.get_cluster_host_addresses().get_unit_addresses(fixed_1_host_name)
+    fixed_1_endpoints = EtcdKeywords.build_endpoints(fixed_1_unit_addresses[:1])
+    rejoined_member_value = EtcdKeywords(active_ssh, endpoints=fixed_1_endpoints).get(test_key)
+    validate_equals(rejoined_member_value, test_value, f"Validate that fixed-1 on {fixed_1_host_name} at {fixed_1_endpoints} holds {test_key} that was written while it was down")
