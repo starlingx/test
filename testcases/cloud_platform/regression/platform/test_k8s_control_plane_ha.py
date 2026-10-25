@@ -24,8 +24,12 @@ from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.api_health.kube_api_health_keywords import KubeApiHealthKeywords
 from keywords.k8s.apiserver.kube_apiserver_keywords import KUBE_APISERVER_DIRECT_PORT, KubeApiserverKeywords
 from keywords.k8s.configmap.kubectl_get_configmap_keywords import KubectlGetConfigmapKeywords
+from keywords.k8s.deployments.kubectl_create_deployments_keywords import KubectlCreateDeploymentsKeywords
+from keywords.k8s.deployments.kubectl_delete_deployments_keywords import KubectlDeleteDeploymentsKeywords
+from keywords.k8s.deployments.kubectl_get_deployments_keywords import KubectlGetDeploymentsKeywords
 from keywords.k8s.node.kubectl_nodes_keywords import KubectlNodesKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
+from keywords.linux.containerd.containerd_config_keywords import ContainerdConfigKeywords
 from keywords.linux.pgrep.pgrep_keywords import PgrepKeywords
 from keywords.linux.ss.ss_keywords import SsKeywords
 from keywords.network.ip_address_keywords import IPAddressKeywords
@@ -251,6 +255,20 @@ def get_active_controller_name_or_none(ssh_connection: SSHConnection) -> str | N
     except (AssertionError, KeywordException, OSError) as exception:
         get_logger().log_info(f"The active controller cannot be read yet: {exception}")
         return None
+
+
+def cleanup_deployment_by_name(deployment_name: str) -> None:
+    """
+    Deletes a test deployment from the cluster if it exists
+
+    Args:
+        deployment_name (str): the name of the deployment to delete
+
+    Returns: None
+    """
+    get_logger().log_teardown_step(f"Delete test deployment {deployment_name}")
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    KubectlDeleteDeploymentsKeywords(ssh_connection).cleanup_deployment(deployment_name)
 
 
 @mark.p2
@@ -1259,3 +1277,147 @@ def test_system_recovers_on_uncontrolled_loss_of_active_controller(request: Fixt
 
     get_logger().log_test_case_step("Validating that the 3 member etcd cluster re-forms")
     etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=CONTROLLER_REBOOT_TIMEOUT)
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_system_unaffected_by_loss_of_standby_controller(request: FixtureRequest):
+    """
+    Test case to validate that losing the standby controller does not disturb the running system
+
+    The standby controller is force rebooted to stand in for a power failure or a crash. Unlike
+    the loss of the active controller, this must be a non event: the etcd cluster keeps quorum
+    with its two remaining members, the Kubernetes API keeps serving both reads and writes, and
+    the service manager must not swact, because the controller that was lost was not the one
+    running the services.
+
+    This test case is destructive. It force reboots a controller and it only runs when the etcd
+    cluster is fully healthy beforehand, because taking a member down from an already degraded
+    cluster would drop it below quorum.
+
+    Preconditions:
+        - Healthy AIO-DX system with a 3-member etcd cluster
+        - Both controllers unlocked, enabled and available
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Validate destructive-test preconditions and record baseline alarms
+        - Read the sandbox image of the active controller, which the workload runs
+
+    Test Steps:
+        1. Identify the active and the standby controllers
+        2. Write a test key into etcd
+        3. Force reboot the standby controller
+        4. Wait for the standby controller to go down
+        5. Verify etcd keeps quorum while the standby controller is down
+        6. Verify the Kubernetes API still serves reads and writes
+        7. Verify the same controller is still active
+        8. Wait for the standby controller to come back up
+        9. Verify the 3 member etcd cluster is fully healthy again and no new alarm is raised
+
+    Teardown:
+        - Delete the test deployment created during the test
+        - Delete the test key written into etcd
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    endpoints = EtcdAddressKeywords(ssh_connection).get_all_etcd_endpoints()
+
+    # The precondition is checked before anything is rebooted, so an already degraded cluster
+    # stops the test instead of being pushed below quorum by it.
+    EtcdDestructiveTestKeywords(ssh_connection, endpoints).validate_preconditions()
+    test_deployment_name = f"standby-loss-workload-{int(time.time())}"
+
+    # The alarms already raised before the test starts are recorded, so that the check at the end
+    # asks for no new alarm rather than for a completely alarm free system, which would fail on a
+    # lab that was already carrying an unrelated alarm.
+    baseline_alarms = {(alarm.get_alarm_id(), alarm.get_entity_id()) for alarm in AlarmListKeywords(ssh_connection).alarm_list()}
+    get_logger().log_info(f"The alarms already raised before the test starts are {sorted(baseline_alarms)}")
+
+    get_logger().log_test_case_step("Identifying the active and the standby controllers")
+    host_list_keywords = SystemHostListKeywords(ssh_connection)
+    original_active_name = host_list_keywords.get_active_controller().get_host_name()
+    standby_name = host_list_keywords.get_standby_controller().get_host_name()
+    get_logger().log_info(f"The active controller is {original_active_name} and the standby controller is {standby_name}")
+    test_key = "/failover/standby-loss"
+    test_value = f"standby-loss-{int(time.time())}"
+
+    # The workload runs the sandbox image, which containerd keeps on every host that runs pods, so the pod starts
+    # without pulling an image and the test does not need a registry. The deployment finalizer is registered before
+    # the deployment is created, so a failure at any step still leaves the lab as it was found.
+    workload_image = ContainerdConfigKeywords(ssh_connection).get_sandbox_image()
+    request.addfinalizer(lambda: cleanup_deployment_by_name(test_deployment_name))
+
+    get_logger().log_test_case_step(f"Writing {test_key} into etcd")
+    EtcdKeywords(ssh_connection, endpoints=endpoints).put(test_key, test_value)
+    request.addfinalizer(lambda: cleanup_etcd_key(endpoints, test_key))
+
+    get_logger().log_test_case_step(f"Force rebooting the standby controller {standby_name}")
+    previous_uptime = force_reboot_controller(standby_name)
+
+    # The active controller is untouched by this test, so it stays the point of control throughout.
+    active_ssh = LabConnectionKeywords().get_ssh_for_hostname(original_active_name)
+
+    # The forced reboot starts a few seconds after force_reboot_controller returns, so the test waits until the
+    # fixed etcd member of the standby controller stops answering. The checks below then run while the standby
+    # is really down.
+    get_logger().log_test_case_step(f"Waiting for {standby_name} to go down")
+    validate_equals_with_retry(
+        lambda: EtcdKeywords(active_ssh, endpoints=endpoints).get_healthy_endpoint_count(),
+        ETCD_QUORUM_MEMBER_COUNT,
+        f"Validate that the etcd member of {standby_name} stopped answering, which shows that {standby_name} is down",
+        timeout=SWACT_TIMEOUT,
+        polling_sleep_time=5,
+    )
+
+    get_logger().log_test_case_step("Validating that etcd keeps quorum while the standby controller is down")
+    etcd_keywords = EtcdKeywords(active_ssh, endpoints=endpoints)
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_QUORUM_MEMBER_COUNT, timeout=API_RECOVERY_TIMEOUT)
+
+    get_logger().log_test_case_step("Validating that the Kubernetes API still serves reads")
+    api_available = KubeApiHealthKeywords(active_ssh).is_api_functional()
+    validate_equals(api_available, True, f"Validate that the Kubernetes API still answers reads while {standby_name} is down")
+
+    # A write proves more than a read, because a read can be served from a cache while the
+    # cluster is degraded, whereas a write has to reach etcd and be committed.
+    get_logger().log_test_case_step(f"Validating that the Kubernetes API still serves writes by creating the deployment {test_deployment_name}")
+    KubectlCreateDeploymentsKeywords(active_ssh).create_deployment(test_deployment_name, workload_image)
+    deployments = KubectlGetDeploymentsKeywords(active_ssh).get_deployments().get_deployments()
+    deployment_names = [deployment.get_name() for deployment in deployments]
+    validate_list_contains(test_deployment_name, deployment_names, f"Validate that the deployment {test_deployment_name} was created while {standby_name} is down")
+
+    get_logger().log_test_case_step(f"Validating that {original_active_name} is still the active controller")
+    validate_equals_with_retry(
+        lambda: get_active_controller_name_or_none(active_ssh),
+        original_active_name,
+        f"Validate that {original_active_name} is still the active controller, so that losing {standby_name} did not cause a swact",
+        timeout=SWACT_TIMEOUT,
+        polling_sleep_time=10,
+    )
+
+    get_logger().log_test_case_step(f"Waiting for {standby_name} to come back up")
+    host_recovered = SystemHostRebootKeywords(active_ssh).wait_for_force_reboot(standby_name, previous_uptime, reboot_timeout=CONTROLLER_REBOOT_TIMEOUT)
+    validate_equals(host_recovered, True, f"Validate that {standby_name} came back online, unlocked, enabled and available")
+
+    get_logger().log_test_case_step("Validating that the 3 member etcd cluster recovers fully")
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=CONTROLLER_REBOOT_TIMEOUT)
+    observed_value = etcd_keywords.get(test_key)
+    validate_equals(observed_value, test_value, f"Validate that {test_key} still holds the value that was committed before the standby was lost")
+
+    # The test case asks for a fully recovered system with no new alarms. Only the alarms that were
+    # not already there before the test are looked at, so an unrelated alarm carried by the lab
+    # beforehand is not reported as damage caused by this test case. Transient alarms raised by the
+    # reboot itself (for example a brief configuration-out-of-date on the recovering controller) are
+    # given time to clear, so the check polls until no new alarm remains rather than snapshotting once.
+    def _new_alarms() -> list:
+        final_alarms = {(alarm.get_alarm_id(), alarm.get_entity_id()) for alarm in AlarmListKeywords(active_ssh).alarm_list()}
+        return sorted(final_alarms - baseline_alarms)
+
+    # Poll until no new alarm remains, giving transient reboot alarms time to clear, instead
+    # of a hand-rolled sleep loop.
+    validate_equals_with_retry(
+        _new_alarms,
+        [],
+        f"Validate that losing {standby_name} left no new alarm behind, the alarms before the test were {sorted(baseline_alarms)}",
+        timeout=API_RECOVERY_TIMEOUT,
+        polling_sleep_time=15,
+    )
