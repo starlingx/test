@@ -43,6 +43,10 @@ KUBEADM_CONFIG_NAMESPACE = "kube-system"
 KUBEADM_CONFIG_DATA_KEY = "ClusterConfiguration"
 ETCD_RECOVERY_TIMEOUT = 120
 ETCD_QUORUM_MEMBER_COUNT = 2
+# Recovering from a full quorum loss (two fixed members stopped at once) takes longer than a
+# single-member restart, because both members must rejoin and re-sync, so a larger timeout is
+# used for that specific recovery.
+ETCD_FULL_QUORUM_RECOVERY_TIMEOUT = 300
 CONTROLLER_REBOOT_TIMEOUT = 1800
 SWACT_TIMEOUT = 300
 WORKLOAD_TEST_REPLICAS = 3
@@ -525,7 +529,6 @@ def test_etcd_cluster_health_reflects_member_state(request: FixtureRequest) -> N
 
 @mark.p2
 @mark.lab_has_standby_controller
-@mark.lab_is_aio
 def test_etcd_alarm_850003_raised_on_degraded_cluster(request: FixtureRequest):
     """
     Verifies that alarm 850.003 is raised when an etcd member is stopped and clears after recovery.
@@ -908,7 +911,6 @@ def test_compute_kubelet_uses_cluster_host_floating_address() -> None:
 
 @mark.p1
 @mark.lab_has_standby_controller
-@mark.lab_is_aio
 def test_haproxy_and_kube_apiserver_have_no_bind_conflict():
     """
     Test case to validate that HAProxy and the kube-apiserver instances coexist without competing for a port
@@ -1185,7 +1187,6 @@ def test_kube_api_survives_loss_of_one_etcd_process(request: FixtureRequest) -> 
 
 @mark.p2
 @mark.lab_has_standby_controller
-@mark.lab_is_aio
 def test_system_recovers_on_uncontrolled_loss_of_active_controller(request: FixtureRequest):
     """
     Test case to validate that the system recovers on its own when the active controller is lost
@@ -1548,3 +1549,94 @@ def test_workloads_unaffected_during_active_controller_loss(request: FixtureRequ
     test_pods = [pod for pod in pods if pod.get_name().startswith(test_pod_name_prefix)]
     running_pods = [pod for pod in test_pods if pod.get_status() == "Running"]
     validate_equals(len(running_pods), WORKLOAD_TEST_REPLICAS, f"Validate that all {WORKLOAD_TEST_REPLICAS} replicas are Running after recovery")
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_etcd_quorum_lost_when_two_members_down(request: FixtureRequest) -> None:
+    """
+    Verifies that etcd quorum is correctly lost when two out of three members are stopped, and that
+    quorum is restored once a second member is brought back online.
+
+    Preconditions:
+        - Healthy system with two controllers and a 3-member etcd cluster
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Build the etcd endpoints for the system
+        - Validate destructive-test preconditions
+
+    Test Steps:
+        1. Verify all 3 etcd members are healthy
+        2. Stop fixed-0 and verify quorum is held with 2 of 3 members
+        3. Stop fixed-1 and verify no etcd endpoint reports healthy, because the cluster lost its quorum
+        4. Verify a write fails without quorum
+        5. Start fixed-0 and verify quorum is restored with 2 of 3 members
+        6. Start fixed-1 and verify the full 3 member cluster is healthy
+
+    Teardown:
+        - Ensure both fixed etcd members are started and remove the test key
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
+    EtcdDestructiveTestKeywords(active_ssh, endpoints).validate_preconditions()
+    etcd_keywords = EtcdKeywords(active_ssh, endpoints=endpoints)
+    fixed_member_keywords = EtcdFixedMemberKeywords(active_ssh, endpoints=endpoints)
+    test_key = "/ha-test/quorum-two-down"
+    test_value = "quorum-validation"
+
+    # Both fixed members are started again even when the test fails partway through, so a mid
+    # test failure does not leave the cluster below quorum on the lab. The key is deleted after the
+    # members are started again, because etcd only accepts the delete with quorum, and only when it
+    # was written. One finalizer does both, so that the order is fixed.
+    written_keys = []
+
+    def _restore_members_and_cleanup_key() -> None:
+        get_logger().log_teardown_step("Ensure both fixed etcd members are started")
+        fixed_member_keywords.start_fixed_member(0)
+        fixed_member_keywords.start_fixed_member(1)
+        etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_FULL_QUORUM_RECOVERY_TIMEOUT)
+        for key in written_keys:
+            cleanup_etcd_key(endpoints, key)
+
+    request.addfinalizer(_restore_members_and_cleanup_key)
+
+    get_logger().log_test_case_step("Confirming 3 healthy etcd members")
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+    get_logger().log_test_case_step("Stopping fixed-0; verifying quorum held (2/3)")
+    fixed_member_keywords.stop_fixed_member(0)
+    validate_equals_with_retry(
+        etcd_keywords.get_healthy_endpoint_count,
+        ETCD_QUORUM_MEMBER_COUNT,
+        "Validate that quorum is held after stopping fixed-0 (2 healthy members)",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+    )
+
+    # put fails on a non zero return code, so a write that etcd did not commit stops the test here.
+    etcd_keywords.put(test_key, test_value)
+    written_keys.append(test_key)
+
+    get_logger().log_test_case_step("Stopping fixed-1; verifying quorum lost")
+    fixed_member_keywords.stop_fixed_member(1)
+    # The health check of an endpoint commits a proposal through the raft log, so once quorum is lost no endpoint
+    # reports healthy, including the member that is still running. The failed write below shows that the lost quorum
+    # is the reason.
+    validate_equals_with_retry(
+        etcd_keywords.get_healthy_endpoint_count,
+        0,
+        "Validate that no etcd endpoint is healthy after stopping fixed-1, because the cluster lost its quorum",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+    )
+
+    get_logger().log_test_case_step("Attempting write which should fail without quorum")
+    etcd_keywords.put_expecting_quorum_loss(test_key, "should-fail")
+
+    get_logger().log_test_case_step("Restarting fixed-0; verifying quorum restored (2/3)")
+    fixed_member_keywords.start_fixed_member(0)
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_QUORUM_MEMBER_COUNT, timeout=ETCD_FULL_QUORUM_RECOVERY_TIMEOUT)
+    etcd_keywords.put(test_key, test_value)
+
+    get_logger().log_test_case_step("Restarting fixed-1; verifying full cluster (3/3)")
+    fixed_member_keywords.start_fixed_member(1)
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_FULL_QUORUM_RECOVERY_TIMEOUT)

@@ -6,7 +6,7 @@ from typing import Optional
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import fail, validate_greater_than_or_equal
+from framework.validation.validation import fail, validate_greater_than, validate_greater_than_or_equal
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.etcd.objects.etcd_certificate_san_output import EtcdCertificateSanOutput
 from keywords.cloud_platform.etcd.objects.etcd_delete_output import EtcdDeleteOutput
@@ -20,6 +20,8 @@ ETCD_CLIENT_KEY_PATH = "/etc/etcd/etcd-client.key"
 ETCD_SERVER_CERT_PATH = "/etc/etcd/etcd-server.crt"
 ETCD_CLIENT_PORT = 2379
 ETCD_EXPECTED_MEMBER_COUNT = 3
+# What etcdctl reports for a write that cannot be committed because the cluster has no quorum.
+ETCD_QUORUM_LOSS_ERRORS = ("context deadline exceeded", "no leader", "timed out")
 
 
 class EtcdKeywords(BaseKeyword):
@@ -179,6 +181,25 @@ class EtcdKeywords(BaseKeyword):
         """
         output = self._run_etcdctl(f"put {shlex.quote(key)} {shlex.quote(value)}", allow_failure=True).strip()
         get_logger().log_info(f"etcd put {key} -> {output}")
+        return output
+
+    def put_expecting_quorum_loss(self, key: str, value: str) -> str:
+        """
+        Writes a key into etcd and validates that the write was rejected because the cluster lost its quorum
+
+        Without quorum etcd cannot commit the write, so etcdctl reports a timeout or a lost leader instead of 'OK'.
+        The message is checked, so a write that failed for an unrelated reason does not pass.
+
+        Args:
+            key (str): the key to write
+            value (str): the value to write
+
+        Returns:
+            str: the error reported by etcdctl
+        """
+        output = self.put_allow_errors(key, value)
+        matched_errors = [error for error in ETCD_QUORUM_LOSS_ERRORS if error in output.lower()]
+        validate_greater_than(len(matched_errors), 0, f"Validate that the write of {key} failed because quorum is lost, etcdctl reported: {output}")
         return output
 
     def get(self, key: str) -> Optional[str]:
