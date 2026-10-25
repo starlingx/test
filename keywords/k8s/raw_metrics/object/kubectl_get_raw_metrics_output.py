@@ -53,3 +53,31 @@ class KubectlGetRawMetricsOutput:
             list[KubectlRawMetricObject]: List of parsed raw metrics objects.
         """
         return self.kubectl_raw_metrics
+
+    def get_metrics_matching_labels(self, labels: dict[str, str] | None = None) -> list[KubectlRawMetricObject]:
+        """
+        Return the parsed raw metrics whose labels have all of the given values.
+
+        Args:
+            labels (dict[str, str] | None): the label names and the values they must have, for example
+                {"verb": "LIST", "resource": "pods"}. When None or empty, every metric is returned.
+
+        Returns:
+            list[KubectlRawMetricObject]: the metrics whose labels contain every given name with the given value.
+        """
+        if not labels:
+            return self.kubectl_raw_metrics
+        return [metric for metric in self.kubectl_raw_metrics if all(metric.get_labels().get(name) == value for name, value in labels.items())]
+
+    def get_total_value(self, labels: dict[str, str] | None = None) -> float:
+        """
+        Return the sum of the values of the raw metrics whose labels have all of the given values.
+
+        Args:
+            labels (dict[str, str] | None): the label names and the values they must have. When None or empty,
+                the values of every metric are summed.
+
+        Returns:
+            float: the sum of the values of the matching metrics, 0.0 when no metric matches.
+        """
+        return sum(float(metric.get_value()) for metric in self.get_metrics_matching_labels(labels))

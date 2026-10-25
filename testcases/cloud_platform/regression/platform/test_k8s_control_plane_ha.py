@@ -7,7 +7,16 @@ from pytest import FixtureRequest, mark
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_not_equals, validate_not_none, validate_str_contains
+from framework.validation.validation import (
+    validate_equals,
+    validate_equals_with_retry,
+    validate_greater_than,
+    validate_greater_than_with_retry,
+    validate_list_contains,
+    validate_not_equals,
+    validate_not_none,
+    validate_str_contains,
+)
 from keywords.cloud_platform.etcd.etcd_address_keywords import EtcdAddressKeywords
 from keywords.cloud_platform.etcd.etcd_destructive_test_keywords import EtcdDestructiveTestKeywords
 from keywords.cloud_platform.etcd.etcd_fixed_member_keywords import EtcdFixedMemberKeywords
@@ -32,6 +41,7 @@ from keywords.k8s.deployments.kubectl_get_deployments_keywords import KubectlGet
 from keywords.k8s.deployments.kubectl_patch_deployments_keywords import KubectlPatchDeploymentsKeywords
 from keywords.k8s.node.kubectl_nodes_keywords import KubectlNodesKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
+from keywords.k8s.raw_metrics.kubectl_get_raw_metrics_keywords import KubectlGetRawMetricsKeywords
 from keywords.linux.containerd.containerd_config_keywords import ContainerdConfigKeywords
 from keywords.linux.drbd.drbd_keywords import DrbdKeywords
 from keywords.linux.pgrep.pgrep_keywords import PgrepKeywords
@@ -56,6 +66,7 @@ WORKLOAD_TEST_REPLICAS = 3
 ETCD_FIXED_DATA_DIR = "/opt/etcd-fixed/"
 ETCD_FLOATING_DATA_DIR = "/opt/etcd/"
 ETCD_DRBD_RESOURCE_NAME = "drbd-etcd"
+API_REQUEST_COUNT = 100
 API_RECOVERY_TIMEOUT = 300
 HAPROXY_LOAD_BALANCER_PORT = 6443
 HAPROXY_SERVICE_NAME = "haproxy"
@@ -2107,3 +2118,92 @@ def test_haproxy_failover_single_apiserver_down(request: FixtureRequest):
     KubectlGetPodsKeywords(active_ssh).wait_for_pods_to_reach_status("Running", pod_names=apiserver_pod_names, namespace="kube-system", timeout=ETCD_RECOVERY_TIMEOUT)
     running_pods = KubectlGetPodsKeywords(active_ssh).get_running_pods(namespace="kube-system", label=KUBE_APISERVER_POD_LABEL)
     validate_equals(len(running_pods), controller_count, f"Validate that one kube-apiserver pod is Running per controller after recovery, found {[pod.get_name() for pod in running_pods]}")
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_both_kube_apiservers_actively_serving_requests() -> None:
+    """
+    Verifies that both kube-apiserver instances are actively serving API requests by checking that
+    each apiserver's request counter grows when traffic is generated, confirming HAProxy
+    distributes load across both backends.
+
+    The test only uses the kube-apiserver and HAProxy of the two controllers, so it is valid on any
+    system with two controllers, whether AIO-DX or standard, with or without workers.
+
+    Preconditions:
+        - Healthy system with two controllers and HAProxy load balancing both kube-apiservers
+
+    Setup:
+        - Establish an SSH connection to the active and standby controllers
+
+    Test Steps:
+        1. Verify 2 kube-apiserver pods are Running
+        2. Record the apiserver request counts on both controllers
+        3. Generate 100 API requests
+        4. Read the apiserver request counts again on both controllers
+        5. Verify both apiservers served requests
+
+    Teardown:
+        - None
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    host_list = SystemHostListKeywords(active_ssh)
+    active_name = host_list.get_active_controller().get_host_name()
+    standby_name = host_list.get_standby_controller().get_host_name()
+    standby_ssh = LabConnectionKeywords().get_standby_controller_ssh()
+
+    get_logger().log_test_case_step("Verifying 2 kube-apiserver pods are Running")
+    running_pods = KubectlGetPodsKeywords(active_ssh).get_running_pods(namespace="kube-system", label=KUBE_APISERVER_POD_LABEL)
+    validate_equals(len(running_pods), 2, f"Validate that 2 kube-apiserver pods are Running, found {[pod.get_name() for pod in running_pods]}")
+
+    # Each kube-apiserver exposes an 'apiserver_request_total' counter on its /metrics endpoint,
+    # which is a direct, audit-policy-independent signal of how many requests that apiserver has served.
+    # admin.conf points at the HAProxy load balancer address, so a read through it can be served by
+    # either apiserver. Each controller's counter is therefore read from its own apiserver on the
+    # direct port over the loopback address, which bypasses HAProxy.
+    active_metrics = KubectlGetRawMetricsKeywords(active_ssh, ADMIN_CONF_PATH)
+    standby_metrics = KubectlGetRawMetricsKeywords(standby_ssh, ADMIN_CONF_PATH)
+    local_apiserver_url = f"https://127.0.0.1:{KUBE_APISERVER_DIRECT_PORT}"
+    # The platform keeps both apiservers busy with hundreds of requests a minute, so the whole counter grows on
+    # both of them whatever HAProxy does with the test requests. Only the series of the generated requests, a
+    # namespaced LIST of pods, is counted, because nothing else on the system sends that request.
+    generated_request_labels = {"verb": "LIST", "resource": "pods", "scope": "namespace", "subresource": ""}
+
+    def _active_count() -> float:
+        return active_metrics.get_apiserver_request_total(local_apiserver_url, generated_request_labels)
+
+    def _standby_count() -> float:
+        return standby_metrics.get_apiserver_request_total(local_apiserver_url, generated_request_labels)
+
+    get_logger().log_test_case_step("Recording apiserver request counts on both controllers")
+    active_count_before = _active_count()
+    standby_count_before = _standby_count()
+    get_logger().log_info(f"apiserver_request_total before: {active_name}={active_count_before}, {standby_name}={standby_count_before}")
+
+    get_logger().log_test_case_step(f"Generating {API_REQUEST_COUNT} API requests")
+    # The requests only generate load. Any failure is raised by the keyword and fails the test, so a
+    # flaky API is not hidden behind a tolerance.
+    get_pods_keywords = KubectlGetPodsKeywords(active_ssh)
+    for _ in range(API_REQUEST_COUNT):
+        get_pods_keywords.get_pods(namespace="kube-system")
+
+    # The counter is updated as each apiserver serves requests, so poll until the two counters have grown by at
+    # least the number of generated requests rather than sleeping for a fixed interval. A request counter only takes
+    # whole values, so a growth greater than one less than the request count is a growth of at least the request
+    # count. The observed growth is logged on each attempt, so a failure shows the real numbers.
+    get_logger().log_test_case_step("Re-checking apiserver request counts on both controllers")
+    validate_greater_than_with_retry(
+        lambda: (_active_count() - active_count_before) + (_standby_count() - standby_count_before),
+        API_REQUEST_COUNT - 1,
+        f"Validate that the apiservers counted at least the {API_REQUEST_COUNT} generated requests",
+        timeout=30,
+        polling_sleep_time=2,
+    )
+    active_growth = _active_count() - active_count_before
+    standby_growth = _standby_count() - standby_count_before
+    get_logger().log_info(f"apiserver request growth: {active_name}={active_growth}, {standby_name}={standby_growth}")
+
+    get_logger().log_test_case_step("Verifying both apiservers served requests")
+    validate_greater_than(active_growth, 0, f"Validate that the apiserver on {active_name} served some of the generated requests")
+    validate_greater_than(standby_growth, 0, f"Validate that the apiserver on {standby_name} served some of the generated requests")
