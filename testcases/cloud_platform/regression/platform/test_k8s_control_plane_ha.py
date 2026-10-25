@@ -21,6 +21,7 @@ from keywords.cloud_platform.system.host.system_host_swact_keywords import Syste
 from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.api_health.kube_api_health_keywords import KubeApiHealthKeywords
 from keywords.k8s.apiserver.kube_apiserver_keywords import KUBE_APISERVER_DIRECT_PORT, KubeApiserverKeywords
+from keywords.k8s.configmap.kubectl_get_configmap_keywords import KubectlGetConfigmapKeywords
 from keywords.k8s.node.kubectl_nodes_keywords import KubectlNodesKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 from keywords.linux.pgrep.pgrep_keywords import PgrepKeywords
@@ -30,6 +31,9 @@ from keywords.network.ip_address_keywords import IPAddressKeywords
 ADMIN_CONF_PATH = "/etc/kubernetes/admin.conf"
 # A compute has no admin.conf. Its kubelet reaches the kube-apiserver through the server of kubelet.conf.
 KUBELET_CONF_PATH = "/etc/kubernetes/kubelet.conf"
+KUBEADM_CONFIG_CONFIGMAP = "kubeadm-config"
+KUBEADM_CONFIG_NAMESPACE = "kube-system"
+KUBEADM_CONFIG_DATA_KEY = "ClusterConfiguration"
 ETCD_RECOVERY_TIMEOUT = 120
 ETCD_QUORUM_MEMBER_COUNT = 2
 CONTROLLER_REBOOT_TIMEOUT = 1800
@@ -144,6 +148,56 @@ def validate_server_url_is_load_balancer(server_url: str, expected_addresses: li
     validate_equals(parsed_url.scheme, "https", f"Validate that the {host_name} server URL uses https")
     validate_list_contains(IPAddressKeywords.normalize_ip_address(parsed_url.hostname), expected_addresses, f"Validate that the {host_name} server URL uses the cluster-host floating address")
     validate_equals(parsed_url.port, HAPROXY_LOAD_BALANCER_PORT, f"Validate that the {host_name} server URL uses the HAProxy load balancer port")
+
+
+def get_etcd_endpoints_from_kubeadm_config(ssh_connection: SSHConnection) -> list[str]:
+    """
+    Gets the etcd external endpoints configured in the kubeadm-config ConfigMap
+
+    The kubeadm-config ConfigMap has a 'ClusterConfiguration' data key that contains YAML with the
+    etcd configuration. The etcd.external.endpoints field lists the URLs that kube-apiserver uses
+    to reach the etcd cluster.
+
+    Args:
+        ssh_connection (SSHConnection): the ssh connection to the active controller
+
+    Returns:
+        list[str]: the etcd endpoint URLs from the kubeadm ClusterConfiguration
+    """
+    configmap_output = KubectlGetConfigmapKeywords(ssh_connection).get_configmap(KUBEADM_CONFIG_CONFIGMAP, KUBEADM_CONFIG_NAMESPACE)
+    configmap = configmap_output.get_configmap()
+    cluster_config_yaml = configmap.get_data_value(KUBEADM_CONFIG_DATA_KEY)
+    validate_not_none(
+        cluster_config_yaml,
+        f"Validate that the {KUBEADM_CONFIG_DATA_KEY} key exists in the {KUBEADM_CONFIG_CONFIGMAP} ConfigMap",
+    )
+    cluster_config = yaml.safe_load(cluster_config_yaml)
+    etcd_config = cluster_config.get("etcd", {})
+    external_config = etcd_config.get("external", {})
+    endpoints = external_config.get("endpoints", [])
+    get_logger().log_info(f"Etcd.external.endpoints from kubeadm-config: {endpoints}")
+    return endpoints
+
+
+def extract_addresses_from_etcd_endpoints(endpoints: list[str]) -> list[str]:
+    """
+    Extracts and normalizes the IP addresses from a list of etcd endpoint URLs
+
+    Each endpoint URL is of the form 'https://<address>:<port>'. The address is extracted using
+    urlparse so that bracket notation for IPv6 is handled correctly.
+
+    Args:
+        endpoints (list[str]): the etcd endpoint URLs
+
+    Returns:
+        list[str]: the normalized IP addresses found in the endpoint URLs
+    """
+    addresses = []
+    for endpoint in endpoints:
+        parsed = urlparse(endpoint)
+        if parsed.hostname:
+            addresses.append(IPAddressKeywords.normalize_ip_address(parsed.hostname))
+    return addresses
 
 
 @mark.p2
@@ -886,3 +940,171 @@ def test_haproxy_and_kube_apiserver_have_no_bind_conflict():
     validate_equals(len(apiserver_pods), len(controllers), f"Validate that one kube-apiserver pod is running per controller, found {[pod.get_name() for pod in apiserver_pods]}")
     for pod in apiserver_pods:
         validate_equals(pod.get_status(), "Running", f"Validate that the kube-apiserver pod {pod.get_name()} is Running")
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_kubeadm_config_includes_all_etcd_endpoints() -> None:
+    """
+    Test case to validate that the kubeadm configuration includes all 3 etcd endpoints for HA
+
+    On a system with two controllers and a 3-member etcd cluster, the kubeadm ClusterConfiguration must list
+    all 3 etcd endpoints (floating IP + controller-0 unit IP + controller-1 unit IP) so that the
+    kube-apiserver can fail over to the remaining members if one becomes unavailable. The failover
+    itself is covered by test_kube_api_survives_loss_of_one_etcd_process.
+
+    Preconditions:
+        - Healthy system with two controllers and a 3-member etcd cluster
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Collect the expected cluster-host floating and unit addresses
+
+    Test Steps:
+        1. Read etcd.external.endpoints from the kubeadm-config ConfigMap
+        2. Verify the endpoint addresses match the cluster-host addresses of the system
+        3. Verify the kube-apiserver manifest on the active controller lists all 3 etcd endpoints
+
+    Teardown:
+        - None
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    active_controller_name = SystemHostListKeywords(ssh_connection).get_active_controller().get_host_name()
+
+    # Collect the expected addresses: floating + controller-0 unit + controller-1 unit
+    address_keywords = EtcdAddressKeywords(ssh_connection)
+    cluster_host_addresses = address_keywords.get_cluster_host_addresses()
+    floating_addresses = cluster_host_addresses.get_floating_addresses()
+    unit_addresses = dict(cluster_host_addresses.get_unit_addresses_by_host())
+    expected_addresses = set(extract_addresses_from_etcd_endpoints(address_keywords.get_all_etcd_endpoints()))
+
+    get_logger().log_info(f"Expected etcd endpoint addresses (floating + unit): {expected_addresses}")
+
+    get_logger().log_test_case_step("Inspecting kubeadm-config ConfigMap for etcd.external.endpoints")
+    kubeadm_endpoints = get_etcd_endpoints_from_kubeadm_config(ssh_connection)
+    validate_equals(
+        len(kubeadm_endpoints),
+        ETCD_EXPECTED_MEMBER_COUNT,
+        f"Validate that kubeadm-config lists exactly {ETCD_EXPECTED_MEMBER_COUNT} etcd endpoints, found {len(kubeadm_endpoints)}: {kubeadm_endpoints}",
+    )
+
+    get_logger().log_test_case_step("Verifying etcd endpoint addresses match expected cluster-host addresses")
+    kubeadm_addresses = extract_addresses_from_etcd_endpoints(kubeadm_endpoints)
+    get_logger().log_info(f"Addresses extracted from kubeadm etcd endpoints: {kubeadm_addresses}")
+
+    # Verify each endpoint address is one of the expected cluster-host addresses
+    for address in kubeadm_addresses:
+        validate_list_contains(
+            address,
+            list(expected_addresses),
+            f"Validate that etcd endpoint address {address} is among the expected cluster-host addresses {expected_addresses}",
+        )
+
+    # Verify that at least the floating address and both unit addresses are covered
+    has_floating = any(addr in floating_addresses for addr in kubeadm_addresses)
+    validate_equals(
+        has_floating,
+        True,
+        f"Validate that at least one etcd endpoint uses the floating address {floating_addresses}, found addresses: {kubeadm_addresses}",
+    )
+    for controller_name, controller_addrs in unit_addresses.items():
+        has_unit = any(addr in controller_addrs for addr in kubeadm_addresses)
+        validate_equals(
+            has_unit,
+            True,
+            f"Validate that at least one etcd endpoint uses the {controller_name} unit address {controller_addrs}, found addresses: {kubeadm_addresses}",
+        )
+
+    get_logger().log_test_case_step(f"Verifying kube-apiserver manifest on {active_controller_name} has all 3 etcd endpoints")
+    manifest_endpoints = KubeApiserverKeywords(ssh_connection).get_etcd_servers(active_controller_name)
+    validate_equals(
+        len(manifest_endpoints),
+        ETCD_EXPECTED_MEMBER_COUNT,
+        f"Validate that kube-apiserver --etcd-servers lists exactly {ETCD_EXPECTED_MEMBER_COUNT} endpoints, found {len(manifest_endpoints)}: {manifest_endpoints}",
+    )
+
+    # Verify the manifest endpoints match the kubeadm-config endpoints
+    manifest_addresses = extract_addresses_from_etcd_endpoints(manifest_endpoints)
+    kubeadm_addresses_set = set(extract_addresses_from_etcd_endpoints(kubeadm_endpoints))
+    manifest_addresses_set = set(manifest_addresses)
+    validate_equals(
+        manifest_addresses_set,
+        kubeadm_addresses_set,
+        f"Validate that kube-apiserver --etcd-servers addresses {manifest_addresses_set} match kubeadm-config addresses {kubeadm_addresses_set}",
+    )
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_kube_api_survives_loss_of_one_etcd_process(request: FixtureRequest) -> None:
+    """
+    Test case to validate that the Kubernetes API keeps working when one etcd process is killed
+
+    The kube-apiserver is configured with every etcd member, so killing the etcd process of one
+    member must not interrupt the API, and systemd must restart the killed member on its own.
+
+    Only the fixed member of the standby controller is killed. The active controller also runs the
+    floating member, so killing every etcd process there would take 2 of the 3 members down at once,
+    lose quorum and make the service manager fail over.
+
+    This test case is destructive. It kills an etcd process and it only runs when the etcd cluster
+    is fully healthy beforehand, because killing a member of an already degraded cluster would drop
+    it below quorum.
+
+    Preconditions:
+        - Healthy system with two controllers and a 3-member etcd cluster
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Validate destructive-test preconditions
+
+    Test Steps:
+        1. Verify the Kubernetes API is functional
+        2. Kill the fixed etcd member of the standby controller with SIGKILL
+        3. Verify the Kubernetes API remains functional
+        4. Verify systemd restarts the killed member with a new process id
+        5. Verify all etcd members are healthy again
+
+    Teardown:
+        - Wait for every etcd member to be healthy again
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    endpoints = EtcdAddressKeywords(ssh_connection).get_all_etcd_endpoints()
+    EtcdDestructiveTestKeywords(ssh_connection, endpoints).validate_preconditions()
+    standby_name = SystemHostListKeywords(ssh_connection).get_standby_controller().get_host_name()
+    fixed_member_keywords = EtcdFixedMemberKeywords(ssh_connection, endpoints=endpoints)
+    fixed_index = fixed_member_keywords.get_fixed_index_for_host(standby_name)
+    etcd_keywords = EtcdKeywords(ssh_connection, endpoints=endpoints)
+
+    def _wait_for_etcd_healthy() -> None:
+        get_logger().log_teardown_step("Wait for every etcd member to be healthy again")
+        etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=API_RECOVERY_TIMEOUT)
+
+    request.addfinalizer(_wait_for_etcd_healthy)
+
+    get_logger().log_test_case_step("Confirming the Kubernetes API is functional")
+    api_ok_before = KubeApiHealthKeywords(ssh_connection).is_api_functional()
+    validate_equals(api_ok_before, True, "Validate that the API is functional before killing an etcd process")
+
+    get_logger().log_test_case_step(f"Killing fixed-{fixed_index} on {standby_name}")
+    pid_before_kill = fixed_member_keywords.get_fixed_member_pid(fixed_index)
+    validate_not_equals(pid_before_kill, "0", f"Validate that fixed-{fixed_index} is running on {standby_name} before it is killed")
+    fixed_member_keywords.kill_fixed_member(fixed_index)
+
+    get_logger().log_test_case_step("Verifying the Kubernetes API remains functional")
+    api_ok_after = KubeApiHealthKeywords(ssh_connection).wait_for_api_functional(timeout=60)
+    validate_equals(api_ok_after, True, f"Validate that the API remains functional after killing fixed-{fixed_index} on {standby_name}")
+
+    # systemd restarts etcd-fixed.service after the kill, so a running process with a different id
+    # proves the member was really killed and came back on its own.
+    get_logger().log_test_case_step(f"Waiting for systemd to restart fixed-{fixed_index}")
+    validate_equals_with_retry(
+        lambda: fixed_member_keywords.get_fixed_member_pid(fixed_index) not in ("0", pid_before_kill),
+        True,
+        f"Validate that fixed-{fixed_index} on {standby_name} was restarted with a new process id after the kill",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+        polling_sleep_time=5,
+    )
+
+    get_logger().log_test_case_step("Verifying all etcd members are healthy again")
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=API_RECOVERY_TIMEOUT)
