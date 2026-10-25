@@ -1,4 +1,5 @@
 from framework.ssh.ssh_connection import SSHConnection
+from framework.validation.validation import validate_list_contains
 from keywords.k8s.deployments.object.kubectl_get_deployments_output import KubectlGetDeploymentOutput
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
 
@@ -56,3 +57,15 @@ class KubectlGetDeploymentsKeywords(K8sBaseKeyword):
         deployments_list_output = KubectlGetDeploymentOutput(kubectl_get_deployments_output)
 
         return deployments_list_output
+
+    def validate_deployment_exists(self, deployment_name: str, namespace: str | None = None) -> None:
+        """
+        Validates that a deployment with the given name exists in the specified namespace.
+
+        Args:
+            deployment_name (str): the deployment name
+            namespace (str | None): the namespace, or the default namespace if not specified
+        """
+        deployments = self.get_deployments(namespace).get_deployments()
+        deployment_names = [deployment.get_name() for deployment in deployments]
+        validate_list_contains(deployment_name, deployment_names, f"Validate that the deployment {deployment_name} exists")
