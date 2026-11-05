@@ -95,6 +95,9 @@ TEARDOWN_TOLERATED_EXCEPTIONS = (KeywordException, ValidationFailureError, Timeo
 # the abort (rollback); steps after uncordon reject it (completion phase). Control-plane
 # and kubelet are separate stop points so a test can abort during/at either phase; an "at
 # kubelet" abort means the control-plane and kubelet have reached the target version.
+# STEP_UPGRADE_STARTED aborts immediately after kube-upgrade-start, before any further
+# command is sent (the upgrade is in the 'upgrade-started' state).
+STEP_UPGRADE_STARTED = 0
 STEP_DOWNLOAD_IMAGES = 1
 STEP_PRE_APPLICATION_UPDATE = 2
 STEP_UPGRADE_NETWORKING = 3
@@ -189,6 +192,11 @@ def _run_sequence_to_step(
         available_kube_versions (list): Versions reported as 'available' by kube-version-list.
         timeout (int): Maximum wait time in seconds for each state transition.
     """
+    # Abort right after kube-upgrade-start: the upgrade is in 'upgrade-started' and no
+    # further command has been sent, so return immediately with nothing driven.
+    if stop_step == STEP_UPGRADE_STARTED:
+        return
+
     kube_upgrade_keywords = KubeUpgradeKeywords(ssh_connection)
     kube_upgrade_show_keywords = KubeUpgradeShowKeywords(ssh_connection)
     kube_host_upgrade_keywords = KubeHostUpgradeKeywords(ssh_connection)
@@ -458,6 +466,26 @@ def _complete_and_verify_abort_rejected(ssh_connection: SSHConnection, stop_step
 
 @mark.p2
 @mark.lab_is_simplex
+def test_manual_abort_at_upgrade_started(request: FixtureRequest) -> None:
+    """Abort right after upgrade-started and verify etcd and Kubernetes versions roll back.
+
+    Test Steps:
+        - Record original etcd and Kubernetes versions.
+        - Start the upgrade (reach the 'upgrade-started' state) and send no further command.
+        - Abort, wait for upgrade-aborted, and delete the upgrade.
+        - Verify the etcd and Kubernetes versions returned to their originals.
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+
+    Raises:
+        AssertionError: If any validation step fails.
+    """
+    _run_abort_scenario(request, STEP_UPGRADE_STARTED)
+
+
+@mark.p2
+@mark.lab_is_simplex
 def test_manual_abort_during_downloading_images(request: FixtureRequest) -> None:
     """Abort while images are downloading and verify etcd and Kubernetes versions roll back.
 
@@ -554,6 +582,26 @@ def test_manual_abort_at_upgrade_networking(request: FixtureRequest) -> None:
         AssertionError: If any validation step fails.
     """
     _run_abort_scenario(request, STEP_UPGRADE_NETWORKING)
+
+
+@mark.p2
+@mark.lab_is_simplex
+def test_manual_abort_during_upgrading_storage(request: FixtureRequest) -> None:
+    """Abort while storage is upgrading and verify etcd and Kubernetes versions roll back.
+
+    Test Steps:
+        - Record original etcd and Kubernetes versions.
+        - Start the upgrade through networking, then send upgrade-storage.
+        - Abort immediately (in-flight), wait for upgrade-aborted, and delete the upgrade.
+        - Verify the etcd and Kubernetes versions returned to their originals.
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+
+    Raises:
+        AssertionError: If any validation step fails.
+    """
+    _run_abort_scenario(request, STEP_UPGRADE_STORAGE, wait_for_completion=False)
 
 
 @mark.p2
