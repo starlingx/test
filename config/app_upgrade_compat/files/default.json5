@@ -30,9 +30,13 @@
     },
     // No "versions" map here on purpose: get_app_version() has no caller, so an istio entry would
     // only add release literals nothing reads.
+    // istio is up-versioned for 27.03 (1.29 -> 1.31), so its upgrade and rollback have to be tested
+    // against the new release. Overridden here rather than moving "to_version", which every other
+    // application in this file reads.
     "istio": {
       "app_name": "istio",
       "namespace": "istio-system",
+      "to_version": "27.03",
     },
     // oidc-auth-apps installs into kube-system, which it shares with the control plane, so its
     // test narrows pod reads by label rather than relying on the namespace alone.

@@ -13,3 +13,7 @@ kind: NetworkAttachmentDefinition
 metadata:
   name: istio-cni
   namespace: {{ namespace }}
+spec:
+  # Multus in thick mode looks a config-less NAD up in /etc/cni/multus/net.d, which is empty,
+  # so the NAD carries the istio-cni plugin config written by istio-cni to /etc/cni/net.d.
+  config: {{ cni_config | tojson }}

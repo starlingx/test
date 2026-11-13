@@ -11,6 +11,7 @@ from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_str_contains
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.system.registry.registry_image_resolver_keywords import RegistryImageResolverKeywords
+from keywords.cloud_platform.upgrade.objects.istio_cni_config_output import IstioCniConfigOutput
 from keywords.files.file_keywords import FileKeywords
 from keywords.files.yaml_keywords import YamlKeywords
 from keywords.k8s.files.kubectl_file_apply_keywords import KubectlFileApplyKeywords
@@ -127,6 +128,7 @@ class IstioSidecarKeywords(BaseKeyword):
     POD_STATE_UNREADABLE = "<unreadable>"
 
     NAD_TEMPLATE = "resources/cloud_platform/app_compat/istio/istio-cni-nad.yaml"
+    ISTIO_CNI_CONF = "/etc/cni/net.d/istio-cni.conf"
     POD_TEMPLATE = "resources/cloud_platform/app_compat/istio/injection-test-pod.yaml"
 
     # Filters use DOUBLE quotes inside the expression on purpose. Both readers interpolate the
@@ -214,7 +216,7 @@ class IstioSidecarKeywords(BaseKeyword):
         # labelling, and it is not subject to any istio webhook, so it is applied plainly.
         nad_file = self.yaml.generate_yaml_file_from_template(
             get_stx_resource_path(self.NAD_TEMPLATE),
-            {"namespace": namespace},
+            {"namespace": namespace, "cni_config": self._read_istio_cni_config(phase)},
             f"istio-cni-nad-{phase}.yaml",
             "/tmp",
         )
@@ -270,6 +272,27 @@ class IstioSidecarKeywords(BaseKeyword):
             self._remove_generated_file(generated_file)
 
         return sidecar_tag
+
+    def _read_istio_cni_config(self, phase: str) -> str:
+        """Read the istio-cni plugin config that istio-cni writes on the host, as one JSON line.
+
+        Multus in thick mode resolves a NetworkAttachmentDefinition without spec.config in
+        /etc/cni/multus/net.d, which the platform leaves empty, so the NAD has to carry the config.
+
+        Args:
+            phase (str): label of the phase, for the error message.
+
+        Returns:
+            str: the istio-cni config as compact JSON.
+
+        Raises:
+            KeywordException: if the config cannot be read or parsed.
+        """
+        output = self.ssh_connection.send_as_sudo_non_interactive(f"cat {self.ISTIO_CNI_CONF}")
+        try:
+            return IstioCniConfigOutput(output).get_compact_json()
+        except KeywordException as error:
+            raise KeywordException(f"[{phase}] could not read {self.ISTIO_CNI_CONF}: {error}") from error
 
     def _prepare_namespace(self, namespace: str, phase: str) -> None:
         """Remove any leftover scratch namespace, then create it.

@@ -116,7 +116,7 @@ def test_istio_upgrade_rollback(request):
     app_name = compat_config.get_app_name(APP_KEY)
     namespace = compat_config.get_namespace(APP_KEY)
     from_version = deploy.get_running_release()
-    to_version = compat_config.get_to_version()
+    to_version = compat_config.get_to_version(APP_KEY)
     get_logger().log_info(f"istio compatibility: {from_version} -> {to_version} -> {from_version}")
 
     # Registered before the application is touched, so a setup that fails part-way through still
