@@ -1,7 +1,9 @@
 from config.configuration_manager import ConfigurationManager
+from framework.logging.automation_logger import get_logger
 from framework.ssh.prompt_response import PromptResponse
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.base_keyword import BaseKeyword
+from keywords.files.file_keywords import FileKeywords
 
 
 class HelmKeywords(BaseKeyword):
@@ -41,3 +43,19 @@ class HelmKeywords(BaseKeyword):
         """
         self.ssh_connection.send_as_sudo(f"helm repo index {dir_path}")
         self.validate_success_return_code(self.ssh_connection)
+
+    def remove_file_from_helm_repos(self, file_name: str, repo_dirs: list[str]) -> None:
+        """
+        Delete a file from helm repositories and reindex each repository it was deleted from.
+
+        Args:
+            file_name (str): the file name, ex. hello-kitty-0.1.0.tgz
+            repo_dirs (list[str]): the repository directories, ex. ['/var/www/pages/helm_charts/starlingx']
+        """
+        file_keywords = FileKeywords(self.ssh_connection)
+        for repo_dir in repo_dirs:
+            file_path = f"{repo_dir}/{file_name}"
+            if file_keywords.file_exists(file_path):
+                get_logger().log_info(f"Removing {file_path} and reindexing {repo_dir}")
+                file_keywords.delete_file(file_path)
+                self.helm_repo_index(repo_dir)
