@@ -1,6 +1,7 @@
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
+from keywords.k8s.namespace.object.kubectl_label_namespace_dry_run_output import KubectlLabelNamespaceDryRunOutput
 
 
 class KubectlLabelNamespaceKeywords(K8sBaseKeyword):
@@ -51,3 +52,23 @@ class KubectlLabelNamespaceKeywords(K8sBaseKeyword):
         get_logger().log_info(f"Removing label {label_key} from namespace {namespace}")
         self.ssh_connection.send(self.k8s_config.export(f"kubectl label namespace {namespace} {label_key}-"))
         self.validate_success_return_code(self.ssh_connection)
+
+    def dry_run_label_namespace(self, namespace: str, label_key: str, label_value: str) -> KubectlLabelNamespaceDryRunOutput:
+        """Label a namespace as a server-side dry run and return what the API server reports.
+
+        Nothing is changed. The point is the API server's answer: setting a Pod Security
+        Admission level as a dry run lists, as warnings, the pods already in the namespace that
+        the new level would reject.
+
+        Args:
+            namespace (str): Name of the namespace.
+            label_key (str): Label key.
+            label_value (str): Label value.
+
+        Returns:
+            KubectlLabelNamespaceDryRunOutput: the pods the API server reports the new level would reject.
+        """
+        get_logger().log_info(f"Dry-run labeling namespace {namespace} with {label_key}={label_value}")
+        output = self.ssh_connection.send(self.k8s_config.export(f"kubectl label namespace {namespace} {label_key}={label_value} --overwrite --dry-run=server"))
+        self.validate_success_return_code(self.ssh_connection)
+        return KubectlLabelNamespaceDryRunOutput(output)
