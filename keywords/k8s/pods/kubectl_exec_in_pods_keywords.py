@@ -1,3 +1,5 @@
+import shlex
+
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
 from keywords.k8s.pods.object.kubectl_exec_os_release_output import KubectlExecOSReleaseOutput
@@ -93,3 +95,30 @@ class KubectlExecInPodsKeywords(K8sBaseKeyword):
 
         """
         return self.run_pod_exec_cmd(pod_name, "cat /proc/net/if_inet6")
+
+    def write_file_in_pod(self, pod_name: str, file_path: str, content: str) -> None:
+        """
+        Writes the content to a file in the given pod and syncs it to disk.
+
+        Args:
+            pod_name (str): the name of the pod
+            file_path (str): the path of the file in the pod
+            content (str): the content to write
+        """
+        write_cmd = f"echo {shlex.quote(content)} > {shlex.quote(file_path)} && sync"
+        self.run_pod_exec_cmd(pod_name, f"sh -c {shlex.quote(write_cmd)}")
+
+    def read_file_in_pod(self, pod_name: str, file_path: str) -> str:
+        """
+        Reads the content of a file in the given pod.
+
+        Args:
+            pod_name (str): the name of the pod
+            file_path (str): the path of the file in the pod
+
+        Returns:
+            str: the content of the file
+        """
+        # run_pod_exec_cmd returns the output as a list of lines; join it so callers get a str.
+        output = self.run_pod_exec_cmd(pod_name, f"cat {shlex.quote(file_path)}")
+        return "".join(output)

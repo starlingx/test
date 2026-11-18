@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ pod_name }}
+spec:
+  {# Jinja2 template: 'node_name' is the node the pod is pinned to. TopoLVM volumes are node-local,
+     so pinning the pod places the PVC's logical volume on exactly the host the test acts on.
+     'pod_name' and 'pvc_name' are the pod and claim names. cgts-vg lives on the controller(s); tolerate the control-plane taint. #}
+  tolerations:
+    - key: node-role.kubernetes.io/master
+      operator: Exists
+      effect: NoSchedule
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  nodeSelector:
+    kubernetes.io/hostname: "{{ node_name }}"
+  shareProcessNamespace: true
+  restartPolicy: Always
+  containers:
+    - name: {{ pod_name }}
+      image: busybox:1.37
+      command:
+        - /bin/sh
+        - -c
+        - |
+          dd if=/dev/urandom of=/mnt1/foo bs=1M count=233 conv=fsync
+          while :; do
+            date
+            sleep 10
+          done
+      volumeMounts:
+        - mountPath: /mnt1
+          name: pvc1
+  volumes:
+    - name: pvc1
+      persistentVolumeClaim:
+        claimName: {{ pvc_name }}

@@ -1,0 +1,48 @@
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lvm-post-reboot-pvc-cgts-vg
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: cgts-vg
+  resources:
+    requests:
+      storage: 1Gi
+---
+{# Jinja2 template: 'node_name' is the rebooted node the new volume must be provisioned on. #}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lvm-post-reboot-pod-cgts-vg
+spec:
+  tolerations:
+    - key: node-role.kubernetes.io/master
+      operator: Exists
+      effect: NoSchedule
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  nodeSelector:
+    kubernetes.io/hostname: "{{ node_name }}"
+  shareProcessNamespace: true
+  restartPolicy: Always
+  containers:
+    - name: lvm-post-reboot-pod-cgts-vg
+      image: busybox:1.37
+      command:
+        - /bin/sh
+        - -c
+        - |
+          while :; do
+            date
+            sleep 10
+          done
+      volumeMounts:
+        - mountPath: /mnt1
+          name: pvc1
+  volumes:
+    - name: pvc1
+      persistentVolumeClaim:
+        claimName: lvm-post-reboot-pvc-cgts-vg

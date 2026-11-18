@@ -104,9 +104,7 @@ class SystemHostRebootKeywords(BaseKeyword):
 
         while time.time() < timeout:
             try:
-                host_value = SystemHostListKeywords(self.ssh_connection).get_system_host_list().get_host(host_name)
-                current_uptime = SystemHostListKeywords(self.ssh_connection).get_uptime(host_name)
-                if host_value.get_availability() == "available" and host_value.get_administrative() == "unlocked" and host_value.get_operational() == "enabled" and current_uptime < prev_uptime:
+                if self.is_host_rebooted_and_available(host_name, prev_uptime):
                     return True
             except Exception:
                 get_logger().log_info(f"Found an exception when running system host list command. " f"Trying again after {refresh_time} seconds")
@@ -114,6 +112,25 @@ class SystemHostRebootKeywords(BaseKeyword):
             time.sleep(refresh_time)
 
         return False
+
+    def is_host_rebooted_and_available(self, host_name: str, prev_uptime: int) -> bool:
+        """
+        Check once whether a host rebooted (uptime reset) and is back unlocked/enabled/available.
+
+        Returns False until the host uptime drops below prev_uptime, so a host that has not rebooted yet is not reported as rebooted.
+
+        Args:
+            host_name (str): the host that was rebooted.
+            prev_uptime (int): the host uptime in seconds captured before the reboot.
+
+        Returns:
+            bool: True if the host uptime is lower than prev_uptime and the host is unlocked, enabled and available; False otherwise.
+        """
+        system_host_list_keywords = SystemHostListKeywords(self.ssh_connection)
+        host_value = system_host_list_keywords.get_system_host_list().get_host(host_name)
+        current_uptime = system_host_list_keywords.get_uptime(host_name)
+
+        return host_value.get_availability() == "available" and host_value.get_administrative() == "unlocked" and host_value.get_operational() == "enabled" and current_uptime < prev_uptime
 
     def host_force_reboot(self) -> None:
         """Force reboot the host using sudo reboot -f.
@@ -178,3 +195,12 @@ class SystemHostRebootKeywords(BaseKeyword):
         except Exception as e:
             # The connection dropping as the host reboots is expected.
             get_logger().log_info(f"Reboot command connection closed as expected: {e}")
+
+    def host_graceful_reboot_no_wait(self) -> None:
+        """Fire ``sudo reboot`` without waiting for the reconnect.
+
+        Sends the reboot with a short timeout so the caller can proceed to detect the host going offline.
+        Initialize this class with an SSH connection to the TARGET host.
+        """
+        get_logger().log_info("Gracefully rebooting host (fire-and-forget)")
+        self.ssh_connection.send_as_sudo("reboot", command_timeout=10, reconnect_timeout=1)

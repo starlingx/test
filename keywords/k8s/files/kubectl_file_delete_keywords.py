@@ -1,5 +1,6 @@
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
+from framework.validation.validation import validate_equals
 from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
 
@@ -50,3 +51,26 @@ class KubectlFileDeleteKeywords(K8sBaseKeyword):
         self.validate_success_return_code(self.ssh_connection)
 
         return output
+
+    def delete_resources_and_file(self, file_path: str, validate: bool = True) -> None:
+        """Delete the Kubernetes resources defined in a manifest file, then remove the manifest file.
+
+        Teardown-safe: does nothing if the manifest is missing, and ignores resources already gone.
+
+        Args:
+            file_path (str): the manifest file path on the host.
+            validate (bool): Enable validation. Defaults to True.
+        """
+        file_keywords = FileKeywords(self.ssh_connection)
+
+        # Nothing to delete or remove when the manifest is already gone (no rm on a missing file).
+        if not file_keywords.file_exists(file_path):
+            get_logger().log_info(f"Manifest file {file_path} does not exist, nothing to delete.")
+            return
+
+        self.delete_resources(file_path, ignore_not_found=True, validate=validate)
+
+        # FileKeywords.delete_file returns file_exists() after the rm (True means the file is still there),
+        # so check the file explicitly instead of relying on that return value.
+        file_keywords.delete_file(file_path)
+        validate_equals(file_keywords.file_exists(file_path), False, f"Manifest file {file_path} should be removed.")

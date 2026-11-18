@@ -34,6 +34,8 @@ from keywords.linux.lvm.lvs_keywords import LvsKeywords
 
 # Common constants, shared by all lvm-csi scenarios (cgts-vg and dedicated VG).
 LVM_CSI_APP = "lvm-csi"
+# Maximum time (seconds) for the lvm-csi application to reach 'applied'; the apply can start minutes after the volume group change.
+APP_APPLY_TIMEOUT = 1200
 LVM_CSI_POOL = "lvmcsi-pool"
 TOPOLVM_NAMESPACE = "topolvm-system"
 REMOTE_DIR = "/home/sysadmin"
@@ -207,7 +209,7 @@ def _apply_lvm_csi_cgts_vg(pool_size: int | None = None):
 
     get_logger().log_test_case_step(f"Wait for the '{LVM_CSI_APP}' application to be applied")
     application_show_keywords.validate_app_progress_contains(LVM_CSI_APP, "completed")
-    application_show_keywords.validate_app_status(LVM_CSI_APP, "applied")
+    application_show_keywords.validate_app_status(LVM_CSI_APP, "applied", timeout=APP_APPLY_TIMEOUT)
 
     get_logger().log_test_case_step(f"Verify the '{LVM_CSI_POOL}' thin pool exists")
     lvmcsi_pool = lvs_keywords.get_lvs().get_logical_volume(LVM_CSI_POOL)
@@ -678,7 +680,7 @@ def _apply_lvm_csi_dedicated_thin_vg():
 
     get_logger().log_test_case_step(f"Wait for the '{LVM_CSI_APP}' application to be applied")
     application_show_keywords.validate_app_progress_contains(LVM_CSI_APP, "completed")
-    application_show_keywords.validate_app_status(LVM_CSI_APP, "applied")
+    application_show_keywords.validate_app_status(LVM_CSI_APP, "applied", timeout=APP_APPLY_TIMEOUT)
 
     get_logger().log_test_case_step(f"Verify the '{DEDICATED_VG}' local volume group attributes on {active_controller}.")
     lvg = system_host_lvg_keywords.get_system_host_lvg_show(active_controller, DEDICATED_VG).get_system_host_lvg()
@@ -743,7 +745,7 @@ def _apply_lvm_csi_dedicated_thick_vg():
 
     get_logger().log_test_case_step(f"Wait for the '{LVM_CSI_APP}' application to be applied")
     application_show_keywords.validate_app_progress_contains(LVM_CSI_APP, "completed")
-    application_show_keywords.validate_app_status(LVM_CSI_APP, "applied")
+    application_show_keywords.validate_app_status(LVM_CSI_APP, "applied", timeout=APP_APPLY_TIMEOUT)
 
     get_logger().log_test_case_step(f"Verify the '{DEDICATED_VG}' local volume group attributes on {active_controller}.")
     lvg = system_host_lvg_keywords.get_system_host_lvg_show(active_controller, DEDICATED_VG).get_system_host_lvg()
@@ -1048,7 +1050,7 @@ def _add_two_pvs_to_dedicated_vg(ssh_connection: SSHConnection, lvm_type: str):
 
     get_logger().log_test_case_step(f"Wait for the '{LVM_CSI_APP}' application to be applied.")
     application_show_keywords.validate_app_progress_contains(LVM_CSI_APP, "completed")
-    application_show_keywords.validate_app_status(LVM_CSI_APP, "applied")
+    application_show_keywords.validate_app_status(LVM_CSI_APP, "applied", timeout=APP_APPLY_TIMEOUT)
 
 
 @mark.p2
@@ -1979,7 +1981,7 @@ def test_lvm_csi_force_remove_auto_apply(request):
     get_logger().log_test_case_step(f"Verify sysinv automatically re-applies '{LVM_CSI_APP}' (the lvm-csi function is still assigned to a volume group).")
     application_show_keywords.validate_app_updated_at_changed(LVM_CSI_APP, updated_at_before)
     application_show_keywords.validate_app_progress_contains(LVM_CSI_APP, "completed")
-    application_show_keywords.validate_app_status(LVM_CSI_APP, "applied")
+    application_show_keywords.validate_app_status(LVM_CSI_APP, "applied", timeout=APP_APPLY_TIMEOUT)
 
     get_logger().log_test_case_step(f"Verify the '{LVM_CSI_POOL}' thin pool exists after the automatic re-apply on {active_controller}.")
     lvmcsi_pool = lvs_keywords.get_lvs().get_logical_volume(LVM_CSI_POOL)

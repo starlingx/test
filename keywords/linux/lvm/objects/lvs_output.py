@@ -98,14 +98,16 @@ class LvsOutput:
             raise KeywordException(f"No logical volume with name {lv_name} was found.")
         return volumes[0]
 
-    def is_logical_volume_present(self, lv_name: str) -> bool:
+    def is_logical_volume_present(self, lv_name: str, vg_name: str | None = None, thin_pool: bool = False) -> bool:
         """
-        Verify whether a logical volume with the given name exists.
+        Verify whether a logical volume with the given name exists, optionally in a volume group and as a thin pool.
 
         Args:
             lv_name (str): the name of the logical volume.
+            vg_name (str | None): if set, the logical volume must belong to this volume group.
+            thin_pool (bool): if True, the logical volume must also be a thin pool.
 
         Returns:
-            bool: True if the logical volume exists, False otherwise.
+            bool: True if a matching logical volume exists, False otherwise.
         """
-        return any(item.get_lv_name() == lv_name for item in self.logical_volumes)
+        return any(item.get_lv_name() == lv_name and (vg_name is None or item.get_vg_name() == vg_name) and (not thin_pool or item.is_thin_pool()) for item in self.logical_volumes)

@@ -47,13 +47,14 @@ class SystemApplicationShowKeywords(BaseKeyword):
             get_logger().log_exception(f"Failed to run 'system application-show {app_name}'")
             raise ex
 
-    def validate_app_status(self, app_name: str, expected_status: str) -> SystemApplicationShowObject:
+    def validate_app_status(self, app_name: str, expected_status: str, timeout: int = 300) -> SystemApplicationShowObject:
         """
         Validates that the application reaches the expected status.
 
         Args:
             app_name (str): Name of the application
             expected_status (str): Expected status (e.g., 'applied')
+            timeout (int): Maximum time in seconds to wait for the status. Defaults to 300.
 
         Returns:
             SystemApplicationShowObject:
@@ -63,7 +64,7 @@ class SystemApplicationShowKeywords(BaseKeyword):
             system_application_object = self.get_system_application_show(app_name).get_system_application_object()
             return ValidationResponse(system_application_object.get_status(), system_application_object)
 
-        return validate_equals_with_retry(get_status, expected_status, f"Application '{app_name}' status is '{expected_status}'", timeout=300)
+        return validate_equals_with_retry(get_status, expected_status, f"Application '{app_name}' status is '{expected_status}'", timeout=timeout)
 
     def validate_app_active(self, app_name: str, expected_active: str) -> SystemApplicationShowObject:
         """
