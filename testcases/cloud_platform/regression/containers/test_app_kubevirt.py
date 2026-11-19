@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 
 from pytest import FixtureRequest, mark
@@ -2228,15 +2229,26 @@ def test_launch_vmi_with_serviceaccount_virtiofs(request: FixtureRequest) -> Non
     VirtctlKeywords(ssh_connection).verify_virtiofs_serviceaccount_mount(vmi_name)
 
 
-def launch_ubuntu_jammy_vm(ssh_connection: SSHConnection, create_file: bool = True) -> None:
-    """Launch the Ubuntu jammy DataVolume VM and verify it is functional.
+def launch_jammy_vm(
+    ssh_connection: SSHConnection,
+    *,
+    vm_name: str,
+    vm_disk_name: str,
+    vm_manifest: str,
+    pvc_size: str,
+    access_mode: str,
+    storage_class: Optional[str],
+    create_file: bool = True,
+    file_content: Optional[str] = None,
+) -> None:
+    """Launch a jammy DataVolume VM via CDI upload and verify it is functional.
 
-    Uploads the jammy DataVolume + VM manifests, ensures the registry pull secret is
-    on the 'default' service account, copies the jammy cloud image from the configured
-    image server, uploads it into the 'jammy-vm-dv-disk' DataVolume via the CDI Upload
-    Proxy, waits for the DataVolume to reach the Succeeded phase (image upload complete),
-    applies the VM, waits for it to reach Running,
-    and (optionally) logs into the guest console to create a file (functional check).
+    Launch a jammy DataVolume VM. The non-migratable variant uses ReadWriteOnce, default
+    storage; the migratable variant uses ReadWriteMany cephfs with evictionStrategy
+    LiveMigrate. The two differ only in the DataVolume access mode / storage class, the
+    VM manifest and names, and the optional file content; everything else (secret setup,
+    image rsync, CDI upload, DataVolume phase wait, VM apply, Running waits, functional
+    check) is identical and lives here so a fix applies to both.
 
     Preconditions:
         A reachable image server hosting the jammy cloud image must be configured
@@ -2247,22 +2259,25 @@ def launch_ubuntu_jammy_vm(ssh_connection: SSHConnection, create_file: bool = Tr
 
     Args:
         ssh_connection (SSHConnection): SSH connection to the active controller.
-        create_file (bool): If True, log into the guest and create a test file to
-            verify the VM is functional. Defaults to True.
+        vm_name (str): VirtualMachine name.
+        vm_disk_name (str): DataVolume (root disk) name.
+        vm_manifest (str): VM manifest filename under resources/.../kubevirt.
+        pvc_size (str): DataVolume size (e.g. "100Gi").
+        access_mode (str): PVC access mode ("ReadWriteOnce" or "ReadWriteMany").
+        storage_class (Optional[str]): Storage class name, or None for the cluster default.
+        create_file (bool): If True, log into the guest and create a test file
+            (functional check).
+        file_content (Optional[str]): Content for the created test file. None uses
+            create_file_in_vm's default content.
     """
-    vm_name = "vm-jammy-dv"
-    vm_disk_name = "jammy-vm-dv-disk"
     namespace = "default"
-    pvc_size = "100Gi"
-    vm_manifest = "vm-jammy-dv.yaml"
     remote_vm_yaml = f"{KUBEVIRT_VM_DIR}/{vm_manifest}"
-    image_file = f"{KUBEVIRT_VM_DIR}/jammy-server-cloudimg-amd64.img"
 
     get_logger().log_test_case_step("Uploading jammy VM manifest and rendering the DataVolume manifest to controller")
     FileKeywords(ssh_connection).create_directory(KUBEVIRT_VM_DIR)
     remote_dv_yaml = YamlKeywords(ssh_connection).generate_yaml_file_from_template(
         get_stx_resource_path("resources/cloud_platform/containers/kubevirt/datavolume-template.yaml.j2"),
-        {"dv_name": vm_disk_name, "size": pvc_size, "access_mode": "ReadWriteOnce", "storage_class": None},
+        {"dv_name": vm_disk_name, "size": pvc_size, "access_mode": access_mode, "storage_class": storage_class},
         f"dv-{vm_disk_name}.yaml",
         KUBEVIRT_VM_DIR,
     )
@@ -2292,6 +2307,9 @@ def launch_ubuntu_jammy_vm(ssh_connection: SSHConnection, create_file: bool = Tr
         ("kubevirt_jammy_image_path", image_server_path),
     ):
         validate_not_equals(value or "", "", f"{option} should be set in the app config")
+    # Derive the local filename from the configured image path so a differently-named
+    # image on the server is honoured rather than assuming a fixed filename.
+    image_file = f"{KUBEVIRT_VM_DIR}/{os.path.basename(image_server_path)}"
     FileKeywords(ssh_connection).rsync_from_remote_server(
         remote_server=image_server,
         remote_user=image_server_user,
@@ -2309,7 +2327,7 @@ def launch_ubuntu_jammy_vm(ssh_connection: SSHConnection, create_file: bool = Tr
         pvc_size=pvc_size,
         uploadproxy_url=f"https://{endpoint}",
         insecure=True,
-        access_mode="ReadWriteOnce",
+        access_mode=access_mode,
         namespace=namespace,
         no_create=True,
         command_timeout=1200,
@@ -2328,42 +2346,44 @@ def launch_ubuntu_jammy_vm(ssh_connection: SSHConnection, create_file: bool = Tr
     KubectlFileApplyKeywords(ssh_connection).apply_resource_from_yaml(remote_vm_yaml)
 
     get_logger().log_test_case_step(f"Verifying jammy VM {vm_name} reaches Running state")
-    kubectl_vm = KubectlGetVmKeywords(ssh_connection)
-    kubectl_vmi = KubectlGetVmiKeywords(ssh_connection)
-    kubectl_vm.wait_for_vm_status(vm_name, "Running", namespace=namespace, timeout=600)
-    kubectl_vmi.wait_for_vmi_status(vm_name, "Running", namespace=namespace, timeout=300)
-    kubectl_vmi.wait_for_vmi_ready(vm_name, namespace=namespace, timeout=300)
+    KubectlGetVmKeywords(ssh_connection).wait_for_vm_and_vmi_running(vm_name, namespace=namespace)
 
     if create_file:
-        # Log into the guest and create a test file to
-        # prove the VM is functional. Created imperatively via the console every run
-        # (NOT via cloud-init, which only runs on first boot of a fresh DataVolume and
-        # is skipped when the disk is reused). The keyword retries the console attach and
-        # fails the test if it never reaches the guest.
+        # Log into the guest and create a test file to prove the VM is functional. Created
+        # imperatively via the console every run (NOT via cloud-init, which only runs on
+        # first boot of a fresh DataVolume and is skipped when the disk is reused).
+        # The keyword retries the console attach and fails the test if it never reaches the guest.
         get_logger().log_test_case_step(f"Logging into jammy VM {vm_name} and creating a test file (functional check)")
-        VirtctlKeywords(ssh_connection).create_file_in_vm(vm_name, username="ubuntu", password="ubuntu", namespace=namespace)
+        VirtctlKeywords(ssh_connection).create_file_in_vm(vm_name, username="ubuntu", password="ubuntu", namespace=namespace, content=file_content)
 
 
-def verify_jammy_vm_running(ssh_connection: SSHConnection, verify_file: bool = True) -> None:
-    """Verify the Ubuntu jammy VM recovers to Running and (optionally) its file persisted.
+def verify_jammy_vm_running(
+    ssh_connection: SSHConnection,
+    *,
+    vm_name: str,
+    vm_disk_name: str,
+    verify_file: bool = True,
+    file_content: Optional[str] = None,
+) -> None:
+    """Verify a jammy VM recovered to Running with DataVolume Succeeded and data intact.
+
+    Verify a jammy VM recovered to Running. The non-migratable and migratable
+    variants differ only in the VM/disk names and the expected test-file content.
 
     Args:
         ssh_connection (SSHConnection): SSH connection to the active controller.
-        verify_file (bool): If True, log into the guest and verify the test file
-            created before backup still exists (data persistence check). Defaults to True.
+        vm_name (str): VirtualMachine name.
+        vm_disk_name (str): DataVolume (root disk) name.
+        verify_file (bool): If True, verify the test file persisted in the guest.
+        file_content (Optional[str]): Expected content of the persisted test file. None
+            uses verify_file_in_vm's default content.
     """
-    vm_name = "vm-jammy-dv"
-    vm_disk_name = "jammy-vm-dv-disk"
     namespace = "default"
-    kubectl_vm = KubectlGetVmKeywords(ssh_connection)
-    kubectl_vmi = KubectlGetVmiKeywords(ssh_connection)
-    # DataVolume (uploaded image) must still be in the Succeeded phase after restore
-    # (its state from the pre-backup create steps must be unchanged).
+    # DataVolume (uploaded image) must still be Succeeded after restore (state
+    # from the pre-backup create steps must be unchanged).
     KubectlDatavolumeKeywords(ssh_connection).wait_for_datavolume_phase(vm_disk_name, "Succeeded", namespace, 600)
-    kubectl_vm.wait_for_vm_status(vm_name, "Running", namespace=namespace, timeout=600)
-    kubectl_vmi.wait_for_vmi_status(vm_name, "Running", namespace=namespace, timeout=300)
-    kubectl_vmi.wait_for_vmi_ready(vm_name, namespace=namespace, timeout=300)
+    KubectlGetVmKeywords(ssh_connection).wait_for_vm_and_vmi_running(vm_name, namespace=namespace)
     if verify_file:
-        # The keyword retries the console attach and fails the test if it never reaches
-        # the guest, so the in-guest file check always runs.
-        VirtctlKeywords(ssh_connection).verify_file_in_vm(vm_name, username="ubuntu", password="ubuntu", namespace=namespace)
+        # The keyword retries the console attach and fails the test if it never reaches the
+        # guest, so the in-guest file check always runs.
+        VirtctlKeywords(ssh_connection).verify_file_in_vm(vm_name, username="ubuntu", password="ubuntu", namespace=namespace, content=file_content)
