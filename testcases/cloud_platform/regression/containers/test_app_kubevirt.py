@@ -1,3 +1,5 @@
+from typing import Optional
+
 from pytest import FixtureRequest, mark
 
 from config.configuration_manager import ConfigurationManager
@@ -55,7 +57,6 @@ CDI_EXPECTED_PODS = ["cdi-apiserver", "cdi-deployment", "cdi-operator", "cdi-upl
 # Seconds to wait for the CDI and KubeVirt pods and the kv CR to become ready. Observed
 # startup across lab runs: pods Running within 44 s, kv CR Available within 66 s.
 KUBEVIRT_READY_TIMEOUT = 120
-
 
 # For virtctl setup
 PATH_VARIABLE = "/home/sysadmin/bin"
@@ -132,7 +133,7 @@ def remove_virtctl(ssh_connection: SSHConnection) -> None:
         get_logger().log_info(f"Removing virtctl from {controller_name}")
         controller_ssh = LabConnectionKeywords().get_ssh_for_hostname(controller_name)
         file_keywords = FileKeywords(controller_ssh)
-        file_keywords.delete_file(f"{PATH_VARIABLE}/virtctl")
+        file_keywords.delete_file(VIRTCTL_PATH)
         file_keywords.delete_directory(PATH_VARIABLE)
 
 
@@ -187,28 +188,58 @@ def cleanup_kubevirt_environment(ssh_connection: SSHConnection) -> None:
     """
     Clean up kubevirt test resources.
 
+    Deletes leftover VMs first so their memory is reclaimed (leftover VMs/virt-launcher
+    pods otherwise accumulate across runs and have been observed to trip the 100.103
+    platform-memory alarm), then force-removes kubevirt-app (so a stalled 'removing' or
+    'remove-failed' state is cleared instead of timing out), then removes virtctl.
+
+    Order:
+        1. Delete every kubevirt VM/VMI across all namespaces (--ignore-not-found makes
+           a 'no resources' case a no-op; --wait=false skips blocking on finalizers).
+        2. Remove+delete kubevirt-app with force so a wedged removal is cleared.
+        3. Delete the registry pull-secret from the namespaces the VM-launch helpers use.
+        4. Remove the virtctl client binary.
+
     Args:
         ssh_connection (SSHConnection): SSH connection to active controller.
     """
     get_logger().log_info("Cleaning up kubevirt test resources")
 
+    # 1. Delete all kubevirt VMs/VMIs across namespaces first so their memory is reclaimed
+    #    before the app removal. --ignore-not-found makes a 'no resources' case a no-op,
+    #    and --wait=false returns without blocking on finalizers.
+    delete_vms = KubectlDeleteVmKeywords(ssh_connection)
+    delete_vms.cleanup_all_vms(all_namespaces=True, wait=False)
+    delete_vms.cleanup_all_vmis(all_namespaces=True, wait=False)
+
+    # 2. Remove+delete kubevirt-app. Force the removal so a wedged 'removing' or
+    #    'remove-failed' state is cleared instead of timing out.
     system_app_remove = SystemApplicationRemoveKeywords(ssh_connection)
-    system_app_remove.cleanup_app_if_present(app_name=APP_NAME, force_removal=False, force_deletion=True, timeout_in_seconds=300)
-    # remove virtctl
+    system_app_remove.cleanup_app_if_present(app_name=APP_NAME, force_removal=True, force_deletion=True, timeout_in_seconds=300)
+
+    # 3. Remove the registry pull-secret created by setup_registry_secret from the
+    #    namespaces the VM-launch helpers use (idempotent; a missing secret is a no-op).
+    delete_secrets = KubectlDeleteSecretsKeywords(ssh_connection)
+    for secret_namespace in ("default", CDI_NAMESPACE):
+        delete_secrets.cleanup_secret(KUBEVIRT_REGISTRY_SECRET, secret_namespace)
+
+    # 4. Remove virtctl client.
     remove_virtctl(ssh_connection)
 
 
-def setup_registry_secret(ssh_connection: SSHConnection, request: FixtureRequest, namespace: str = "default") -> None:
+def setup_registry_secret(ssh_connection: SSHConnection, request: Optional[FixtureRequest] = None, namespace: str = "default") -> None:
     """Create a docker-registry secret and patch the default service account for image pulls.
 
     Reads the local registry credentials from the docker configuration and creates
     a Kubernetes secret in the given namespace. Then patches the default service account
-    to use that secret for image pulls. Registers a finalizer to clean up the secret
-    on teardown.
+    to use that secret for image pulls. When request is given, registers a finalizer
+    to clean up the secret on teardown.
 
     Args:
         ssh_connection (SSHConnection): SSH connection to active controller.
-        request (FixtureRequest): Pytest request object for registering teardown.
+        request (Optional[FixtureRequest]): Pytest request object for registering the
+            secret-cleanup finalizer. None skips the finalizer; the secret is then
+            removed by cleanup_kubevirt_environment.
         namespace (str): Namespace to create the secret in. Defaults to 'default'.
     """
     local_registry = ConfigurationManager.get_docker_config().get_local_registry()
@@ -222,11 +253,13 @@ def setup_registry_secret(ssh_connection: SSHConnection, request: FixtureRequest
             namespace=namespace,
         )
 
-        def teardown_secret():
-            get_logger().log_teardown_step(f"Deleting registry secret {KUBEVIRT_REGISTRY_SECRET}")
-            KubectlDeleteSecretsKeywords(ssh_connection).cleanup_secret(KUBEVIRT_REGISTRY_SECRET, namespace)
+        if request is not None:
 
-        request.addfinalizer(teardown_secret)
+            def teardown_secret():
+                get_logger().log_teardown_step(f"Deleting registry secret {KUBEVIRT_REGISTRY_SECRET}")
+                KubectlDeleteSecretsKeywords(ssh_connection).cleanup_secret(KUBEVIRT_REGISTRY_SECRET, namespace)
+
+            request.addfinalizer(teardown_secret)
     else:
         get_logger().log_info(f"Registry secret {KUBEVIRT_REGISTRY_SECRET} already exists in namespace {namespace}")
 

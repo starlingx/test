@@ -131,6 +131,15 @@ class AppConfig:
         if "machine_operator_image_tag" in app_dict:
             self.machine_operator_image_tag = app_dict["machine_operator_image_tag"]
 
+        # KubeVirt VM image source: the file server the VM images are copied from. These are
+        # environment-specific and MUST NOT be hardcoded in test code; they default to empty and are
+        # provided via the local app config (same pattern as the other server credentials in this framework).
+        self.kubevirt_image_server = app_dict.get("kubevirt_image_server", "")
+        self.kubevirt_image_server_username = app_dict.get("kubevirt_image_server_username", "")
+        self.kubevirt_image_server_password = app_dict.get("kubevirt_image_server_password", "")
+        self.kubevirt_winserv_image_path = app_dict.get("kubevirt_winserv_image_path", "")
+        self.kubevirt_jammy_image_path = app_dict.get("kubevirt_jammy_image_path", "")
+
     def get_base_application_path(self) -> str:
         """
         Getter for base application path
@@ -454,3 +463,49 @@ class AppConfig:
             str: the Machine Operator image tag, or "" if not set
         """
         return self.machine_operator_image_tag
+
+    def get_kubevirt_image_server(self) -> str:
+        """Getter for the KubeVirt image file server hostname.
+
+        Returns:
+            str: the image server hostname (empty if not configured).
+        """
+        return self.kubevirt_image_server
+
+    def get_kubevirt_image_server_username(self) -> str:
+        """Getter for the KubeVirt image file server username.
+
+        Returns:
+            str: the image server username (empty if not configured).
+        """
+        return self.kubevirt_image_server_username
+
+    def get_kubevirt_image_server_password(self) -> str:
+        """Getter for the KubeVirt image file server password.
+
+        Warning:
+            Returns the password in plaintext. Treat the result as sensitive:
+            never log it, echo it to the console, or include it in error
+            messages. Pass it directly to the consumer (e.g. the rsync
+            keyword's remote_password argument) and do not store copies.
+
+        Returns:
+            str: the image server password (empty if not configured).
+        """
+        return self.kubevirt_image_server_password
+
+    def get_kubevirt_winserv_image_path(self) -> str:
+        """Getter for the Windows VM image path on the file server.
+
+        Returns:
+            str: the Windows image path (empty if not configured).
+        """
+        return self.kubevirt_winserv_image_path
+
+    def get_kubevirt_jammy_image_path(self) -> str:
+        """Getter for the Ubuntu jammy VM image path on the file server.
+
+        Returns:
+            str: the jammy image path (empty if not configured).
+        """
+        return self.kubevirt_jammy_image_path

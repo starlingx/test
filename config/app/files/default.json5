@@ -20,6 +20,15 @@
   // Application tarball used for OIDC upload/write tests
   oidc_test_app_tarball: "auditd",
 
+  // KubeVirt VM image source: the file server the VM images are copied from. Environment-specific;
+  // leave blank in the committed default and set these in your local app config. The KubeVirt VM
+  // tests rsync the VM images from this server before uploading them into a DataVolume via CDI.
+  kubevirt_image_server: "",
+  kubevirt_image_server_username: "",
+  kubevirt_image_server_password: "",
+  kubevirt_winserv_image_path: "",
+  kubevirt_jammy_image_path: "",
+
   // Optional Overrides of app_names.
 
   //  istio_app_name: "",

@@ -34,6 +34,11 @@ def test_default_app_config():
     assert default_config.get_machine_operator_chart_version() == "", "machine operator chart_version should have no default"
     assert default_config.get_machine_operator_image_registry() == "", "machine operator image_registry should have no default"
     assert default_config.get_machine_operator_image_tag() == "", "machine operator image_tag should have no default"
+    assert default_config.get_kubevirt_image_server() == "", "kubevirt image server default should be blank"
+    assert default_config.get_kubevirt_image_server_username() == "", "kubevirt image server username default should be blank"
+    assert default_config.get_kubevirt_image_server_password() == "", "kubevirt image server password default should be blank"
+    assert default_config.get_kubevirt_winserv_image_path() == "", "kubevirt winserv image path default should be blank"
+    assert default_config.get_kubevirt_jammy_image_path() == "", "kubevirt jammy image path default should be blank"
 
 
 def test_custom_app_config():
@@ -69,3 +74,8 @@ def test_custom_app_config():
     assert custom_config.get_machine_operator_chart_version() == "1.0.0_custom", "machine operator chart_version custom was incorrect"
     assert custom_config.get_machine_operator_image_registry() == "registry.example.com/project_custom", "machine operator image_registry custom was incorrect"
     assert custom_config.get_machine_operator_image_tag() == "tag_custom", "machine operator image_tag custom was incorrect"
+    assert custom_config.get_kubevirt_image_server() == "image-server_custom", "kubevirt image server custom was incorrect"
+    assert custom_config.get_kubevirt_image_server_username() == "kubevirt-user_custom", "kubevirt image server username custom was incorrect"
+    assert custom_config.get_kubevirt_image_server_password() == "kubevirt-pass_custom", "kubevirt image server password custom was incorrect"
+    assert custom_config.get_kubevirt_winserv_image_path() == "/custom/path/winserv.qcow2.tar.gz", "kubevirt winserv image path custom was incorrect"
+    assert custom_config.get_kubevirt_jammy_image_path() == "/custom/path/jammy.img", "kubevirt jammy image path custom was incorrect"

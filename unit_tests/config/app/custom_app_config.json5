@@ -21,5 +21,10 @@
   machine_operator_chart_ref: "oci://registry.example.com/project/charts/machine-operator_custom",
   machine_operator_chart_version: "1.0.0_custom",
   machine_operator_image_registry: "registry.example.com/project_custom",
-  machine_operator_image_tag: "tag_custom"
+  machine_operator_image_tag: "tag_custom",
+  kubevirt_image_server: "image-server_custom",
+  kubevirt_image_server_username: "kubevirt-user_custom",
+  kubevirt_image_server_password: "kubevirt-pass_custom",
+  kubevirt_winserv_image_path: "/custom/path/winserv.qcow2.tar.gz",
+  kubevirt_jammy_image_path: "/custom/path/jammy.img"
 }
