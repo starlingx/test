@@ -1,6 +1,8 @@
 """Security group object representing a Neutron security group."""
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+FULL_PORT_RANGE = (1, 65535)
 
 
 class SecurityGroupObject:
@@ -92,6 +94,11 @@ class SecurityGroupObject:
         group (``remote_group_id`` set); counting those would hide a missing open
         rule (see has_allow_all_ingress_rule).
 
+        Neutron stores a rule created with the full port range (1-65535) with
+        no port range (None/None), so the two forms are treated as equal.
+        Neutron also stores an IPv6 rule created with protocol ``icmp`` as
+        ``ipv6-icmp``, so those two names are treated as equal for IPv6.
+
         Args:
             protocol (Optional[str]): Protocol (e.g. 'tcp', 'udp', 'icmp'), or None for all.
             port_range_min (Optional[int]): Low port, or None for protocols without ports.
@@ -101,14 +108,48 @@ class SecurityGroupObject:
         Returns:
             bool: True if a matching open ingress rule exists.
         """
+        wanted_protocol = self._normalize_protocol(protocol, ether_type)
+        wanted_ports = self._normalize_port_range(port_range_min, port_range_max)
         for rule in self.rules:
             if rule.get("direction") != "ingress" or rule.get("ethertype") != ether_type:
                 continue
-            if rule.get("protocol") != protocol or rule.get("port_range_min") != port_range_min or rule.get("port_range_max") != port_range_max:
+            if self._normalize_protocol(rule.get("protocol"), ether_type) != wanted_protocol:
+                continue
+            if self._normalize_port_range(rule.get("port_range_min"), rule.get("port_range_max")) != wanted_ports:
                 continue
             if rule.get("remote_group_id") is None and rule.get("remote_ip_prefix") in (None, "0.0.0.0/0", "::/0"):
                 return True
         return False
+
+    def _normalize_port_range(self, port_range_min: Optional[int], port_range_max: Optional[int]) -> Tuple[Optional[int], Optional[int]]:
+        """Map the full port range to Neutron's stored form of no port range.
+
+        Args:
+            port_range_min (Optional[int]): Low port, or None.
+            port_range_max (Optional[int]): High port, or None.
+
+        Returns:
+            Tuple[Optional[int], Optional[int]]: (None, None) for the full
+                range, otherwise the given values unchanged.
+        """
+        if (port_range_min, port_range_max) == FULL_PORT_RANGE:
+            return (None, None)
+        return (port_range_min, port_range_max)
+
+    def _normalize_protocol(self, protocol: Optional[str], ether_type: str) -> Optional[str]:
+        """Map an IPv6 ``icmp`` protocol to Neutron's stored form ``ipv6-icmp``.
+
+        Args:
+            protocol (Optional[str]): Protocol name, or None for all.
+            ether_type (str): 'IPv4' or 'IPv6'.
+
+        Returns:
+            Optional[str]: ``ipv6-icmp`` for an IPv6 ``icmp`` rule, otherwise
+                the given protocol unchanged.
+        """
+        if ether_type == "IPv6" and protocol == "icmp":
+            return "ipv6-icmp"
+        return protocol
 
     def __str__(self) -> str:
         """Human-readable summary.
