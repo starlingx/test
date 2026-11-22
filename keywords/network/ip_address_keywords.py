@@ -27,6 +27,24 @@ class IPAddressKeywords(BaseKeyword):
 
         self.ip = ip
 
+    @staticmethod
+    def normalize_ip_address(address: str) -> str:
+        """
+        Normalizes an IP address to its canonical form so that addresses written in different notations can be compared.
+
+        IPv6 addresses can be written in several equivalent forms, so they are converted to their canonical representation.
+
+        Args:
+            address (str): the IP address to normalize.
+
+        Returns:
+            str: the canonical representation of the address, or the lower cased input when it is not an IP address.
+        """
+        try:
+            return str(ipaddress.ip_address(address))
+        except ValueError:
+            return address.lower()
+
     def ipv6_same_network(self, ipv6: str, prefix_length: int) -> bool:
         """
         Verifies if 'ipv6' and 'self.ip' addresses belong to the same network.
