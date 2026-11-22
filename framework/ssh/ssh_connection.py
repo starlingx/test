@@ -138,6 +138,10 @@ class SSHConnection:
         """
         is_connection_success = True
         self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy)
+        # AutoAddPolicy is only consulted for hosts without a cached key. When two controllers share one
+        # address, a failover presents a different key, and paramiko would raise BadHostKeyException
+        # before the policy runs. Clearing the cache lets the policy accept the current key.
+        self.client.get_host_keys().clear()
         sock = None
         try:
             if self.proxy_command:
