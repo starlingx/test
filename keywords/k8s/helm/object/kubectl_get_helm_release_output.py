@@ -43,10 +43,29 @@ class KubectlGetHelmReleaseOutput:
         """
         This function will get the list of all helm releases available.
 
-        Returns: List of KubectlNamespaceObjects
+        Returns: List of KubectlHelmReleaseObject
 
         """
         return self.kubectl_helm_release
+
+    def get_helm_release(self, helm_release_name: str) -> KubectlHelmReleaseObject:
+        """
+        Get the helm release with the specified name.
+
+        Args:
+            helm_release_name (str): The name of the helm release of interest.
+
+        Returns:
+            KubectlHelmReleaseObject: The helm release with the specified name.
+
+        Raises:
+            ValueError: If no helm release has the specified name.
+
+        """
+        for helm_release in self.kubectl_helm_release:
+            if helm_release.get_name() == helm_release_name:
+                return helm_release
+        raise ValueError(f"Helm release '{helm_release_name}' not found. Available: {[release.get_name() for release in self.kubectl_helm_release]}")
 
     def is_helm_release(self, helm_release: str) -> bool:
         """
