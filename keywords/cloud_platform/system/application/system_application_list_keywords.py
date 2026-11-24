@@ -228,3 +228,12 @@ class SystemApplicationListKeywords(BaseKeyword):
             SystemApplicationStatusEnum.REMOVE_FAILED.value,
         )
         return self.get_app_status(application_name) in failed_states
+
+    def get_applied_app_names(self) -> list[str]:
+        """Get the names of all applications currently in the applied state.
+
+        Returns:
+            list[str]: Names of the applied applications.
+        """
+        applications = self.get_system_application_list().get_applications()
+        return [application.get_application() for application in applications if application.get_status() == SystemApplicationStatusEnum.APPLIED.value]
