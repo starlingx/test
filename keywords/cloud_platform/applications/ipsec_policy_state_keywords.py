@@ -10,6 +10,7 @@ from uuid import uuid4
 import yaml
 
 from framework.exceptions.keyword_exception import KeywordException
+from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.cloud_platform.applications.ipsec_policy_keywords import APPLICATION_NAME, POLICY_RESOURCE, IPsecPolicyKeywords
 from keywords.cloud_platform.applications.object.ipsec_policy_images_output import IPsecPolicyImagesOutput
@@ -108,6 +109,8 @@ class IPsecPolicyStateKeywords(K8sBaseKeyword):
         SystemApplicationApplyKeywords(self.ssh_connection).system_application_apply(APPLICATION_NAME)
         if SystemApplicationListKeywords(self.ssh_connection).get_application_state(APPLICATION_NAME) != (version, "applied"):
             raise KeywordException("Prepared application identity differs from requested candidate")
+        # Apply returns before sysinv propagates the agent node labels; a baseline captured earlier would record none.
+        self.policy_keywords.wait_for_agents_ready()
 
     def validate_application_archive(self, artifact: str, version: str) -> None:
         """Validate the exact staged application archive before a mutation.
@@ -189,6 +192,7 @@ class IPsecPolicyStateKeywords(K8sBaseKeyword):
 
     def restore_application(self) -> None:
         """Restore the original inactive state without removing foreign policies."""
+        get_logger().log_teardown_step(f"Restore the original state of the {APPLICATION_NAME} application")
         applications = SystemApplicationListKeywords(self.ssh_connection)
         current = applications.get_application_state(APPLICATION_NAME)
         if current and current[1] in ("uploading", "applying", "updating", "removing"):
@@ -212,6 +216,9 @@ class IPsecPolicyStateKeywords(K8sBaseKeyword):
             request = SystemApplicationDeleteInput()
             request.set_app_name(APPLICATION_NAME)
             SystemApplicationDeleteKeywords(self.ssh_connection).get_system_application_delete(request)
+        # The remove hook strips the agent node labels asynchronously; wait so a
+        # fast rerun captures a clean baseline instead of stale enabled labels.
+        self.policy_keywords.wait_for_agent_labels_removed()
         if SystemApplicationListKeywords(self.ssh_connection).get_application_state(APPLICATION_NAME) != self.original_application:
             raise KeywordException("Original application state was not restored")
 
@@ -247,8 +254,7 @@ class IPsecPolicyStateKeywords(K8sBaseKeyword):
         for chart in CHART_NAMES:
             observed = helm.get_system_helm_override_show(APPLICATION_NAME, chart, APPLICATION_NAME).get_helm_override_show()
             self.charts[chart] = {"attributes": observed.get_attributes(), "user_overrides": helm.get_user_override_values(APPLICATION_NAME, chart, APPLICATION_NAME)}
-        nodes = KubernetesResourceListOutput(KubectlGetResourceKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).get_resource_field("nodes", "", "{@}"))
-        self.labels = nodes.get_labels("ipsec-policy-agent-operator")
+        self.labels = self.policy_keywords.get_agent_node_labels()
         self.exclusive = exclusive
         self.captured = True
 
@@ -366,7 +372,7 @@ class IPsecPolicyStateKeywords(K8sBaseKeyword):
         elif metadata.get("namespace") != self.run_id:
             raise KeywordException("Fixture resources must use the owned namespace")
         current = self._find_owned_resource(manifest)
-        if current is not None and current["metadata"].get("labels", {}).get(OWNER_LABEL) != self.run_id:
+        if current is not None and current.get_label(OWNER_LABEL) != self.run_id:
             raise KeywordException("Refusing to overwrite a resource owned by another actor")
 
         # Record intended cleanup before file creation or kubectl apply: a command
@@ -445,13 +451,12 @@ class IPsecPolicyStateKeywords(K8sBaseKeyword):
             current = helm.get_system_helm_override_show(APPLICATION_NAME, chart, APPLICATION_NAME).get_helm_override_show()
             if current.get_attributes() != baseline["attributes"] or helm.get_user_override_values(APPLICATION_NAME, chart, APPLICATION_NAME) != baseline["user_overrides"]:
                 raise KeywordException(f"Chart baseline was not restored: {chart}")
-        nodes = KubernetesResourceListOutput(KubectlGetResourceKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).get_resource_field("nodes", "", "{@}"))
-        labels = nodes.get_labels("ipsec-policy-agent-operator")
-        if labels != self.labels:
+        if self.policy_keywords.get_agent_node_labels() != self.labels:
             raise KeywordException("Policy-agent node labels changed")
 
     def restore_state(self) -> None:
         """Attempt all independent recovery stages and report every failure."""
+        get_logger().log_teardown_step("Delete owned policy resources and verify the baseline")
         errors = []
         for manifest in reversed(self.resources):
             try:

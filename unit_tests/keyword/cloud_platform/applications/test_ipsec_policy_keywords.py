@@ -59,7 +59,7 @@ def connection():
     """Provide checked mocked SSH without keyword logger side effects."""
     connection = NonCallableMock()
     connection.get_return_code.return_value = 0
-    with patch("keywords.base_keyword.get_logger"), patch("framework.validation.validation.get_logger"):
+    with patch("keywords.base_keyword.get_logger"), patch("framework.validation.validation.get_logger"), patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.get_logger"):
         yield connection
 
 
@@ -129,7 +129,7 @@ def test_foreign_resource_is_never_overwritten(connection, monkeypatch):
     state = IPsecPolicyStateKeywords(connection, "/config")
     state.captured = True
     manifest = {"kind": "Namespace", "metadata": {"name": state.run_id, "labels": {OWNER_LABEL: state.run_id}}}
-    monkeypatch.setattr(state, "_find_owned_resource", lambda manifest: {"metadata": {"labels": {OWNER_LABEL: "someone-else"}}})
+    monkeypatch.setattr(state, "_find_owned_resource", lambda manifest: KubernetesResourceObject({"metadata": {"name": state.run_id, "labels": {OWNER_LABEL: "someone-else"}}}))
     with pytest.raises(KeywordException, match="another actor"):
         state.apply_owned_resource(manifest)
     connection.send.assert_not_called()
@@ -225,6 +225,18 @@ def test_application_upload_lost_reply_retains_outer_recovery(connection):
     assert state.original_application is None
 
 
+def test_prepared_application_waits_for_agent_labels(connection, monkeypatch):
+    """Preparation returns only after the asynchronous agent labels and rollout are ready."""
+    state = IPsecPolicyStateKeywords(connection, "/config")
+    connection.send.side_effect = ["metadata.yaml", "app_name: ipsec-policy-operator\napp_version: candidate"]
+    calls = []
+    monkeypatch.setattr(state.policy_keywords, "wait_for_agents_ready", lambda: calls.append("wait"))
+    with patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.SystemApplicationListKeywords") as applications, patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.SystemApplicationApplyKeywords"):
+        applications.return_value.get_application_state.side_effect = [("candidate", "uploaded"), ("candidate", "applied")]
+        state.prepare_application(lambda callback: None, "/scratch/candidate.tgz", "candidate", exclusive=True)
+    assert calls == ["wait"]
+
+
 def test_application_removal_preserves_remaining_policies(connection, monkeypatch):
     """Whole-app recovery must not remove pre-existing or uncleaned policies."""
     state = IPsecPolicyStateKeywords(connection, "/config")
@@ -236,6 +248,33 @@ def test_application_removal_preserves_remaining_policies(connection, monkeypatc
         with pytest.raises(KeywordException, match="Policies remain"):
             state.restore_application()
         remove.assert_not_called()
+
+
+def test_recovery_finalizers_log_teardown_steps(connection, monkeypatch):
+    """Both registered recovery finalizers are visible as teardown steps in the test log."""
+    state = IPsecPolicyStateKeywords(connection, "/config")
+    state.original_application = ("v", "uploaded")
+    monkeypatch.setattr(state, "verify_baseline", lambda: None)
+    monkeypatch.setattr(state.policy_keywords, "wait_for_agent_labels_removed", lambda: None)
+    with patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.get_logger") as logger, patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.SystemApplicationListKeywords") as applications:
+        applications.return_value.get_application_state.return_value = ("v", "uploaded")
+        state.restore_state()
+        state.restore_application()
+    assert logger.return_value.log_teardown_step.call_count == 2
+
+
+def test_restore_waits_for_agent_label_removal(connection, monkeypatch):
+    """Whole-app recovery confirms the asynchronous agent labels are gone before finishing."""
+    state = IPsecPolicyStateKeywords(connection, "/config")
+    state.original_application = ("v", "uploaded")
+    calls = []
+    monkeypatch.setattr(state.policy_keywords, "has_policy_crd", lambda: False)
+    monkeypatch.setattr(state.policy_keywords, "wait_for_agent_labels_removed", lambda: calls.append("labels"))
+    with patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.SystemApplicationListKeywords") as applications, patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.SystemApplicationRemoveKeywords") as remove:
+        applications.return_value.get_application_state.side_effect = [("v", "applied"), ("v", "uploaded")]
+        state.restore_application()
+        remove.return_value.system_application_remove.assert_called_once()
+    assert calls == ["labels"]
 
 
 def test_invalid_candidate_images_fail_before_override_mutation(connection):
