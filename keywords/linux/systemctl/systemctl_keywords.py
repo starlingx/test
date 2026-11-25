@@ -74,3 +74,31 @@ class SystemCTLKeywords(BaseKeyword):
         """
         self.ssh_connection.send_as_sudo(f"systemctl reload {self._build_unit_name(service_name, instance_name)}")
         self.validate_success_return_code(self.ssh_connection)
+
+    def systemctl_enable(self, service_name: str, instance_name: str = None) -> None:
+        """
+        Enables a systemd service remotely using systemctl, so it starts at boot.
+
+        Args:
+            service_name (str): The base name of the service (e.g., 'ntpsec', 'ipsec').
+            instance_name (str, optional): The instance name for a templated unit
+                (e.g., 'ptp1'). Omit for a plain (non-templated) service.
+
+        Returns: None
+        """
+        self.ssh_connection.send_as_sudo(f"systemctl enable {self._build_unit_name(service_name, instance_name)}")
+        self.validate_success_return_code(self.ssh_connection)
+
+    def systemctl_disable(self, service_name: str, instance_name: str = None) -> None:
+        """
+        Disables a systemd service remotely using systemctl, so it does not start at boot.
+
+        Args:
+            service_name (str): The base name of the service (e.g., 'ntp', 'ipsec').
+            instance_name (str, optional): The instance name for a templated unit
+                (e.g., 'ptp1'). Omit for a plain (non-templated) service.
+
+        Returns: None
+        """
+        self.ssh_connection.send_as_sudo(f"systemctl disable {self._build_unit_name(service_name, instance_name)}")
+        self.validate_success_return_code(self.ssh_connection)

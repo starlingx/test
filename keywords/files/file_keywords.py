@@ -580,6 +580,19 @@ class FileKeywords(BaseKeyword):
         self.ssh_connection.send(f"mkdir -p {dir_path}")
         return self.file_exists(dir_path)
 
+    def create_private_directory(self, dir_path: str) -> None:
+        """Create a directory that only the current user can read, write or enter (mode 700).
+
+        For files such as private keys that other users on the host must not read. The mode is
+        set even if the directory already exists.
+
+        Args:
+            dir_path (str): Absolute path to the directory to create.
+        """
+        quoted_path = shlex.quote(dir_path)
+        self.ssh_connection.send(f"mkdir -p {quoted_path} && chmod 700 {quoted_path}")
+        self.validate_success_return_code(self.ssh_connection)
+
     def create_directory_with_sudo(self, dir_path: str) -> bool:
         """
         Create a directory using sudo if it does not already exist.

@@ -430,6 +430,29 @@ class KubectlGetPodsKeywords(K8sBaseKeyword):
             timeout=timeout,
         )
 
+    def is_kubernetes_api_available_within(self, timeout: int = 180, polling_interval: int = 15) -> bool:
+        """Check whether the Kubernetes API becomes available within a time limit, without failing.
+
+        Unlike wait_for_kubernetes_api_available, this returns False on timeout so the
+        caller can choose a recovery action (for example a reboot) instead of failing.
+
+        Args:
+            timeout (int): Maximum time to wait in seconds. Defaults to 180.
+            polling_interval (int): Time between checks in seconds. Defaults to 15.
+
+        Returns:
+            bool: True if the API answered within the timeout, False otherwise.
+        """
+        end_time = time.time() + timeout
+        while True:
+            if self.get_pods_no_validation() is not None:
+                get_logger().log_info("Kubernetes API is available")
+                return True
+            if time.time() >= end_time:
+                get_logger().log_info(f"Kubernetes API is still not available after {timeout} seconds")
+                return False
+            time.sleep(polling_interval)
+
     def wait_for_pods_to_be_deleted(self, namespace: str, pod_names: list = None, poll_interval: int = 10, timeout: int = 180) -> None:
         """Wait for pods to be deleted within timeout.
 

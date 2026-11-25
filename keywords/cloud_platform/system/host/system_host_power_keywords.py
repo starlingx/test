@@ -34,6 +34,19 @@ class SystemHostPowerKeywords(BaseKeyword):
 
         self.wait_for_host_power_off(host_name, timeout)
 
+    def is_host_powered_off(self, host_name: str) -> bool:
+        """
+        Checks whether a host is powered off.
+
+        Args:
+            host_name (str): Name of the host.
+
+        Returns:
+            bool: True if the host availability is 'power-off', False otherwise.
+        """
+        host = SystemHostListKeywords(self.ssh_connection).get_system_host_list().get_host(host_name)
+        return host.get_availability() == "power-off"
+
     def host_power_on(self, host_name: str, timeout: int = 600):
         """
         Powers on a host

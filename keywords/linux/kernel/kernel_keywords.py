@@ -25,6 +25,19 @@ class KernelKeywords(BaseKeyword):
         self.validate_success_return_code(self.ssh_connection)
         return output[0].strip()
 
+    def get_boot_id(self) -> str:
+        """Get the boot ID of the running kernel.
+
+        The kernel generates a new boot ID on every boot, so comparing it before and
+        after a reboot shows whether the host has actually restarted.
+
+        Returns:
+            str: The boot ID (a UUID) from /proc/sys/kernel/random/boot_id.
+        """
+        output = self.ssh_connection.send("cat /proc/sys/kernel/random/boot_id")
+        self.validate_success_return_code(self.ssh_connection)
+        return output[0].strip()
+
     def trigger_kernel_crash(self):
         """
         Makes the system crash, secondary kernel will be loaded, then will produce a vmcore and reboot.
