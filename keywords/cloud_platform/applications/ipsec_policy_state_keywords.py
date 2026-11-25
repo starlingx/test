@@ -133,6 +133,21 @@ class IPsecPolicyStateKeywords(K8sBaseKeyword):
         if not isinstance(metadata, dict) or metadata.get("app_name") != APPLICATION_NAME or str(metadata.get("app_version")) != version:
             raise KeywordException("Archive does not match the requested application/version")
 
+    def record_uploaded_application(self) -> None:
+        """Record the uploaded application so that restore_application can return to it.
+
+        For negative tests that attempt an application operation expected to be rejected.
+        The caller registers restore_application as a finalizer before the attempt, so an
+        unexpectedly accepted operation is still reverted to the uploaded state.
+        """
+        if self.captured or self.application_prepared:
+            raise KeywordException("Record the uploaded application once, before fixture capture")
+        original = SystemApplicationListKeywords(self.ssh_connection).get_application_state(APPLICATION_NAME)
+        if original is None or original[1] != "uploaded":
+            raise KeywordException(f"The {APPLICATION_NAME} application must be uploaded and not applied, found {original}")
+        self.original_application = original
+        self.application_prepared = True
+
     def update_candidate_package(self, artifact: str, version: str, baseline_artifact: str) -> None:
         """Update a captured applied baseline and register package restoration.
 
