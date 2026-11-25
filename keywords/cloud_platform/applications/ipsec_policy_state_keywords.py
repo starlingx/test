@@ -357,6 +357,36 @@ class IPsecPolicyStateKeywords(K8sBaseKeyword):
         Args:
             manifest (dict): Resource with this run's name prefix and ownership label.
         """
+        manifest, path = self._stage_owned_resource(manifest)
+        KubectlFileApplyKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).apply_resource_from_yaml(quote(path))
+        observed = self._find_owned_resource(manifest)
+        if observed is None or observed.get_label(OWNER_LABEL) != self.run_id:
+            raise KeywordException("Applied fixture ownership could not be verified")
+
+    def apply_owned_resource_with_error(self, manifest: dict) -> str:
+        """Apply a run-owned resource and return kubectl's output, including an admission rejection.
+
+        The resource stays registered for recovery, so an unexpectedly accepted
+        request is still removed by restore_state.
+
+        Args:
+            manifest (dict): Resource with this run's name prefix and ownership label.
+
+        Returns:
+            str: Output message from kubectl apply.
+        """
+        _, path = self._stage_owned_resource(manifest)
+        return KubectlFileApplyKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).kubectl_apply_with_error(quote(path))
+
+    def _stage_owned_resource(self, manifest: dict) -> tuple[dict, str]:
+        """Validate ownership, register recovery and write the manifest file.
+
+        Args:
+            manifest (dict): Resource with this run's name prefix and ownership label.
+
+        Returns:
+            tuple[dict, str]: Validated manifest copy and its controller-local file path.
+        """
         if not self.captured:
             raise KeywordException("Capture baseline before mutation")
         manifest = copy.deepcopy(manifest)
@@ -381,10 +411,7 @@ class IPsecPolicyStateKeywords(K8sBaseKeyword):
         self.files.append(path)
         self.resources.append(manifest)
         self._write_owned_file(path, json.dumps(manifest))
-        KubectlFileApplyKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).apply_resource_from_yaml(quote(path))
-        observed = self._find_owned_resource(manifest)
-        if observed is None or observed.get_label(OWNER_LABEL) != self.run_id:
-            raise KeywordException("Applied fixture ownership could not be verified")
+        return manifest, path
 
     def _find_owned_resource(self, manifest: dict) -> KubernetesResourceObject | None:
         """Look up a fixture without swallowing API/transport errors.

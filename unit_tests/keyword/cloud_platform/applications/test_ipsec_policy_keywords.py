@@ -124,6 +124,49 @@ def test_lost_apply_reply_retains_cleanup_intent(connection, monkeypatch):
     assert len(state.files) == 1
 
 
+def test_rejected_request_returns_message_and_stays_registered(connection, monkeypatch):
+    """An admission rejection is returned as text and an accepted request is still cleaned up."""
+    state = IPsecPolicyStateKeywords(connection, "/config")
+    state.captured = True
+    manifest = {"apiVersion": "starlingx.io/v1", "kind": "IPsecPolicy", "metadata": {"name": f"{state.run_id}-policy", "labels": {OWNER_LABEL: state.run_id}}}
+    monkeypatch.setattr(state, "_find_owned_resource", lambda manifest: None)
+    with patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.KubectlFileApplyKeywords") as apply:
+        apply.return_value.kubectl_apply_with_error.return_value = 'admission webhook "vipsecpolicy.kb.io" denied the request: Port not valid: 0'
+        assert "denied the request: Port not valid: 0" in state.apply_owned_resource_with_error(manifest)
+    assert state.resources == [manifest]
+    assert len(state.files) == 1
+
+
+def build_policies(*items: tuple[str, str, str]) -> IPsecPolicyListOutput:
+    """Build a policy list output from (name, uid, ports) tuples.
+
+    Args:
+        *items (tuple[str, str, str]): Name, UID and serviceports of each policy.
+
+    Returns:
+        IPsecPolicyListOutput: Parsed policy list.
+    """
+    return IPsecPolicyListOutput(json.dumps({"items": [{"metadata": {"name": name, "uid": uid}, "spec": {"policies": [{"serviceports": ports}]}} for name, uid, ports in items]}))
+
+
+def test_policy_lists_compare_identity_and_spec_regardless_of_order():
+    """Policy lists are equal only when every name, UID and spec matches."""
+    original = build_policies(("p1", "u1", "tcp/80"), ("p2", "u2", "udp/53"))
+    assert original == build_policies(("p2", "u2", "udp/53"), ("p1", "u1", "tcp/80"))
+    assert original != build_policies(("p1", "u1", "tcp/81"), ("p2", "u2", "udp/53"))
+    assert original != build_policies(("p1", "replacement", "tcp/80"), ("p2", "u2", "udp/53"))
+    assert original != build_policies(("p1", "u1", "tcp/80"))
+    assert original != "p1"
+    assert original.get_policy_names() == ("p1", "p2")
+
+
+def test_policy_description_names_every_policy_for_logs():
+    """A failed comparison shows each policy's identity and spec."""
+    text = str(build_policies(("p2", "u2", "udp/53"), ("p1", "u1", "tcp/80")))
+    assert text.index("name=p1") < text.index("name=p2")
+    assert "uid=u1" in text and "tcp/80" in text
+
+
 def test_foreign_resource_is_never_overwritten(connection, monkeypatch):
     """Even a matching name is insufficient to establish test ownership."""
     state = IPsecPolicyStateKeywords(connection, "/config")
@@ -133,6 +176,17 @@ def test_foreign_resource_is_never_overwritten(connection, monkeypatch):
     with pytest.raises(KeywordException, match="another actor"):
         state.apply_owned_resource(manifest)
     connection.send.assert_not_called()
+
+
+def test_owned_resource_can_be_reapplied(connection, monkeypatch):
+    """An update of a resource this run already owns passes the ownership check."""
+    state = IPsecPolicyStateKeywords(connection, "/config")
+    state.captured = True
+    manifest = {"apiVersion": "starlingx.io/v1", "kind": "IPsecPolicy", "metadata": {"name": f"{state.run_id}-policy", "labels": {OWNER_LABEL: state.run_id}}}
+    monkeypatch.setattr(state, "_find_owned_resource", lambda manifest: KubernetesResourceObject(manifest))
+    with patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.KubectlFileApplyKeywords") as apply:
+        apply.return_value.kubectl_apply_with_error.return_value = "denied"
+        assert state.apply_owned_resource_with_error(manifest) == "denied"
 
 
 def test_mutation_requires_registered_recovery(connection):
