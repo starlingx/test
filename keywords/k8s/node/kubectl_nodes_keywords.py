@@ -4,6 +4,7 @@ from typing import Optional
 from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals, validate_greater_than
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
+from keywords.k8s.node.object.kubectl_node_condition_list_output import KubectlNodeConditionListOutput
 from keywords.k8s.node.object.kubectl_node_labels_output import KubectlNodeLabelsOutput
 from keywords.k8s.node.object.kubectl_nodes_json_output import KubectlNodesJSONOutput
 from keywords.k8s.node.object.kubectl_nodes_output import KubectlNodesOutput
@@ -79,3 +80,37 @@ class KubectlNodesKeywords(K8sBaseKeyword):
         validate_greater_than(len(nodes), 0, "at least one node is listed")
         for node in nodes:
             validate_equals(node.get_status(), "Ready", f"node {node.get_name()} is Ready")
+
+    def cordon_node(self, node_name: str) -> None:
+        """Mark a node unschedulable. Running pods stay where they are.
+
+        Args:
+            node_name (str): Name of the node.
+        """
+        self.ssh_connection.send(self.k8s_config.export(f"kubectl cordon {node_name}"))
+        self.validate_success_return_code(self.ssh_connection)
+
+    def uncordon_node(self, node_name: str) -> None:
+        """Mark a node schedulable again. Does nothing if it is not cordoned.
+
+        Args:
+            node_name (str): Name of the node.
+        """
+        self.ssh_connection.send(self.k8s_config.export(f"kubectl uncordon {node_name}"))
+        self.validate_success_return_code(self.ssh_connection)
+
+    def get_node_conditions(self, node_name: str) -> KubectlNodeConditionListOutput:
+        """Gets the status conditions of a specific node.
+
+        Args:
+            node_name (str): Name of the node.
+
+        Returns:
+            KubectlNodeConditionListOutput: Output object with the node's conditions.
+        """
+        output = self.ssh_connection.send(self.k8s_config.export(f"kubectl get node {node_name} -o json"))
+        self.validate_success_return_code(self.ssh_connection)
+        raw_json = "\n".join(output) if isinstance(output, list) else str(output)
+        node_data = json.loads(raw_json)
+        conditions = node_data.get("status", {}).get("conditions", [])
+        return KubectlNodeConditionListOutput(node_name, conditions)
