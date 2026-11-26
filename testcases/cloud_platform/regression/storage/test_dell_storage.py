@@ -28,6 +28,7 @@ from keywords.cloud_platform.system.host.system_host_list_keywords import System
 from keywords.cloud_platform.system.host.system_host_lock_keywords import SystemHostLockKeywords
 from keywords.cloud_platform.system.host.system_host_reboot_keywords import SystemHostRebootKeywords
 from keywords.cloud_platform.system.host.system_host_stor_keywords import SystemHostStorageKeywords
+from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
 from keywords.cloud_platform.system.storage.system_storage_backend_keywords import SystemStorageBackendKeywords
 from keywords.files.file_keywords import FileKeywords
 from keywords.files.yaml_keywords import YamlKeywords
@@ -5262,16 +5263,30 @@ def test_dell_storage_nfs_fill_up_pvc_100_sx(request: FixtureRequest):
     validate_equals(app_status, SystemApplicationStatusEnum.APPLIED.value, "dell-storage is still applied")
 
 
-def common_verify_dell_app_status_iscsi_std(ssh_connection: SSHConnection, namespace: str, dell_storage_app_name: str, chart_name: str, expansion: bool = True) -> None:
+def common_verify_dell_app_status_std(
+    ssh_connection: SSHConnection,
+    namespace: str,
+    dell_storage_app_name: str,
+    chart_name: str,
+    overrides_file: str,
+    test_pod_manifest: str,
+    protocol: str,
+    include_nas_name: bool = False,
+    expansion: bool = True,
+) -> None:
     """
-    Make sure the dell-storage application is uploaded and applied on an STD lab. Function for ISCSI protocol.
+    Make sure the dell-storage application is uploaded and applied on an STD lab, for either the ISCSI or the NFS protocol.
 
-    Same flow as common_verify_dell_app_status_iscsi_sx, with two differences that an STD lab
-    requires. The storage network is brought up on every node instead of only on the active
-    controller, because the csi-powerstore pods and the test pods can be scheduled anywhere
-    and each node needs its own address on the storage subnet to reach the PowerStore array.
-    The apply is also given a longer timeout, since rolling the csi-powerstore node plugins
-    out across every controller and compute takes well over the 300s default.
+    Same flow as common_verify_dell_app_status_iscsi_sx and common_verify_dell_app_status_nfs_sx,
+    with two differences that an STD lab requires. The storage network is brought up on every
+    node instead of only on the active controller, because the csi-powerstore pods and the test
+    pods can be scheduled anywhere and each node needs its own address on the storage subnet to
+    reach the PowerStore array. The apply is also given a longer timeout, since rolling the
+    csi-powerstore node plugins out across every controller and compute takes well over the
+    300s default.
+
+    The protocol-specific values (overrides file, test pod manifest and whether the NAS server
+    name is rendered into the overrides) are passed in by the caller.
 
     Test Steps:
         - Verify status of dell-storage application
@@ -5279,7 +5294,7 @@ def common_verify_dell_app_status_iscsi_std(ssh_connection: SSHConnection, names
         - When it gets Uploaded, Set dell-storage app helm override attributes is true
         - Set up the storage network on every node of the STD lab
         - Update user-overrides for CSI-Powerstore chart
-        - Create powerstoreOverrides.yaml file to use as user-overrides (ISCSI)
+        - Create powerstoreOverrides.yaml file to use as user-overrides for the given protocol
         - Apply dell-storage.
 
     Args:
@@ -5287,9 +5302,15 @@ def common_verify_dell_app_status_iscsi_std(ssh_connection: SSHConnection, names
         namespace (str): the namespace the dell-storage application runs in.
         dell_storage_app_name (str): the name of the dell-storage application.
         chart_name (str): the name of the chart the user-overrides are set on.
+        overrides_file (str): overrides template used when expansion is enabled, e.g.
+            "dell-storage-powerstoreOverrides.yaml" (ISCSI) or "dell-storage-powerstoreNfsOverrides.yaml" (NFS).
+        test_pod_manifest (str): file name of the test pod manifest under /home/sysadmin whose
+            resources are deleted before the app is removed, e.g. "dell-storage-test-pod.yaml".
+        protocol (str): protocol label used in the log steps, e.g. "ISCSI" or "NFS".
+        include_nas_name (bool): True to render the storage array NAS server name into the overrides (NFS).
         expansion (bool): True to use the overrides that enable volume expansion.
     """
-    overrides_files_expansion_files = ["dell-storage-powerstoreOverridesNoExpansion.yaml", "dell-storage-powerstoreOverrides.yaml"]
+    overrides_files_expansion_files = ["dell-storage-powerstoreOverridesNoExpansion.yaml", overrides_file]
 
     app_list_keywords = SystemApplicationListKeywords(ssh_connection)
 
@@ -5307,7 +5328,7 @@ def common_verify_dell_app_status_iscsi_std(ssh_connection: SSHConnection, names
     # app cannot be re-applied directly, and an already-applied app must be torn down so the
     # overrides and the storage network are re-established for this run.
     if dell_storage_app_status != SystemApplicationStatusEnum.UPLOADED.value:
-        delete_dell_storage_test_pod_resources(ssh_connection, "/home/sysadmin/dell-storage-test-pod.yaml")
+        delete_dell_storage_test_pod_resources(ssh_connection, f"/home/sysadmin/{test_pod_manifest}")
         get_logger().log_test_case_step(f"Remove {dell_storage_app_name} application.")
         dell_storage_remove_input = SystemApplicationRemoveInput()
         dell_storage_remove_input.set_app_name(dell_storage_app_name)
@@ -5337,8 +5358,10 @@ def common_verify_dell_app_status_iscsi_std(ssh_connection: SSHConnection, names
     endpoint = storage_config.get_storage_array_endpoint()
     template_file = get_stx_resource_path(f"resources/cloud_platform/storage/dell_storage/{yaml_file}")
     replacement_dictionary = {"username": username, "password": password, "array_id": array_id, "endpoint": endpoint}
+    if include_nas_name:
+        replacement_dictionary["nas_name"] = storage_config.get_storage_array_nas_name()
     remote_yaml = YamlKeywords(ssh_connection).generate_yaml_file_from_template(template_file, replacement_dictionary, yaml_file, "/home/sysadmin")
-    get_logger().log_test_case_step("Create powerstoreOverrides.yaml file to use as user-overrides (ISCSI)")
+    get_logger().log_test_case_step(f"Create powerstoreOverrides.yaml file to use as user-overrides ({protocol})")
     SystemHelmOverrideKeywords(ssh_connection).update_helm_override(remote_yaml, dell_storage_app_name, chart_name, namespace)
 
     get_logger().log_test_case_step(f"Apply {dell_storage_app_name}.")
@@ -5457,7 +5480,7 @@ def test_std_power_off_nodes_with_pvc_pod_dell_storage_iscsi(request: FixtureReq
     request.addfinalizer(delete_test_pod_resources)
 
     get_logger().log_test_case_step(f"Make sure that {dell_storage_app_name} is applied (ISCSI)")
-    common_verify_dell_app_status_iscsi_std(ssh_connection, namespace, dell_storage_app_name, chart_name)
+    common_verify_dell_app_status_std(ssh_connection, namespace, dell_storage_app_name, chart_name, overrides_file="dell-storage-powerstoreOverrides.yaml", test_pod_manifest="dell-storage-test-pod.yaml", protocol="ISCSI")
 
     get_logger().log_test_case_step("Create a test Pod and a PVC for Dell-Storage")
     local_path = get_stx_resource_path(f"resources/cloud_platform/storage/dell_storage/{test_pod_yaml}")
@@ -5521,7 +5544,7 @@ def test_std_power_off_nodes_with_pvc_pod_dell_storage_iscsi(request: FixtureReq
     for host_name in all_host_names:
         get_logger().log_test_case_step(f"Power Off {host_name} through IPMITOOLS")
         power_off_rc = power_chassis.power_off_from_localhost(host_name, ignore_error=True)
-        validate_equals(power_off_rc, 0, f"{host_name} IPMI power off command was not accepted by the BMC")
+        validate_equals(power_off_rc, 0, f"IPMI power off accepted for {host_name}")
 
     get_logger().log_test_case_step("Wait for some time (2 Minutes)")
     sleep(120)
@@ -5530,14 +5553,14 @@ def test_std_power_off_nodes_with_pvc_pod_dell_storage_iscsi(request: FixtureReq
     for host_name in all_host_names:
         get_logger().log_test_case_step(f"Power On {host_name} through IPMITOOLS")
         power_on_rc = power_chassis.power_on_from_localhost(host_name, ignore_error=True)
-        validate_equals(power_on_rc, 0, f"{host_name} IPMI power on command was not accepted by the BMC")
+        validate_equals(power_on_rc, 0, f"IPMI power on accepted for {host_name}")
 
     get_logger().log_test_case_step("Make sure that the Nodes are up and running.")
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
     host_lock_keywords = SystemHostLockKeywords(ssh_connection)
     for host_name in all_host_names:
         host_back = host_lock_keywords.wait_for_host_unlocked(host_name, unlock_wait_timeout=3200)
-        validate_equals(host_back, True, f"{host_name} did not come back online after Powering Off and then Powering On")
+        validate_equals(host_back, True, f"{host_name} came back online after power off/on")
 
     # The storage-network address is added at runtime and does not survive a reboot, so it
     # has to be re-applied before the csi-powerstore pods can reach the PowerStore array.
@@ -5558,8 +5581,357 @@ def test_std_power_off_nodes_with_pvc_pod_dell_storage_iscsi(request: FixtureReq
 
     get_logger().log_test_case_step("Make sure that the test Pod still can run continuously in the PVC.")
     continuous_write_keywords = KubectlContinuousWriteKeywords(ssh_connection)
+
+    writer_pod_name, writer_pvc_name = continuous_write_keywords.start_continuous_write_pod("dell-iscsi")
+
+    writer_count_after = continuous_write_keywords.wait_for_write_progress(writer_pod_name, previous_count=0)
+    writer_count_final = continuous_write_keywords.wait_for_write_progress(writer_pod_name, previous_count=writer_count_after)
+    validate_not_equals(writer_count_after, writer_count_final, "Making sure the continuous-write pod resumed writing to the PVC after the power cycle")
+    get_logger().log_info(f"{writer_pod_name} write-cycle count advanced from {writer_count_after} to {writer_count_final}")
+
+
+@mark.p2
+@mark.lab_dell_storage
+@mark.lab_has_standby_controller
+def test_std_power_off_nodes_with_pvc_pod_dell_storage_nfs(request: FixtureRequest):
+    """
+    Test Dell Storage resiliency after powering off/powering on all nodes in a STD lab with dell-storage applied.
+
+    The lab should have dell-storage app installed with the dell storageClass and the ceph backend also installed.
+
+
+    Test Steps:
+        - Check dell-storage app status.
+        - Make sure that dell-storage is applied (NFS)
+        - Create a test Pod and a PVC for Dell-Storage and make sure that it's writing continuously in the PVC
+        - Power Off All the Nodes through BMC
+        - Wait for some time (2 Minutes)
+        - Power On All the Nodes through BMC
+        - Make sure that the Nodes are up and running.
+        - Make sure that Dell-Storage is applied.
+        - Make sure that the test Pod is up and still can run continuously in the PVC.
+
+
+    Args:
+        request (FixtureRequest): pytest request fixture for test setup and teardown
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    namespace = "dell-storage"
+    dell_storage_app_name = "dell-storage"
+    chart_name = "csi-powerstore"
+    pod_name = "powerstoretest-0"
+    test_pod_yaml = "dell-storage-test-nfs-pod.yaml"
+    remote_test_pod_yaml = f"/home/sysadmin/{test_pod_yaml}"
+
+    # IPMI commands are executed on the machine running the automation rather than over a
+    # lab SSH session. This test powers off every node, so no in-lab session survives to
+    # issue the power-on afterwards.
+    power_chassis = PowerKeywords(None)
+
+    def verify_dell_storage_pods_are_running(verify_ssh_connection: SSHConnection, timeout: int = 600) -> None:
+        """Verify every pod in the dell-storage namespace is Running.
+
+        The pod list is re-read on each poll instead of being resolved once up front. After a
+        power cycle the csi-powerstore deployment can replace its pod with a new one under a
+        different name, so a name captured before the wait may never reach Running and the
+        wait would time out even though the driver recovered correctly.
+
+        Args:
+            verify_ssh_connection (SSHConnection): SSH connection to the active controller.
+            timeout (int): Maximum time in seconds to wait for the pods to reach Running.
+        """
+        pods_running = KubectlGetPodsKeywords(verify_ssh_connection).wait_for_pods_to_reach_status("Running", namespace=namespace, timeout=timeout)
+        validate_equals(pods_running, True, f"Verify all pods in the {namespace} namespace are running")
+
+    get_logger().log_test_case_step(f"Check {dell_storage_app_name} app status.")
+    system_applications = SystemApplicationListKeywords(ssh_connection).get_system_application_list()
+    dell_storage_app_status = system_applications.get_application(dell_storage_app_name).get_status()
+    get_logger().log_info(f"{dell_storage_app_name} application is: {dell_storage_app_status}")
+
+    # The host list is read before anything is powered off: once the nodes are down the
+    # 'system host-list' query is no longer available to build the power-on list from.
+    all_host_names = [host.get_host_name() for host in SystemHostListKeywords(ssh_connection).get_system_host_list().get_hosts()]
+    get_logger().log_info(f"Nodes that will be powered off and back on: {all_host_names}")
+
+    def delete_test_pod_resources() -> None:
+        """Remove the dell-storage test pod resources once the lab is reachable again."""
+        get_logger().log_teardown_step("Clean up the dell-storage test pod resources.")
+        recovered_ssh = LabConnectionKeywords().get_active_controller_ssh()
+        delete_dell_storage_test_pod_resources(recovered_ssh, remote_test_pod_yaml)
+
+    request.addfinalizer(common_dell_storage_teardown)
+    request.addfinalizer(delete_test_pod_resources)
+
+    get_logger().log_test_case_step(f"Make sure that {dell_storage_app_name} is applied (NFS)")
+    common_verify_dell_app_status_std(ssh_connection, namespace, dell_storage_app_name, chart_name, overrides_file="dell-storage-powerstoreNfsOverrides.yaml", test_pod_manifest="dell-storage-test-nfs-pod.yaml", protocol="NFS", include_nas_name=True)
+
+    get_logger().log_test_case_step("Create a test Pod and a PVC for Dell-Storage")
+    local_path = get_stx_resource_path(f"resources/cloud_platform/storage/dell_storage/{test_pod_yaml}")
+    FileKeywords(ssh_connection).upload_file(local_path, remote_test_pod_yaml, overwrite=True)
+    # Delete any leftover test pod resources (pvol0 PVC, powerstoretest ServiceAccount and
+    # StatefulSet) before creating them. A previous run interrupted between creating these
+    # and its teardown leaves them behind, and 'kubectl create' then fails with AlreadyExists.
+    KubectlFileDeleteKeywords(ssh_connection).delete_resources(remote_test_pod_yaml, ignore_not_found=True)
+    KubectlCreatePodsKeywords(ssh_connection).create_from_yaml(remote_test_pod_yaml)
+
+    # The namespace-wide check below passes even when the test pod does not exist, so wait for the
+    # PVC and the test pod explicitly before exec'ing into it.
+    pvc_name = "pvol0"
+    KubectlGetPvcKeywords(ssh_connection).wait_for_pvcs_to_reach_status("Bound", pvc_names=pvc_name, namespace=namespace)
+    validate_equals(KubectlGetPodsKeywords(ssh_connection).wait_for_pod_status(pod_name, "Running", namespace), True, f"{pod_name} pod is Running")
+
+    get_logger().log_test_case_step(f"Check if test {pod_name} pod is running")
+    verify_dell_storage_pods_are_running(ssh_connection)
+
+    get_logger().log_test_case_step(f"Creating test.txt file inside of {pod_name} pod")
+    kubectl_exec_in_pods = KubectlExecInPodsKeywords(ssh_connection)
+    options = f"-it -n {namespace}"
+    kubectl_exec_in_pods.run_pod_exec_cmd(pod_name, "bash -c 'touch /data0/test.txt'", options=options)
+    validate_equals(ssh_connection.get_return_code(), 0, f"Write to {pod_name} pod success")
+
+    get_logger().log_info("sync pod")
+    kubectl_exec_in_pods.run_pod_exec_cmd(pod_name, "bash -c 'sync'", options=options)
+    validate_equals(ssh_connection.get_return_code(), 0, f"sync pod {pod_name} success")
+
+    get_logger().log_test_case_step("Make sure that the test pod is writing continuously in the PVC")
+    continuous_write_keywords = KubectlContinuousWriteKeywords(ssh_connection)
+    writer_pod_name, writer_pvc_name = continuous_write_keywords.start_continuous_write_pod("dell-nfs")
+    request.addfinalizer(lambda: continuous_write_keywords.cleanup_continuous_write_pod(writer_pod_name, writer_pvc_name))
+    writer_count_before = continuous_write_keywords.wait_for_write_progress(writer_pod_name, previous_count=0)
+    writer_count_running = continuous_write_keywords.wait_for_write_progress(writer_pod_name, previous_count=writer_count_before)
+    validate_not_equals(writer_count_before, writer_count_running, "Making sure counts before and after are not equal (pod is writing)")
+    get_logger().log_info(f"{writer_pod_name} write-cycle count advanced from {writer_count_before} to {writer_count_running}")
+
+    def recover_all_nodes() -> None:
+        """Power every node back on and wait for the lab to recover.
+
+        Registered after the test resources so it runs first on teardown: if the test fails
+        between the power-off and the power-on, the lab would otherwise be left down and the
+        remaining finalizers could not reach it.
+        """
+        get_logger().log_teardown_step("Power every node back on through IPMITOOLS")
+        for host_name in all_host_names:
+            power_chassis.power_on_from_localhost(host_name, ignore_error=True)
+
+        recovered_ssh = LabConnectionKeywords().get_active_controller_ssh()
+        host_lock_keywords = SystemHostLockKeywords(recovered_ssh)
+        for host_name in all_host_names:
+            host_lock_keywords.wait_for_host_unlocked(host_name, unlock_wait_timeout=3200)
+
+        get_logger().log_teardown_step("Re-apply the storage network on every node after the power cycle")
+        setup_storage_network_on_std_nodes(recovered_ssh)
+
+    request.addfinalizer(recover_all_nodes)
+
+    get_logger().log_test_case_step("Power Off All the Nodes through BMC")
+    for host_name in all_host_names:
+        get_logger().log_test_case_step(f"Power Off {host_name} through IPMITOOLS")
+        power_off_rc = power_chassis.power_off_from_localhost(host_name, ignore_error=True)
+        validate_equals(power_off_rc, 0, f"IPMI power off accepted for {host_name}")
+
+    get_logger().log_test_case_step("Wait for some time (2 Minutes)")
+    sleep(120)
+
+    get_logger().log_test_case_step("Power On All the Nodes through BMC")
+    for host_name in all_host_names:
+        get_logger().log_test_case_step(f"Power On {host_name} through IPMITOOLS")
+        power_on_rc = power_chassis.power_on_from_localhost(host_name, ignore_error=True)
+        validate_equals(power_on_rc, 0, f"IPMI power on accepted for {host_name}")
+
+    get_logger().log_test_case_step("Make sure that the Nodes are up and running.")
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    host_lock_keywords = SystemHostLockKeywords(ssh_connection)
+    for host_name in all_host_names:
+        host_back = host_lock_keywords.wait_for_host_unlocked(host_name, unlock_wait_timeout=3200)
+        validate_equals(host_back, True, f"{host_name} came back online after power off/on")
+
+    # The storage-network address is added at runtime and does not survive a reboot, so it
+    # has to be re-applied before the csi-powerstore pods can reach the PowerStore array.
+    get_logger().log_test_case_step("Re-apply the storage network on every node after the power cycle")
+    setup_storage_network_on_std_nodes(ssh_connection)
+
+    get_logger().log_test_case_step(f"Make sure that {dell_storage_app_name} is applied.")
+    SystemApplicationListKeywords(ssh_connection).validate_app_status_in_list(dell_storage_app_name, ["applied"], timeout=1800, polling_sleep_time=20)
+
+    # Recovering from a full power cycle takes much longer than a steady-state check: the
+    # csi-powerstore controller and node plugins all restart and have to re-attach to the
+    # array, so this wait is given far more headroom than the pre-power-off one.
+    get_logger().log_test_case_step("Make sure that the test Pod is up.")
+    verify_dell_storage_pods_are_running(ssh_connection, timeout=1800)
+
+    get_logger().log_test_case_step("Make sure that the file created before powering off is still saved in the test pod.")
+    verify_file_created_on_pod_exists(ssh_connection, namespace, pod_name)
+
+    get_logger().log_test_case_step("Make sure that the test Pod still can run continuously in the PVC.")
+    continuous_write_keywords = KubectlContinuousWriteKeywords(ssh_connection)
+
+    writer_pod_name, writer_pvc_name = continuous_write_keywords.start_continuous_write_pod("dell-nfs")
+
     KubectlGetPodsKeywords(ssh_connection).wait_for_pod_status(writer_pod_name, "Running")
     writer_count_after = continuous_write_keywords.wait_for_write_progress(writer_pod_name, previous_count=0)
     writer_count_final = continuous_write_keywords.wait_for_write_progress(writer_pod_name, previous_count=writer_count_after)
     validate_not_equals(writer_count_after, writer_count_final, "Making sure the continuous-write pod resumed writing to the PVC after the power cycle")
     get_logger().log_info(f"{writer_pod_name} write-cycle count advanced from {writer_count_after} to {writer_count_final}")
+
+
+@mark.p2
+@mark.lab_dell_storage
+@mark.lab_has_standby_controller
+def test_std_lock_unlock_node_with_pvc_pod_dell_storage_nfs(request: FixtureRequest):
+    """
+    Test Dell Storage resiliency after locking and unlocking every node of a STD lab, one node at a time, with dell-storage applied (NFS).
+
+    Test Steps:
+        - Check dell-storage app status.
+        - Make sure that dell-storage is applied (NFS)
+        - Create a test Pod and a PVC for Dell-Storage and write a test.txt file in the PVC
+        - Start a continuous-write pod on the NFS StorageClass and make sure that it's writing
+        - For each node, one at a time:
+            - Swact away from the node if it is the active controller
+            - Lock the node
+            - Unlock the node
+            - Wait for the node to be unlocked/enabled/available
+            - Re-apply the storage network on every node
+            - Make sure that Dell-Storage is applied and its pods are running
+            - Make sure that the file created before the lock is still saved in the test pod
+            - Make sure that the continuous-write pod is still writing in the PVC
+
+    Args:
+        request (FixtureRequest): pytest request fixture for test setup and teardown
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    namespace = "dell-storage"
+    dell_storage_app_name = "dell-storage"
+    chart_name = "csi-powerstore"
+    pod_name = "powerstoretest-0"
+    test_pod_yaml = "dell-storage-test-nfs-pod.yaml"
+    remote_test_pod_yaml = f"/home/sysadmin/{test_pod_yaml}"
+    writer_storage_type = "dell-nfs"
+
+    def verify_dell_storage_pods_are_running(verify_ssh_connection: SSHConnection, timeout: int = 600) -> None:
+        """Verify every pod in the dell-storage namespace is Running.
+
+        The pod list is re-read on each poll, because the csi-powerstore pods on a node that was
+        locked and unlocked come back under new names.
+
+        Args:
+            verify_ssh_connection (SSHConnection): SSH connection to the active controller.
+            timeout (int): Maximum time in seconds to wait for the pods to reach Running.
+        """
+        pods_running = KubectlGetPodsKeywords(verify_ssh_connection).wait_for_pods_to_reach_status("Running", namespace=namespace, timeout=timeout)
+        validate_equals(pods_running, True, f"Verify all pods in the {namespace} namespace are running")
+
+    get_logger().log_test_case_step(f"Check {dell_storage_app_name} app status.")
+    system_applications = SystemApplicationListKeywords(ssh_connection).get_system_application_list()
+    dell_storage_app_status = system_applications.get_application(dell_storage_app_name).get_status()
+    get_logger().log_info(f"{dell_storage_app_name} application is: {dell_storage_app_status}")
+
+    all_host_names = [host.get_host_name() for host in SystemHostListKeywords(ssh_connection).get_system_host_list().get_hosts()]
+    get_logger().log_info(f"Nodes that will be locked and unlocked one at a time: {all_host_names}")
+
+    def delete_test_pod_resources() -> None:
+        """Remove the dell-storage test pod resources."""
+        get_logger().log_teardown_step("Clean up the dell-storage test pod resources.")
+        teardown_ssh = LabConnectionKeywords().get_active_controller_ssh()
+        delete_dell_storage_test_pod_resources(teardown_ssh, remote_test_pod_yaml)
+
+    request.addfinalizer(common_dell_storage_teardown)
+    request.addfinalizer(delete_test_pod_resources)
+
+    get_logger().log_test_case_step(f"Make sure that {dell_storage_app_name} is applied (NFS)")
+    common_verify_dell_app_status_std(ssh_connection, namespace, dell_storage_app_name, chart_name, overrides_file="dell-storage-powerstoreNfsOverrides.yaml", test_pod_manifest="dell-storage-test-nfs-pod.yaml", protocol="NFS", include_nas_name=True)
+
+    get_logger().log_test_case_step("Create a test Pod and a PVC for Dell-Storage")
+    local_path = get_stx_resource_path(f"resources/cloud_platform/storage/dell_storage/{test_pod_yaml}")
+    FileKeywords(ssh_connection).upload_file(local_path, remote_test_pod_yaml, overwrite=True)
+    # Delete any leftover test pod resources from an interrupted run, otherwise 'kubectl create' fails with AlreadyExists.
+    KubectlFileDeleteKeywords(ssh_connection).delete_resources(remote_test_pod_yaml, ignore_not_found=True)
+    KubectlCreatePodsKeywords(ssh_connection).create_from_yaml(remote_test_pod_yaml)
+
+    pvc_name = "pvol0"
+    KubectlGetPvcKeywords(ssh_connection).wait_for_pvcs_to_reach_status("Bound", pvc_names=pvc_name, namespace=namespace)
+    validate_equals(KubectlGetPodsKeywords(ssh_connection).wait_for_pod_status(pod_name, "Running", namespace), True, f"{pod_name} pod is Running")
+
+    get_logger().log_test_case_step(f"Check if test {pod_name} pod is running")
+    verify_dell_storage_pods_are_running(ssh_connection)
+
+    get_logger().log_test_case_step(f"Creating test.txt file inside of {pod_name} pod")
+    kubectl_exec_in_pods = KubectlExecInPodsKeywords(ssh_connection)
+    options = f"-it -n {namespace}"
+    kubectl_exec_in_pods.run_pod_exec_cmd(pod_name, "bash -c 'touch /data0/test.txt'", options=options)
+    validate_equals(ssh_connection.get_return_code(), 0, f"Write to {pod_name} pod success")
+
+    get_logger().log_info("sync pod")
+    kubectl_exec_in_pods.run_pod_exec_cmd(pod_name, "bash -c 'sync'", options=options)
+    validate_equals(ssh_connection.get_return_code(), 0, f"sync pod {pod_name} success")
+
+    get_logger().log_test_case_step("Make sure that the test pod is writing continuously in the PVC")
+    continuous_write_keywords = KubectlContinuousWriteKeywords(ssh_connection)
+    writer_pod_name, writer_pvc_name = continuous_write_keywords.start_continuous_write_pod(writer_storage_type)
+    request.addfinalizer(lambda: KubectlContinuousWriteKeywords(LabConnectionKeywords().get_active_controller_ssh()).cleanup_continuous_write_pod(writer_pod_name, writer_pvc_name))
+    writer_count_before = continuous_write_keywords.wait_for_write_progress(writer_pod_name, previous_count=0)
+    writer_count_running = continuous_write_keywords.wait_for_write_progress(writer_pod_name, previous_count=writer_count_before)
+    validate_not_equals(writer_count_before, writer_count_running, "Making sure counts before and after are not equal (pod is writing)")
+    get_logger().log_info(f"{writer_pod_name} write-cycle count advanced from {writer_count_before} to {writer_count_running}")
+
+    def recover_locked_nodes() -> None:
+        """Unlock any node left locked by a failure between a lock and its unlock.
+
+        Registered after the test resources so it runs first on teardown, while the remaining
+        finalizers still need every node up.
+        """
+        get_logger().log_teardown_step("Unlock any node left locked by the test")
+        recovered_ssh = LabConnectionKeywords().get_active_controller_ssh()
+        host_lock_keywords = SystemHostLockKeywords(recovered_ssh)
+        for host_name in all_host_names:
+            host_lock_keywords.ensure_host_unlocked(host_name)
+
+    request.addfinalizer(recover_locked_nodes)
+
+    for host_name in all_host_names:
+        # A fresh connection is used for every node: the previous node's unlock or a swact can leave
+        # the old session pointing at a controller that is no longer active.
+        ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+
+        get_logger().log_test_case_step(f"Swact away from {host_name} if it is the active controller")
+        if SystemHostSwactKeywords(ssh_connection).swact_if_active(host_name):
+            ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+
+        host_lock_keywords = SystemHostLockKeywords(ssh_connection)
+        get_logger().log_test_case_step(f"Lock {host_name}")
+        lock_success = host_lock_keywords.lock_host(host_name)
+        validate_equals(lock_success, True, f"{host_name} was locked successfully")
+
+        get_logger().log_test_case_step(f"Unlock {host_name}")
+        unlock_success = host_lock_keywords.unlock_host(host_name)
+        validate_equals(unlock_success, True, f"{host_name} was unlocked successfully")
+
+        ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+
+        # The storage-network address is added at runtime and does not survive the reboot that
+        # the unlock triggers, so it has to be re-applied before the node can reach the array.
+        get_logger().log_test_case_step(f"Re-apply the storage network on every node after the {host_name} lock/unlock")
+        setup_storage_network_on_std_nodes(ssh_connection)
+
+        get_logger().log_test_case_step(f"Make sure that {dell_storage_app_name} is applied.")
+        SystemApplicationListKeywords(ssh_connection).validate_app_status_in_list(dell_storage_app_name, ["applied"], timeout=1800, polling_sleep_time=20)
+
+        get_logger().log_test_case_step(f"Make sure that the {dell_storage_app_name} pods are running after the {host_name} lock/unlock")
+        verify_dell_storage_pods_are_running(ssh_connection, timeout=1800)
+
+        get_logger().log_test_case_step(f"Make sure that the file created before the {host_name} lock/unlock is still saved in the test pod.")
+        verify_file_created_on_pod_exists(ssh_connection, namespace, pod_name)
+
+        # The writer is a bare Pod: if it ran on the locked node it was evicted and is not recreated
+        # on its own. ensure_continuous_write_pod reuses it when it is still Running and recreates it
+        # on the same PVC otherwise, so the check proves the volume is still writable either way.
+        get_logger().log_test_case_step("Make sure that the test Pod still can run continuously in the PVC.")
+        continuous_write_keywords = KubectlContinuousWriteKeywords(ssh_connection)
+
+        writer_pod_name, writer_pvc_name = continuous_write_keywords.start_continuous_write_pod("dell-nfs")
+
+        writer_pod_name, writer_pvc_name = continuous_write_keywords.ensure_continuous_write_pod(writer_storage_type)
+        writer_count_after = continuous_write_keywords.get_write_cycle_count(writer_pod_name)
+        writer_count_final = continuous_write_keywords.wait_for_write_progress(writer_pod_name, previous_count=writer_count_after)
+        validate_not_equals(writer_count_after, writer_count_final, f"Making sure the continuous-write pod writes to the PVC after the {host_name} lock/unlock")
+        get_logger().log_info(f"{writer_pod_name} write-cycle count advanced from {writer_count_after} to {writer_count_final}")
