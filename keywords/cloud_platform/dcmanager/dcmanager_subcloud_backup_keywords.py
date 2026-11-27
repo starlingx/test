@@ -318,7 +318,7 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
             subcloud (Optional[str]): The name of the subcloud to delete the backup. Defaults to None.
             local_only (bool): If True, only deletes the local backup in the subcloud. Defaults to False.
             group (Optional[str]): Subcloud group name to delete backup. Defaults to None.
-            sysadmin_password (str): Subcloud sysadmin password needed for deletion on local_path. Defaults to None.
+            sysadmin_password (Optional[str]): Subcloud sysadmin password needed for deletion on local_path. Defaults to None.
 
         Returns:
             None:
@@ -337,6 +337,48 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
         self.ssh_connection.send(self._wrap_command(cmd))
         rejected = self.validate_cmd_rejection_return_code(self.ssh_connection)
         validate_equals(rejected, True, "Validate backup command was rejected.")
+
+    def delete_subcloud_backup_expect_fail(
+        self,
+        release: str,
+        subcloud: Optional[str] = None,
+        local_only: bool = False,
+        group: Optional[str] = None,
+        sysadmin_password: Optional[str] = None,
+    ) -> str:
+        """
+        Sends the command to delete a subcloud backup, expecting the command itself to fail.
+
+        The delete is synchronous: dcmanager runs the delete playbook while the request is open
+        and the CLI returns an error when the playbook fails or times out. The failure is
+        therefore reported through the return code instead of a status the caller has to wait for.
+
+        Args:
+            release (str): Required to delete a release backup.
+            subcloud (Optional[str]): The name of the subcloud to delete the backup. Defaults to None.
+            local_only (bool): If True, only deletes the local backup in the subcloud. Defaults to False.
+            group (Optional[str]): Subcloud group name to delete backup. Defaults to None.
+            sysadmin_password (Optional[str]): Subcloud sysadmin password needed for deletion on local_path. Defaults to None.
+
+        Returns:
+            str: The error output of the command, so the caller can validate the exact message.
+        """
+        cmd = f"dcmanager subcloud-backup delete {release}"
+        if subcloud:
+            cmd += f" --subcloud {subcloud}"
+        if local_only:
+            cmd += " --local-only"
+        if group:
+            cmd += f" --group {group}"
+        if sysadmin_password:
+            cmd += f" --sysadmin-password {sysadmin_password}"
+
+        output = self.ssh_connection.send(self._wrap_command(cmd))
+        failed = self.validate_cmd_rejection_return_code(self.ssh_connection)
+        validate_equals(failed, True, "Validate the backup delete command failed.")
+        if isinstance(output, list):
+            return "\n".join(str(line).strip() for line in output)
+        return str(output).strip()
 
     def delete_subcloud_backup(
         self,
@@ -359,7 +401,7 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
             subcloud (Optional[str]): The name of the subcloud to delete the backup. Defaults to None.
             local_only (bool): If True, only deletes the local backup in the subcloud. Defaults to False.
             group (Optional[str]): Subcloud group name to delete backup. Defaults to None.
-            sysadmin_password (str): Subcloud sysadmin password needed for deletion on local_path. Defaults to None.
+            sysadmin_password (Optional[str]): Subcloud sysadmin password needed for deletion on local_path. Defaults to None.
             subcloud_list (Optional[list]): List of subcloud names when deleting backups for a group. Defaults to None.
 
         Returns:

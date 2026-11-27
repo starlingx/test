@@ -60,4 +60,6 @@ class SyncDeploymentAssets:
         FileKeywords(destination_ssh).create_directory(origin_folder)
 
         # Rsync the folder recursively from origin to destination
-        FileKeywords(self.ssh_connection).rsync_to_remote_server(local_dest_path=origin_folder, remote_server=destination_ssh.get_name(), remote_user=user, remote_password=password, remote_path=origin_folder, recursive=True)
+        # Use the host address: the connection name gets a timestamp suffix when another
+        # connection to the same host already exists, which rsync cannot resolve.
+        FileKeywords(self.ssh_connection).rsync_to_remote_server(local_dest_path=origin_folder, remote_server=destination_ssh.host, remote_user=user, remote_password=password, remote_path=origin_folder, recursive=True)
