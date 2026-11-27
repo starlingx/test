@@ -32,7 +32,8 @@ assertions placed after it never run on a failing system. Every poll therefore l
 observed, which is what leaves something diagnosable in the run log instead of a bare timeout.
 """
 
-from typing import Callable
+import time
+from typing import Callable, Optional
 
 from pytest import FixtureRequest
 
@@ -42,6 +43,7 @@ from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals, validate_equals_with_retry
 from framework.validation.validation_response import ValidationResponse
 from keywords.base_keyword import BaseKeyword
+from keywords.cloud_platform.applications.reloader.object.reloader_cluster_state_output import SCRATCH_NAMESPACE_PREFIX
 from keywords.cloud_platform.system.registry.registry_image_resolver_keywords import RegistryImageResolverKeywords
 from keywords.cloud_platform.upgrade.objects.reloader_rollout_readout import ReloaderRolloutReadout
 from keywords.cloud_platform.upgrade.objects.workload_snapshot import ENV_VALUE_UNREADABLE, UID_UNREADABLE, WorkloadSnapshot
@@ -62,7 +64,7 @@ class ReloaderRestartKeywords(BaseKeyword):
     """The reloader reload-delivery check, callable once per phase of a platform upgrade."""
 
     PROBE_TEMPLATE = "resources/cloud_platform/app_compat/reloader/reload-probe.yaml"
-    NAMESPACE_PREFIX = "stxtest-reloader"
+    NAMESPACE_PREFIX = SCRATCH_NAMESPACE_PREFIX
     PROBE_NAME = "reload-probe"
     CONTROL_NAME = "reload-control"
     # The pull secret a scratch namespace does not have. Without it the probe cannot pull its image
@@ -131,7 +133,7 @@ class ReloaderRestartKeywords(BaseKeyword):
         # in every phase renders the same image reference.
         self._probe_image = None
 
-    def validate_reload_delivers(self, request: FixtureRequest, phase: str) -> None:
+    def validate_reload_delivers(self, request: FixtureRequest, phase: str, control_hold_seconds: int = 0) -> None:
         """Assert reloader rolls a watched workload and delivers the change, at this phase.
 
         Creates a phase-scoped scratch namespace holding an annotated probe and an unannotated
@@ -145,6 +147,10 @@ class ReloaderRestartKeywords(BaseKeyword):
             phase (str): where in the upgrade this check is running, for example "pre" or
                 "post-upgrade". Labels every assertion so the same failure is distinguishable
                 between phases.
+            control_hold_seconds (int): after the Secret change has rolled the probe, keep reading
+                the control for this long and require it to stay unmoved and ready, compared with
+                its state before any change. 0, the default, skips the hold and keeps the behaviour
+                the upgrade compatibility test relies on.
         """
         namespace = f"{self.NAMESPACE_PREFIX}-{phase}"
         # Registered before the namespace exists, so a setup that fails part way through still
@@ -153,11 +159,13 @@ class ReloaderRestartKeywords(BaseKeyword):
 
         self._prepare_namespace(namespace, phase)
         configmap_value = f"{phase}-configmap-initial"
+        initial_control_value = f"control-{configmap_value}"
         secret_value = f"{phase}-secret-initial"
         self._apply_probe(namespace, phase, configmap_value, secret_value)
 
         get_logger().log_info(f"[{phase}] waiting for the probe and the control to become ready")
         baseline = self._wait_for_readable_snapshot(namespace, phase, configmap_value)
+        initial_baseline = baseline
 
         configmap_value = f"{phase}-configmap-changed"
         get_logger().log_test_case_step(f"[{phase}] change the watched ConfigMap and require a delivered reload")
@@ -169,8 +177,46 @@ class ReloaderRestartKeywords(BaseKeyword):
         self._apply_probe(namespace, phase, configmap_value, secret_value)
         self._assert_rolled(namespace, phase, "Secret", baseline, configmap_value, secret_value)
 
+        if control_hold_seconds > 0:
+            self._hold_control_unmoved(namespace, phase, initial_baseline, control_hold_seconds, initial_control_value)
+
         self._delete_namespace_and_confirm(namespace, phase)
         self._mark_cleaned_up(phase)
+
+    def _hold_control_unmoved(self, namespace: str, phase: str, initial_baseline: ReloaderRolloutReadout, hold_seconds: int, expected_control_value: Optional[str] = None) -> None:
+        """Require the control to stay unmoved and ready for a bounded time after the probe rolled.
+
+        A reloader that rolls the unannotated control does so after it rolled the probe, so the
+        settled snapshot that proved the probe is too early to prove the control. The control is
+        compared with its state before any change, so a roll during either change is seen. At least
+        one read must be readable: a hold in which every read failed has checked nothing.
+
+        Args:
+            namespace (str): the scratch namespace.
+            phase (str): the upgrade phase label.
+            initial_baseline (ReloaderRolloutReadout): the snapshot taken before any change.
+            hold_seconds (int): how long to keep reading, an upper bound on the wait.
+            expected_control_value (Optional[str]): when set, the value the control pod must still hold in its
+                environment at the end of the hold, which is the value it started with.
+        """
+        deadline = time.time() + hold_seconds
+        readable_reads = 0
+        while True:
+            observed = self._read_snapshot(namespace, phase, self.SECRET_KEY)
+            # An unreadable read is a transient failure of kubectl, not a roll: it must not fail the hold.
+            control = observed.get_control()
+            if control.is_readable():
+                readable_reads += 1
+                validate_equals(control.is_unmoved_from(initial_baseline.get_control()), True, f"[{phase}] the unannotated control must stay unmoved after the changes")
+                validate_equals(control.is_ready(), True, f"[{phase}] the unannotated control must stay ready after the changes")
+            if time.time() >= deadline:
+                break
+            time.sleep(self.ROLLOUT_POLL_INTERVAL)
+        validate_equals(readable_reads >= 1, True, f"[{phase}] the hold must have read the control at least once")
+        if expected_control_value is not None:
+            control_value = self._read_env_value(namespace, self._read_pod_name(namespace, self.CONTROL_NAME), self.VALUE_KEY)
+            # An unreadable environment is a transient failure of the read, not a delivered value.
+            validate_equals(control_value in (ENV_VALUE_UNREADABLE, expected_control_value), True, f"[{phase}] the control pod must still hold the value it started with")
 
     def _assert_rolled(self, namespace: str, phase: str, kind: str, baseline: ReloaderRolloutReadout, configmap_value: str, secret_value: str) -> ReloaderRolloutReadout:
         """Wait for one settled snapshot that satisfies every fact, then assert each of them.
