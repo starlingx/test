@@ -204,3 +204,18 @@ class SystemHostRebootKeywords(BaseKeyword):
         """
         get_logger().log_info("Gracefully rebooting host (fire-and-forget)")
         self.ssh_connection.send_as_sudo("reboot", command_timeout=10, reconnect_timeout=1)
+
+    def host_graceful_reboot_no_wait_non_interactive(self) -> None:
+        """Fire a graceful ``sudo reboot`` once over a non-interactive channel, without waiting.
+
+        Use this instead of ``host_graceful_reboot_no_wait`` when a reconnect must not send the reboot again.
+        ``send_as_sudo`` can replay the command after the connection drops; the non-interactive
+        variant is a single send that gives up as soon as the connection drops.
+        Initialize this class with an SSH connection to the TARGET host.
+        """
+        get_logger().log_info("Gracefully rebooting host (fire-and-forget, non-interactive)")
+        try:
+            self.ssh_connection.send_as_sudo_non_interactive("reboot", command_timeout=10, reconnect_timeout=1)
+        except Exception as e:
+            # The connection dropping as the host reboots is expected.
+            get_logger().log_info(f"Reboot command connection closed as expected: {e}")

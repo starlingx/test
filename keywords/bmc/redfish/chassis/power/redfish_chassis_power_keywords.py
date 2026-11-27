@@ -56,6 +56,17 @@ class RedFishChassisPowerKeywords(object):
         if not success:
             raise RuntimeError("Failed to power off the server.")
 
+    def power_off_force(self):
+        """Power off the server with a ForceOff reset only, raising before any request when the BMC does not allow it.
+
+        Raises:
+            ValueError: If the BMC does not allow the ForceOff reset type.
+            RuntimeError: If the reset request was not accepted.
+        """
+        success = self._reset_system("ForceOff")
+        if not success:
+            raise RuntimeError("Failed to force power off the server.")
+
     def power_cycle(self):
         """Power cycle the server using redfish API."""
         reset_types = {"GracefulRestart", "ForceRestart", "PowerCycle"}.intersection(self.allowable_values)
