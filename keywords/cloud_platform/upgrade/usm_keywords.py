@@ -422,19 +422,21 @@ class USMKeywords(BaseKeyword):
         text = str(error).lower()
         return any(signature in text for signature in _TRANSIENT_HOST_ROLLBACK_SIGNATURES)
 
-    def software_delete(self, release: str, sudo: bool = False) -> str:
+    def software_delete(self, release: str, sudo: bool = False, os_region_name: str = "") -> str:
         """
         This method executed the command 'software delete <release>'
 
         Args:
             release (str): release to be deleted
             sudo (bool): flag to check if it needs to be run as sudo.
+            os_region_name (str): Use Os region name option for delete if it is specified
 
         Returns:
             str: software delete output
         """
         timeout = self.usm_config.get_software_delete_timeout_sec()
-        base_cmd = f"software delete {release}"
+        region_option = f"--os-region-name {os_region_name} " if os_region_name else ""
+        base_cmd = f"software {region_option}delete {release}"
         cmd = source_openrc(base_cmd)
         if sudo:
             output = self.ssh_connection.send_as_sudo(cmd, command_timeout=timeout, reconnect_timeout=timeout)

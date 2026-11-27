@@ -4,11 +4,14 @@ from framework.exceptions.keyword_exception import KeywordException
 from framework.exceptions.validation_failure_error import ValidationFailureError
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import validate_equals_with_retry
+from framework.validation.validation import validate_equals, validate_equals_with_retry
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.command_wrappers import source_openrc
 from keywords.cloud_platform.swmanager.objects.swmanager_sw_deploy_strategy_create_config import SwManagerSwDeployStrategyCreateConfig
 from keywords.cloud_platform.swmanager.objects.swmanager_sw_deploy_strategy_show_output import SwManagerSwDeployStrategyShowOutput
+
+STRATEGY_DELETE_TIMEOUT_SECONDS = 300
+STRATEGY_DELETE_POLL_SECONDS = 15
 
 
 class SwManagerSwDeployStrategyKeywords(BaseKeyword):
@@ -209,6 +212,49 @@ class SwManagerSwDeployStrategyKeywords(BaseKeyword):
                 time.sleep(retry_interval)
 
         return False
+
+    def create_and_apply_sw_deploy_strategy(self, release: str, alarm_restrictions: str = None) -> None:
+        """Creates a sw-deploy strategy for a release, applies it, waits for it to complete and deletes it.
+
+        The strategy is created with --delete, which both patch apply and patch
+        removal need. Validates each stage.
+
+        Args:
+            release (str): Release to deploy (e.g., 'starlingx-26.03.200').
+            alarm_restrictions (str): Value for --alarm-restrictions ('strict', 'relaxed', 'permissive'). Not passed if None.
+
+        Raises:
+            ValidationFailureError: If creating, applying or completing the strategy fails.
+        """
+        if self.check_sw_deploy_strategy_exists():
+            get_logger().log_warning(f"A sw-deploy strategy already exists (state: {self.get_current_state()}), deleting it before creating the strategy for {release}")
+            self.delete_sw_deploy_strategy_and_wait()
+
+        config = SwManagerSwDeployStrategyCreateConfig(release=release, delete=True, alarm_restrictions=alarm_restrictions)
+        validate_equals(self.get_sw_deploy_strategy_create(config), True, f"Create sw-deploy strategy for {release}")
+        # Validate the state itself rather than the wait's result, so a failure logs the state reached (e.g. 'build-failed').
+        self.wait_for_state(["ready-to-apply", "build-failed"])
+        validate_equals(self.get_current_state(), "ready-to-apply", f"sw-deploy strategy state for {release} after the build")
+        validate_equals(self.get_sw_deploy_strategy_apply(), True, f"Apply sw-deploy strategy for {release}")
+        self.wait_for_state(["applied", "apply-failed"])
+        validate_equals(self.get_current_state(), "applied", f"sw-deploy strategy state for {release} after the apply")
+        self.delete_sw_deploy_strategy_and_wait()
+
+    def delete_sw_deploy_strategy_and_wait(self, timeout: int = STRATEGY_DELETE_TIMEOUT_SECONDS, polling_sleep_time: int = STRATEGY_DELETE_POLL_SECONDS) -> None:
+        """Deletes the sw-deploy strategy and waits until it no longer exists.
+
+        A strategy that is still applying cannot be deleted; the delete command then
+        fails and so does this keyword.
+
+        Args:
+            timeout (int): Maximum time in seconds to wait for the strategy to be gone.
+            polling_sleep_time (int): Seconds between checks.
+
+        Raises:
+            ValidationFailureError: If the delete command fails or the strategy still exists after the timeout.
+        """
+        validate_equals(self.get_sw_deploy_strategy_delete(), True, "Delete sw-deploy strategy")
+        validate_equals_with_retry(self.check_sw_deploy_strategy_exists, False, "sw-deploy strategy is deleted", timeout=timeout, polling_sleep_time=polling_sleep_time)
 
     def wait_for_step(self, step_name: str, timeout: int = 1800) -> bool:
         """Waits for the sw-deploy-strategy to reach a given orchestration step or stage.

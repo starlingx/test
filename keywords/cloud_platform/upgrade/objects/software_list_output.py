@@ -138,6 +138,99 @@ class SoftwareListOutput:
                 return entry["State"]
         return ""
 
+    def get_software_list_object_by_release_name(self, release_name: str) -> SoftwareListObject:
+        """
+        Get the software list entry of a release.
+
+        Args:
+            release_name (str): Software release name.
+
+        Returns:
+            SoftwareListObject: Entry of the release.
+
+        Raises:
+            ValueError: If the release is not in the list.
+        """
+        for software in self.software_list:
+            if software.get_release() == release_name:
+                return software
+        raise ValueError(f"Release '{release_name}' is not in the software list.")
+
+    def get_latest_deployed_release(self) -> str:
+        """
+        Get the deployed release with the highest version.
+
+        Versions are compared as numbers, so '<prefix>-26.10.100' is higher than '<prefix>-26.10.99'.
+
+        Returns:
+            str: Name of the highest deployed release.
+
+        Raises:
+            ValueError: If no release is in the 'deployed' state.
+        """
+        deployed_releases = self.get_release_name_by_state("deployed")
+        if not deployed_releases:
+            raise ValueError("No release is in the 'deployed' state.")
+        return max(deployed_releases, key=lambda name: [int(part) for part in re.findall(r"\d+", name.split("-", 1)[-1])])
+
+    def has_release_for_patch_file(self, patch_file_path: str) -> bool:
+        """
+        Check whether a release matching a patch file is present in the list.
+
+        The patch file name starts with the release version, for example
+        '26.10.200-software-rr.patch' matches the release '<prefix>-26.10.200'.
+        The match uses only the release version, so every patch file of the same version
+        (for example '26.10.200-kernel-rr.patch' and '26.10.200-autoupdate-false-rr.patch')
+        matches the same release. It cannot tell which of those files the release was uploaded from.
+
+        Args:
+            patch_file_path (str): Path to the .patch file.
+
+        Returns:
+            bool: True if a matching release is in the list, False otherwise.
+        """
+        return self._find_release_for_patch_file(patch_file_path) is not None
+
+    def get_release_name_by_patch_file(self, patch_file_path: str) -> str:
+        """
+        Get the name of the release matching a patch file.
+
+        The match uses only the release version, so every patch file of the same version
+        (for example '26.10.200-kernel-rr.patch' and '26.10.200-autoupdate-false-rr.patch')
+        matches the same release. It cannot tell which of those files the release was uploaded from.
+
+        Args:
+            patch_file_path (str): Path to the .patch file.
+
+        Returns:
+            str: Release name matching the patch file.
+
+        Raises:
+            ValueError: If no release matches the patch file.
+        """
+        release_name = self._find_release_for_patch_file(patch_file_path)
+        if release_name is None:
+            raise ValueError(f"No release in the software list matches patch file '{patch_file_path}'.")
+        return release_name
+
+    def _find_release_for_patch_file(self, patch_file_path: str) -> str | None:
+        """
+        Find the release whose version appears at the start of the patch file name.
+
+        Args:
+            patch_file_path (str): Path to the .patch file.
+
+        Returns:
+            str | None: Matching release name, or None if there is no match.
+        """
+        file_name = patch_file_path.rsplit("/", 1)[-1]
+        for entry in self.output_values:
+            release_name = entry["Release"]
+            release_version = release_name.split("-", 1)[-1]
+            if re.match(rf"{re.escape(release_version)}(?!\.?\d)", file_name):
+                return release_name
+        return None
+
     def wait_for_release_state(self, release_name: str, expected_state: str, timeout: int = 300) -> None:
         """
         Wait for software release to reach the desired state.
