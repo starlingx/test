@@ -79,6 +79,18 @@ class ProjectKeywords(BaseKeyword):
         if project:
             identity.delete_project(project.id)
 
+    def find_domain_id(self, domain_name: str) -> Optional[str]:
+        """Find the ID of a domain by name.
+
+        Args:
+            domain_name (str): Domain name, e.g. 'service'.
+
+        Returns:
+            Optional[str]: Domain ID, or None if no domain has this name.
+        """
+        domain = self.openstack_connection.get_identity().find_domain(domain_name)
+        return domain.id if domain else None
+
     def find_user(self, user_name: str, domain: str = "default") -> Optional[UserObject]:
         """Find a user by name.
 
