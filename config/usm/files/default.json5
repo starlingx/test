@@ -63,6 +63,19 @@
   // Pre-upgrade setup
   "docker_fs_size": 60,
   "docker_distribution_fs_size": 60,
+  // Scratch filesystem size in GB. 0 = skip the scratch resize.
+  "scratch_fs_size": 0,
+  // Container image list to prestage before upgrade (absolute, or relative to the repo root). "" = skip.
+  "prestage_image_list": "",
+  // CPU frequency configuration (KPI pre-configuration)
+  "cpu_freq_mhz": 2500,
+  "cpu_max_freq_min_percentage": 60,
+  // Pre-upgrade health gate
+  "health_gate_timeout_sec": 1800,
+  "health_gate_poll_interval_sec": 15,
+  "health_gate_alarm_clear_timeout_sec": 120,
+  "health_gate_ignore_alarms": ["750.006", "900.023", "900.001", "900.020", "900.022", "900.024", "280.002"],
+  "health_gate_ignore_health_checks": ["patch current", "No alarms", "PodSecurityPolicies"],
 
   // Alarms to ignore during cleanup
   "cleanup_ignore_alarms": ["900.020", "900.022", "900.023", "900.024", "280.002"],

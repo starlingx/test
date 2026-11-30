@@ -92,6 +92,17 @@ class USMConfig:
         self.backup_compare_args = usm_dict.get("backup_compare_args", "")
         self.backup_compare_exclude_file = usm_dict.get("backup_compare_exclude_file", "")
 
+        # Pre-upgrade setup (flat keys; each pre_upgrade_setup testcase reads only what it needs)
+        self.scratch_fs_size = usm_dict.get("scratch_fs_size", 0)
+        self.prestage_image_list = usm_dict.get("prestage_image_list", "")
+        self.cpu_freq_mhz = usm_dict.get("cpu_freq_mhz", 2500)
+        self.cpu_max_freq_min_percentage = usm_dict.get("cpu_max_freq_min_percentage", 60)
+        self.health_gate_timeout_sec = usm_dict.get("health_gate_timeout_sec", 1800)
+        self.health_gate_poll_interval_sec = usm_dict.get("health_gate_poll_interval_sec", 15)
+        self.health_gate_alarm_clear_timeout_sec = usm_dict.get("health_gate_alarm_clear_timeout_sec", 120)
+        self.health_gate_ignore_alarms = usm_dict.get("health_gate_ignore_alarms", ["750.006", "900.023", "900.001", "900.020", "900.022", "900.024", "280.002"])
+        self.health_gate_ignore_health_checks = usm_dict.get("health_gate_ignore_health_checks", ["patch current", "No alarms", "PodSecurityPolicies"])
+
     def validate_config(self) -> None:
         """
         Validate config values for logical consistency.
@@ -1046,3 +1057,147 @@ class USMConfig:
             value (str): Path to YAML file with paths to exclude.
         """
         self.backup_compare_exclude_file = value
+
+    def get_scratch_fs_size(self) -> int:
+        """Get the scratch fs size.
+
+        Returns:
+            int: Scratch filesystem size in GB; 0/empty means the scratch resize is skipped.
+        """
+        return self.scratch_fs_size
+
+    def set_scratch_fs_size(self, value: int) -> None:
+        """Set the scratch fs size.
+
+        Args:
+            value (int): Scratch filesystem size in GB; 0/empty means the scratch resize is skipped.
+        """
+        self.scratch_fs_size = value
+
+    def get_prestage_image_list(self) -> str:
+        """Get the prestage image list.
+
+        Returns:
+            str: Path (absolute or relative to the repo root) of the YAML image list to prestage; empty skips prestaging.
+        """
+        return self.prestage_image_list
+
+    def set_prestage_image_list(self, value: str) -> None:
+        """Set the prestage image list.
+
+        Args:
+            value (str): Path (absolute or relative to the repo root) of the YAML image list to prestage; empty skips prestaging.
+        """
+        self.prestage_image_list = value
+
+    def get_cpu_freq_mhz(self) -> int:
+        """Get the cpu freq mhz.
+
+        Returns:
+            int: Value for max_cpu_mhz_configured on controller-0, in MHz.
+        """
+        return self.cpu_freq_mhz
+
+    def set_cpu_freq_mhz(self, value: int) -> None:
+        """Set the cpu freq mhz.
+
+        Args:
+            value (int): Value for max_cpu_mhz_configured on controller-0, in MHz.
+        """
+        self.cpu_freq_mhz = value
+
+    def get_cpu_max_freq_min_percentage(self) -> int:
+        """Get the cpu max freq min percentage.
+
+        Returns:
+            int: Value for the platform cpu_max_freq_min_percentage service parameter.
+        """
+        return self.cpu_max_freq_min_percentage
+
+    def set_cpu_max_freq_min_percentage(self, value: int) -> None:
+        """Set the cpu max freq min percentage.
+
+        Args:
+            value (int): Value for the platform cpu_max_freq_min_percentage service parameter.
+        """
+        self.cpu_max_freq_min_percentage = value
+
+    def get_health_gate_timeout_sec(self) -> int:
+        """Get the health gate timeout sec.
+
+        Returns:
+            int: Maximum seconds the pre-upgrade health gate waits for the system to be healthy.
+        """
+        return self.health_gate_timeout_sec
+
+    def set_health_gate_timeout_sec(self, value: int) -> None:
+        """Set the health gate timeout sec.
+
+        Args:
+            value (int): Maximum seconds the pre-upgrade health gate waits for the system to be healthy.
+        """
+        self.health_gate_timeout_sec = value
+
+    def get_health_gate_poll_interval_sec(self) -> int:
+        """Get the health gate poll interval sec.
+
+        Returns:
+            int: Seconds between health gate polls.
+        """
+        return self.health_gate_poll_interval_sec
+
+    def set_health_gate_poll_interval_sec(self, value: int) -> None:
+        """Set the health gate poll interval sec.
+
+        Args:
+            value (int): Seconds between health gate polls.
+        """
+        self.health_gate_poll_interval_sec = value
+
+    def get_health_gate_alarm_clear_timeout_sec(self) -> int:
+        """Get the health gate alarm clear timeout sec.
+
+        Returns:
+            int: Seconds the health gate waits for alarms to clear before failing.
+        """
+        return self.health_gate_alarm_clear_timeout_sec
+
+    def set_health_gate_alarm_clear_timeout_sec(self, value: int) -> None:
+        """Set the health gate alarm clear timeout sec.
+
+        Args:
+            value (int): Seconds the health gate waits for alarms to clear before failing.
+        """
+        self.health_gate_alarm_clear_timeout_sec = value
+
+    def get_health_gate_ignore_alarms(self) -> list[str]:
+        """Get the health gate ignore alarms.
+
+        Returns:
+            list[str]: Alarm IDs tolerated by the health gate.
+        """
+        return self.health_gate_ignore_alarms
+
+    def set_health_gate_ignore_alarms(self, value: list[str]) -> None:
+        """Set the health gate ignore alarms.
+
+        Args:
+            value (list[str]): Alarm IDs tolerated by the health gate.
+        """
+        self.health_gate_ignore_alarms = value
+
+    def get_health_gate_ignore_health_checks(self) -> list[str]:
+        """Get the health gate ignore health checks.
+
+        Returns:
+            list[str]: Case-insensitive substrings of 'system health-query' checks tolerated by the health gate.
+        """
+        return self.health_gate_ignore_health_checks
+
+    def set_health_gate_ignore_health_checks(self, value: list[str]) -> None:
+        """Set the health gate ignore health checks.
+
+        Args:
+            value (list[str]): Case-insensitive substrings of 'system health-query' checks tolerated by the health gate.
+        """
+        self.health_gate_ignore_health_checks = value
