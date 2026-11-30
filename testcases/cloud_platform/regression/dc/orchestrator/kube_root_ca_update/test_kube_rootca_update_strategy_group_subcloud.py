@@ -75,9 +75,11 @@ def run_group_kube_rootca_update_strategy(request: FixtureRequest, load: str) ->
     expiry_date = strategy_keywords.get_future_date(365)
 
     get_logger().log_test_case_step(f"Create kube-rootca-update-strategy for group '{TEST_GROUP_NAME}' (load={load}, members={members})")
+    # dcmanager rejects an in-sync subcloud unless the strategy is forced.
     strategy_keywords.dcmanager_kube_rootca_update_strategy_create(
         expiry_date=expiry_date,
         subject=SUBJECT,
+        force=True,
         group=TEST_GROUP_NAME,
     )
 
