@@ -37,9 +37,11 @@ def run_kube_rootca_update_strategy(system_controller_ssh: SSHConnection, subclo
     expiry_date = strategy_keywords.get_future_date(365)
 
     get_logger().log_info(f"Creating kube-rootca-update-strategy for subcloud {subcloud_name}")
+    # dcmanager rejects an in-sync subcloud unless the strategy is forced.
     strategy_keywords.dcmanager_kube_rootca_update_strategy_create(
         expiry_date=expiry_date,
         subject=SUBJECT,
+        force=True,
         subcloud_name=subcloud_name,
     )
 
