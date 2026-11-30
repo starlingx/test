@@ -1,5 +1,5 @@
 import time
-from typing import List
+from typing import List, Optional
 
 import selenium
 from framework.logging.automation_logger import get_logger
@@ -343,6 +343,30 @@ class WebDriverCore:
         action = WebActionGetAttribute(self.driver, locator, conditions)
         action_executor = WebActionExecutor(action)
         return action_executor.execute_action(attribute_name)
+
+    def get_all_elements_attribute(self, locator: WebLocator, attribute_name: str, conditions: List[WebCondition] = []) -> List[Optional[str]]:
+        """
+        Gets the value of the specified attribute from all the elements that are matching the locator.
+
+        Args:
+            locator (WebLocator): A locator that matches multiple elements from which we want to get the attribute.
+            attribute_name (str): The name of the attribute to retrieve.
+            conditions (List[WebCondition]): Conditions that must be satisfied for the Action to be declared successful.
+
+        Returns:
+            List[Optional[str]]: The attribute value of each matching element, in DOM order. An entry is None if the element does not have the attribute.
+            The list is empty if no element matches.
+
+        Note:
+            The elements are looked up once per attempt. If no element matches and no conditions are given, an empty list is returned immediately
+            without waiting. If conditions are given and none of them is satisfied, the lookup is retried until the action times out, and then an
+            exception is raised. Callers that need the elements to be present should pass a condition that waits for them, or validate the
+            length of the returned list.
+
+        """
+        action = WebActionGetAttribute(self.driver, locator, conditions)
+        action_executor = WebActionExecutor(action)
+        return action_executor.execute_mass_action(attribute_name)
 
     def refresh(self) -> None:
         """
