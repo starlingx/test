@@ -11,16 +11,15 @@ from keywords.cloud_platform.dcmanager.dcmanager_strategy_step_keywords import D
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_list_keywords import DcManagerSubcloudListKeywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_prestage import DcmanagerSubcloudPrestage
 from keywords.cloud_platform.dcmanager.dcmanager_sw_deploy_strategy_keywords import DcmanagerSwDeployStrategy
-from keywords.files.file_keywords import FileKeywords
 from keywords.cloud_platform.health.health_keywords import HealthKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
-from keywords.cloud_platform.swmanager.swmanager_sw_deploy_strategy_keywords import SwManagerSwDeployStrategyKeywords
 from keywords.cloud_platform.swmanager.objects.swmanager_sw_deploy_strategy_create_config import SwManagerSwDeployStrategyCreateConfig
+from keywords.cloud_platform.swmanager.swmanager_sw_deploy_strategy_keywords import SwManagerSwDeployStrategyKeywords
 from keywords.cloud_platform.system.host.system_host_lock_keywords import SystemHostLockKeywords
 from keywords.cloud_platform.upgrade.software_deploy_show_keywords import SoftwareDeployShowKeywords
 from keywords.cloud_platform.upgrade.software_list_keywords import SoftwareListKeywords
 from keywords.cloud_platform.upgrade.usm_keywords import USMKeywords
-
+from keywords.files.file_keywords import FileKeywords
 
 # --- Helper Functions ---
 
@@ -32,13 +31,13 @@ def extract_patch_version(filepath: str, sw_version: str) -> int:
     extracts 200.
 
     Args:
-        filepath: Full path to the patch file.
-        sw_version: The base SW_VERSION (e.g. '26.03').
+        filepath (str): Full path to the patch file.
+        sw_version (str): The base SW_VERSION (e.g. '26.03').
 
     Returns:
         int: The numeric patch version, or 0 if not found.
     """
-    match = re.search(rf'{re.escape(sw_version)}\.(\d+)', filepath)
+    match = re.search(rf"{re.escape(sw_version)}\.(\d+)", filepath)
     return int(match.group(1)) if match else 0
 
 
@@ -46,7 +45,7 @@ def get_sw_version(ssh_connection: SSHConnection) -> str:
     """Read SW_VERSION from /etc/build.info on the target system.
 
     Args:
-        ssh_connection: SSH connection to the target host.
+        ssh_connection (SSHConnection): SSH connection to the target host.
 
     Returns:
         str: The SW_VERSION value (e.g. '26.03').
@@ -65,8 +64,8 @@ def find_highest_undeployed_patch(ssh_connection: SSHConnection, sw_version: str
     deployed, and returns the one with the highest numeric version.
 
     Args:
-        ssh_connection: SSH connection to the system controller.
-        sw_version: The base SW_VERSION (e.g. '26.03').
+        ssh_connection (SSHConnection): SSH connection to the system controller.
+        sw_version (str): The base SW_VERSION (e.g. '26.03').
 
     Returns:
         str: Full path to the highest undeployed patch file.
@@ -103,11 +102,11 @@ def find_highest_undeployed_patch(ssh_connection: SSHConnection, sw_version: str
     return max(undeployed_patches, key=lambda f: extract_patch_version(f, sw_version))
 
 
-def swman_sw_deploy_strategy_create_apply(release: str):
+def swman_sw_deploy_strategy_create_apply(release: str) -> None:
     """Create and apply a sw-manager sw-deploy strategy on the system controller.
 
     Args:
-        release: The software release to deploy (e.g. '26.03.200').
+        release (str): The software release to deploy (e.g. '26.03.200').
     """
     central_ssh = LabConnectionKeywords().get_active_controller_ssh()
     swman_deploy_kw = SwManagerSwDeployStrategyKeywords(central_ssh)
@@ -144,8 +143,8 @@ def fetch_sw_list(ssh_connection: SSHConnection, log_message: str) -> list:
     """Fetch and log the software list from a host.
 
     Args:
-        ssh_connection: SSH connection to the target host.
-        log_message: Message to log before fetching.
+        ssh_connection (SSHConnection): SSH connection to the target host.
+        log_message (str): Message to log before fetching.
 
     Returns:
         list: List of software release objects.
@@ -154,6 +153,7 @@ def fetch_sw_list(ssh_connection: SSHConnection, log_message: str) -> list:
     sw_list = SoftwareListKeywords(ssh_connection).get_software_list().get_software_lists()
     get_logger().log_info(f"Current software list: {[sw.get_release() for sw in sw_list]}")
     return sw_list
+
 
 # --- Test Cases ---
 
@@ -211,9 +211,11 @@ def test_upload_patch_to_system_controller(request):
 
 @mark.p2
 @mark.lab_has_subcloud
-def test_patch_apply(request):
+def test_subcloud_patch_apply(request):
     """
     Verify patch application on enrolled subcloud.
+
+    Applies the patch to the subcloud only. The system controller is not changed.
 
     Test Steps:
         - Get the highest deployed release from the system controller
@@ -268,9 +270,11 @@ def test_patch_apply(request):
 
 @mark.p2
 @mark.lab_has_subcloud
-def test_patch_remove(request):
+def test_subcloud_patch_remove(request):
     """
     Verify patch removal on enrolled simplex subcloud.
+
+    Removes the patch from the subcloud only. The system controller is not changed.
 
     To remove a patch, you deploy-start the PREVIOUS release on the subcloud,
     which transitions the highest deployed release into 'removing' state.
