@@ -90,6 +90,7 @@ class FakeCluster:
         self.nads = set()
         self.rendered = {}
         self.rendered_images = []
+        self.sudo_commands = []
         self.sidecar_position = sidecar_position
         self.sidecar_image = sidecar_image
         self.registry_images = ["docker.io/library/busybox"] if registry_images is None else registry_images
@@ -116,6 +117,19 @@ class FakeCluster:
         self.reported_ready = []
 
     # --- namespaces -------------------------------------------------------------------------
+
+    def send_as_sudo_non_interactive(self, cmd: str, **_: object) -> list[str]:
+        """Return the istio-cni plugin config for a 'cat' of it, as the host would.
+
+        Args:
+            cmd (str): the command sent.
+            **_ (object): ignored keyword arguments.
+
+        Returns:
+            list[str]: the output lines.
+        """
+        self.sudo_commands.append(cmd)
+        return ["{", '  "cniVersion": "0.3.1",', '  "name": "istio-cni",', '  "type": "istio-cni"', "}"]
 
     def create_namespaces(self, name: str) -> None:
         """Create a namespace, failing if it already exists, as the real asserting verb does.
@@ -556,7 +570,7 @@ class IstioSidecarKeywordsTestBase(unittest.TestCase):
                 setattr(collaborator, name, MagicMock(side_effect=function))
             return collaborator
 
-        object.__setattr__(keywords, "ssh_connection", stub(get_return_code=cluster.get_return_code))
+        object.__setattr__(keywords, "ssh_connection", stub(get_return_code=cluster.get_return_code, send_as_sudo_non_interactive=cluster.send_as_sudo_non_interactive))
         object.__setattr__(keywords, "create_namespace", stub(create_namespaces=cluster.create_namespaces))
         object.__setattr__(keywords, "delete_namespace", stub(cleanup_namespace=cluster.cleanup_namespace, delete_namespace=cluster.delete_namespace))
         object.__setattr__(keywords, "get_namespaces", stub(wait_for_namespace_deleted=cluster.wait_for_namespace_deleted))
@@ -1193,6 +1207,44 @@ class TestPerPhaseCleanupTracking(IstioSidecarKeywordsTestBase):
         for finalizer in failed_request.finalizers:
             finalizer()
         self.assertNotIn("stxtest-istio-post-upgrade", cluster.namespaces, "the failed phase's namespace leaked, so cleanup is not tracked per phase")
+
+
+class TestNadCarriesIstioCniConfig(IstioSidecarKeywordsTestBase):
+    """The NAD must carry the istio-cni config: Multus in thick mode cannot find it otherwise."""
+
+    def test_the_nad_is_rendered_with_the_host_istio_cni_config(self):
+        """The NAD template gets the host's istio-cni.conf as compact JSON."""
+        cluster = FakeCluster()
+        keywords = self.build(cluster)
+        value = keywords._read_istio_cni_config("pre")
+        self.assertEqual(value, '{"cniVersion":"0.3.1","name":"istio-cni","type":"istio-cni"}')
+        self.assertEqual(cluster.sudo_commands, ["cat /etc/cni/net.d/istio-cni.conf"])
+
+    def test_the_applied_nad_carries_the_config(self):
+        """The NAD the check applies has spec.config equal to the host's istio-cni config."""
+        cluster = FakeCluster()
+        captured = []
+        render = cluster.generate_yaml_file_from_template
+
+        def render_and_capture(*args, **kwargs):
+            path = render(*args, **kwargs)
+            captured.append(cluster.rendered[path])
+            return path
+
+        cluster.generate_yaml_file_from_template = render_and_capture
+        self.run_check(cluster)
+        nads = [document for document in captured if document.get("kind") == "NetworkAttachmentDefinition"]
+        self.assertEqual(len(nads), 1)
+        self.assertEqual(nads[0]["spec"]["config"], '{"cniVersion":"0.3.1","name":"istio-cni","type":"istio-cni"}')
+
+    def test_an_unreadable_config_fails_with_the_phase(self):
+        """Without a JSON object in the output the keyword raises, naming the phase."""
+        cluster = FakeCluster()
+        cluster.send_as_sudo_non_interactive = lambda cmd, **_: ["cat: /etc/cni/net.d/istio-cni.conf: No such file or directory"]
+        keywords = self.build(cluster)
+        with self.assertRaises(Exception) as raised:
+            keywords._read_istio_cni_config("post-upgrade")
+        self.assertIn("[post-upgrade]", str(raised.exception))
 
 
 if __name__ == "__main__":

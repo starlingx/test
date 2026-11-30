@@ -164,3 +164,8 @@ def test_unconfigured_application_raises_for_the_target_too():
     """Asking for an unconfigured application is a bug in the caller, for every reader alike."""
     with pytest.raises(ValueError):
         _load_default_config().get_to_version("not-a-configured-application")
+
+
+def test_istio_targets_its_own_release_in_the_default_config():
+    """The istio entry carries its own to_version in the shipped config, so its test targets that release."""
+    assert _load_default_config().get_to_version("istio") == "27.03", "istio override was not read from the default config"
