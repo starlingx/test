@@ -3,6 +3,7 @@ from typing import Any
 from framework.logging.automation_logger import get_logger
 from framework.rest.rest_response import RestResponse
 from framework.ssh.ssh_connection import SSHConnection
+from keywords.secret_argument_masker import SecretArgumentMasker
 
 
 class BaseKeyword:
@@ -80,6 +81,7 @@ class BaseKeyword:
         Returns: None
 
         """
+        args, kwargs = SecretArgumentMasker().mask_arguments(object.__getattribute__(self, name), args, kwargs)
         args_string = ""
         if args:
             # args are treated as a tuple. Remove the enclosing tuple "()".
