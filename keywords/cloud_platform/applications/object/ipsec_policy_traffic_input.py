@@ -4,7 +4,7 @@
 class IPsecPolicyTrafficInput:
     """Configure a single owned TCP/UDP scenario."""
 
-    def __init__(self, image: str, client_node: str, server_node: str, protocol: str = "tcp", port: int = 18080, family: int = 4, same_node: bool = False):
+    def __init__(self, image: str, client_node: str, server_node: str, protocol: str = "tcp", port: int = 18080, family: int = 4, same_node: bool = False, additional_listeners: list[tuple[str, int]] | None = None):
         """Capture the requested traffic topology and protocol.
 
         Args:
@@ -15,6 +15,8 @@ class IPsecPolicyTrafficInput:
             port (int): Destination service/target port.
             family (int): IP family, 4 or 6.
             same_node (bool): Explicit same-node control.
+            additional_listeners (list[tuple[str, int]] | None): Other (protocol, port) pairs the server pod
+                also answers on, so flows that the policy must not select can reach the same backend.
         """
         self.image = image
         self.client_node = client_node
@@ -23,6 +25,7 @@ class IPsecPolicyTrafficInput:
         self.port = port
         self.family = family
         self.same_node = same_node
+        self.additional_listeners = list(additional_listeners or [])
 
     def get_image(self) -> str:
         """Return configured image.
@@ -79,3 +82,11 @@ class IPsecPolicyTrafficInput:
             bool: Configured scenario value.
         """
         return self.same_node
+
+    def get_additional_listeners(self) -> list[tuple[str, int]]:
+        """Return the other (protocol, port) pairs the server pod answers on.
+
+        Returns:
+            list[tuple[str, int]]: Configured listeners besides the scenario's own protocol and port.
+        """
+        return list(self.additional_listeners)

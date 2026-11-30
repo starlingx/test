@@ -3,6 +3,8 @@
 import ipaddress
 import re
 
+from keywords.cloud_platform.security.objects.ipsec_policy_flow import IPsecPolicyFlow
+
 
 class IPsecPolicyChildSA:
     """An installed policy tunnel, including its IKE peer and traffic selectors."""
@@ -104,6 +106,37 @@ class IPsecPolicyChildSA:
         local_match = any(source_ip in network and proto == protocol and ports is None for network, proto, ports in map(self._parse_selector, self.local_selectors))
         remote_match = any(destination_ip in network and proto == protocol and ports is not None and ports[0] <= port <= ports[1] for network, proto, ports in map(self._parse_selector, self.remote_selectors))
         return local_match and remote_match
+
+    def matches(self, flow: IPsecPolicyFlow) -> bool:
+        """Match an independently observed flow, including its destination port.
+
+        Args:
+            flow (IPsecPolicyFlow): Flow observed from the client and server pods.
+
+        Returns:
+            bool: Whether the tunnel covers the exact requested policy flow.
+        """
+        return self.matches_flow(flow.get_client_host(), flow.get_server_host(), flow.get_client_address(), flow.get_server_address(), flow.get_protocol(), flow.get_port())
+
+    def covers(self, flow: IPsecPolicyFlow) -> bool:
+        """Tell whether the tunnel would carry a flow, even if its selectors are wider than the flow.
+
+        Unlike matches, which requires the exact port-specific selector a policy generates, a selector
+        without a protocol or a port covers every protocol or port. A local selector with a port range
+        is taken to cover the flow, because the client's source port is not known.
+
+        Args:
+            flow (IPsecPolicyFlow): Flow observed from the client and server pods.
+
+        Returns:
+            bool: Whether any pair of selectors of the tunnel includes the flow.
+        """
+        if self.local_host != str(ipaddress.ip_address(flow.get_client_host())) or self.remote_host != str(ipaddress.ip_address(flow.get_server_host())):
+            return False
+        source, destination = ipaddress.ip_address(flow.get_client_address()), ipaddress.ip_address(flow.get_server_address())
+        local = any(source in network and protocol in (None, flow.get_protocol()) for network, protocol, _ in map(self._parse_selector, self.local_selectors))
+        remote = any(destination in network and protocol in (None, flow.get_protocol()) and (ports is None or ports[0] <= flow.get_port() <= ports[1]) for network, protocol, ports in map(self._parse_selector, self.remote_selectors))
+        return local and remote
 
     def get_connection_name(self) -> str:
         """Return the captured connection name.
