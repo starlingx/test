@@ -15,7 +15,6 @@ from keywords.cloud_platform.system.application.system_application_upload_keywor
 
 
 @mark.p2
-@mark.lab_has_rook_ceph
 def test_pre_upgrade_check_rook_ceph_app():
     """
     Check ceph health and ensure the rook-ceph application is applied.
@@ -53,7 +52,6 @@ def test_pre_upgrade_check_rook_ceph_app():
 
 
 @mark.p2
-@mark.lab_has_rook_ceph
 def test_post_upgrade_check_rook_ceph_app():
     """
     Verify ceph health and rook-ceph application status after upgrade, then remove, apply, abort, and re-apply.
