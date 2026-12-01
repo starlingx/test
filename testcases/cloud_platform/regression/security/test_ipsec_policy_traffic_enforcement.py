@@ -25,14 +25,18 @@ def test_ipsec_policy_traffic_enforcement(request: FixtureRequest) -> None:
     whose kernel counters advance on both hosts. A different port and a different
     protocol, both to the selected backend pod and to another backend, and traffic
     between pods on the same host must succeed without any installed tunnel
-    covering them and without changing the selected tunnel's counters. Capturing
-    the ESP packets on the wire is not covered.
+    covering them and without changing the selected tunnel's counters. A capture of
+    what the client node emits on the cluster-host interface shows the selected
+    flow leaving as ESP of the selected tunnel and never in clear, and shows the
+    flow of the different port leaving in clear, which proves that the capture can
+    see cleartext.
 
     Preconditions:
         - Exclusively assigned disposable AIO-DX or Standard lab with at least two eligible nodes.
         - ipsec-policy-operator is uploaded or applied from the release bundle.
         - applications.ipsec-policy-operator.traffic_image is a reachable, digest-pinned
           Python-capable image in the app_upgrade_compat configuration.
+        - tcpdump is installed on the policy nodes.
 
     Setup:
         - Apply the uploaded ipsec-policy-operator from the release bundle if needed.
@@ -43,11 +47,14 @@ def test_ipsec_policy_traffic_enforcement(request: FixtureRequest) -> None:
         1. Create the selected flow, whose backend also answers on a non-selected port and protocol, a
            non-selected port, a non-selected protocol and a same-host scenario.
         2. Verify the selected flow uses an installed tunnel with advancing kernel counters on both hosts.
-        3. Verify each control flow works, is covered by no installed tunnel and leaves the selected counters unchanged.
-        4. Remove the scenarios before the next protocol.
+        3. Capture what the client emits and verify the selected flow leaves as ESP of the selected tunnel and never in clear.
+        4. Verify each control flow works, is covered by no installed tunnel and leaves the selected counters unchanged.
+        5. Capture what the client emits for the non-selected port and verify it leaves in clear and not in the selected tunnel.
+        6. Remove the scenarios before the next protocol.
 
     Teardown:
         - Delete owned policies, Services, pods and namespaces of every scenario.
+        - Stop and delete the packet captures.
         - Return the application to its original uploaded state if setup applied it.
         - Preserve pre-existing policies.
 
@@ -93,6 +100,12 @@ def test_ipsec_policy_traffic_enforcement(request: FixtureRequest) -> None:
         evidence = enforcement.verify_selected_flow(selected, client_connection, server_connection)
         get_logger().log_info(f"Selected {protocol.upper()} flow evidence: {evidence}")
 
+        get_logger().log_test_case_step("Capture what the client emits and verify the selected flow leaves as ESP of the selected tunnel and never in clear")
+        selected_wire = enforcement.capture_flow(request.addfinalizer, selected, evidence.get_spis(), client_connection)
+        get_logger().log_info(f"Selected {protocol.upper()} flow wire evidence: {selected_wire}")
+        validate_greater_than(selected_wire.get_selected_esp_count(), 0, f"ESP packets the client {client_node} sent on the selected tunnel on {selected_wire.get_interface()}")
+        validate_equals(selected_wire.get_flow_packet_count(), 0, f"Cleartext packets the client {client_node} sent for the selected {protocol} port {selected_port} flow on {selected_wire.get_interface()}")
+
         get_logger().log_test_case_step("Verify each control flow works, is covered by no installed tunnel and leaves the selected counters unchanged")
         controls = (
             (f"{protocol} port {control_port} to the selected backend", selected, client_connection, server_connection, protocol, control_port),
@@ -107,6 +120,12 @@ def test_ipsec_policy_traffic_enforcement(request: FixtureRequest) -> None:
             validate_equals(observed.get_matching_tunnels(), [], f"No installed policy tunnel covers {description}")
             validate_equals(observed.get_client_after(), observed.get_client_before(), f"Selected tunnel counters on {client_node} unchanged by {description}")
             validate_equals(observed.get_server_after(), observed.get_server_before(), f"Selected tunnel counters on {server_node} unchanged by {description}")
+
+        get_logger().log_test_case_step("Capture what the client emits for the non-selected port and verify it leaves in clear and not in the selected tunnel")
+        control_wire = enforcement.capture_flow(request.addfinalizer, other_port, evidence.get_spis(), client_connection)
+        get_logger().log_info(f"Non-selected {protocol.upper()} port wire evidence: {control_wire}")
+        validate_greater_than(control_wire.get_flow_packet_count(), 0, f"Cleartext packets the client {client_node} sent for the non-selected {protocol} port {control_port} flow on {control_wire.get_interface()}, the positive control")
+        validate_equals(control_wire.get_selected_esp_count(), 0, f"ESP packets of the selected tunnel while the client {client_node} sent the non-selected {protocol} port {control_port} flow")
 
         get_logger().log_test_case_step(f"Remove the {protocol.upper()} scenarios")
         for scenario in (same_host, other_protocol_scenario, other_port, selected):

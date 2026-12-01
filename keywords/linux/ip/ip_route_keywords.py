@@ -1,12 +1,14 @@
-"""Keywords for IPv6 route operations including NAT64 route discovery."""
+"""Keywords for route lookups and IPv6 route operations including NAT64 route discovery."""
 
 import ipaddress
+import shlex
 from typing import Tuple
 
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals_with_retry
 from keywords.base_keyword import BaseKeyword
+from keywords.linux.ip.object.ip_route_get_output import IPRouteGetOutput
 
 
 class IPRouteKeywords(BaseKeyword):
@@ -43,6 +45,26 @@ class IPRouteKeywords(BaseKeyword):
                     return parts[0]
 
         raise ValueError(f"Cannot resolve hostname '{hostname}'")
+
+    def get_route(self, destination_ip: str) -> IPRouteGetOutput:
+        """Get the route the kernel selects to reach a destination address.
+
+        Runs 'ip -4 route get' or 'ip -6 route get' according to the address family.
+
+        Args:
+            destination_ip (str): IPv4 or IPv6 destination address.
+
+        Returns:
+            IPRouteGetOutput: Outgoing interface, source address and whether the destination is local.
+
+        Raises:
+            ValueError: If destination_ip is not an IP address.
+        """
+        version = ipaddress.ip_address(destination_ip).version
+        # ip_address accepts an IPv6 scope id with any characters, so the address is still quoted.
+        output = self.ssh_connection.send(f"ip -{version} route get {shlex.quote(destination_ip)}")
+        self.validate_success_return_code(self.ssh_connection)
+        return IPRouteGetOutput(output)
 
     def get_route_gateway(self, destination_ip: str) -> str:
         """Get the gateway for a specific destination IP from the routing table.

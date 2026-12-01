@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from contextlib import ExitStack
 from unittest.mock import MagicMock, NonCallableMock, call, patch
 
 import pytest
@@ -17,6 +18,8 @@ from keywords.cloud_platform.security.objects.ipsec_policy_sa_output import IPse
 from keywords.cloud_platform.security.objects.ipsec_xfrm_state import IPsecXfrmState
 from keywords.cloud_platform.security.objects.ipsec_xfrm_state_output import IPsecXfrmStateOutput
 from keywords.k8s.node.object.kubectl_nodes_json_output import KubectlNodesJSONOutput
+from keywords.linux.ip.object.ip_route_get_output import IPRouteGetOutput
+from keywords.linux.tcpdump.object.tcpdump_output import TcpdumpOutput
 
 MODULE = "keywords.cloud_platform.applications.ipsec_policy_enforcement_keywords"
 SA = "list-sa event {k8s-node-node-b {state=ESTABLISHED local-host=192.0.2.1 remote-host=192.0.2.2 child-sas {flow {name=tcp_service uniqueid=1 state=INSTALLED mode=TUNNEL spi-in=c04e51b1 spi-out=c82988c1 local-ts=[10.1.0.0/24[tcp]] remote-ts=[10.2.0.3/32[tcp/18080]] bytes-in=0 packets-in=0 bytes-out=10 packets-out=1}}}}"
@@ -402,3 +405,120 @@ def test_cluster_host_family_rejects_inconsistent_or_missing_nodes(keyword, addr
     """Mixed families, missing nodes or nodes without addresses fail instead of guessing."""
     with pytest.raises(KeywordException, match=message):
         cluster_host_family(keyword, ("controller-0", "controller-1"), addresses)
+
+
+WIRE = """12:00:00.100000 IP 192.0.2.1 > 192.0.2.2: ESP(spi=0xc82988c1,seq=0x1), length 124
+12:00:00.100100 IP 192.0.2.1 > 192.0.2.2: ESP(spi=0xc82988c1,seq=0x2), length 124
+12:00:00.200000 IP 192.0.2.1 > 192.0.2.2: ESP(spi=0x01020304,seq=0x1), length 124
+12:00:00.300000 IP 192.0.2.2 > 192.0.2.1: ESP(spi=0xc04e51b1,seq=0x1), length 124
+12:00:00.400000 IP 10.1.0.7.43210 > 10.2.0.3.18080: Flags [S], seq 1, win 64240, length 0
+12:00:00.400100 IP 10.2.0.3.18080 > 10.1.0.7.43210: Flags [S.], seq 2, ack 2, win 65160, length 0
+12:00:00.500000 IP 10.1.0.7.43210 > 10.2.0.4.18080: Flags [S], seq 1, win 64240, length 0
+"""
+WIRE_FILTER = "(esp and host 192.0.2.1 and host 192.0.2.2) or (host 10.1.0.7 and host 10.2.0.3)"
+
+
+def capture_doubles(route: str, wire: str = WIRE) -> tuple[MagicMock, MagicMock, MagicMock, MagicMock]:
+    """Provide the traffic, route and capture doubles of one scenario, recording every call on one manager.
+
+    Args:
+        route (str): Output of the route lookup toward the server host.
+        wire (str): Text the capture holds.
+
+    Returns:
+        tuple[MagicMock, MagicMock, MagicMock, MagicMock]: Manager, traffic, route keywords and capture keywords.
+    """
+    manager, traffic, route_keywords, tcpdump = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    traffic.get_flow.return_value = FLOW
+    traffic.get_state_keywords.return_value.get_run_id.return_value = "run-1"
+    route_keywords.get_route.return_value = IPRouteGetOutput(route)
+    tcpdump.read_capture.return_value = TcpdumpOutput(wire)
+    manager.attach_mock(traffic, "traffic")
+    manager.attach_mock(tcpdump, "tcpdump")
+    return manager, traffic, route_keywords, tcpdump
+
+
+def capture_patches(manager: MagicMock, route_keywords: MagicMock, tcpdump: MagicMock) -> ExitStack:
+    """Patch the route, capture and kernel readers of capture_flow, recording kernel reads on the manager.
+
+    The kernel reads return 30 packets before the capture and 33 after it.
+
+    Args:
+        manager (MagicMock): Manager that records the order of calls.
+        route_keywords (MagicMock): Route keywords double.
+        tcpdump (MagicMock): Capture keywords double.
+
+    Returns:
+        ExitStack: Active patches.
+    """
+    kernel = MagicMock(side_effect=[{SPI: IPsecXfrmState("192.0.2.1", "192.0.2.2", "esp", SPI, 7, "tunnel", None, None, 3000, 30)}, {SPI: IPsecXfrmState("192.0.2.1", "192.0.2.2", "esp", SPI, 7, "tunnel", None, None, 3300, 33)}])
+    manager.attach_mock(kernel, "kernel")
+    tcpdump.read_capture_summary.return_value = "7 packets captured; 9 packets received by filter; 0 packets dropped by kernel"
+    stack = ExitStack()
+    stack.enter_context(patch(f"{MODULE}.IPRouteKeywords", return_value=route_keywords))
+    stack.enter_context(patch(f"{MODULE}.TcpdumpKeywords", return_value=tcpdump))
+    stack.enter_context(patch.object(IPsecPolicyEnforcementKeywords, "read_selected_states", kernel))
+    return stack
+
+
+def test_capture_flow_counts_selected_esp_other_esp_and_cleartext_of_the_flow(keyword):
+    """Only client-to-server ESP is counted, split by SPI, and only the flow's own pods count as cleartext."""
+    manager, traffic, route_keywords, tcpdump = capture_doubles("192.0.2.2 dev eth9 src 192.0.2.1 uid 0\n    cache ")
+    with capture_patches(manager, route_keywords, tcpdump):
+        evidence = keyword.capture_flow(manager.addfinalizer, scenario_with(traffic), [SPI], NonCallableMock())
+    assert (evidence.get_interface(), evidence.get_packet_count()) == ("eth9", 7)
+    assert (evidence.get_selected_esp_count(), evidence.get_other_esp_count(), evidence.get_flow_packet_count()) == (2, 1, 2)
+    route_keywords.get_route.assert_called_once_with("192.0.2.2")
+
+
+def test_capture_flow_counts_only_the_protocol_of_the_flow(keyword):
+    """A TCP packet between the same pods and port is not a packet of a UDP flow."""
+    udp_wire = "12:00:00.100000 IP 10.1.0.7.5000 > 10.2.0.3.18080: UDP, length 20\n12:00:00.150000 IP 10.1.0.7.5000 > 10.2.0.3.18080: UDP, length 20\n12:00:00.200000 IP 10.1.0.7.43210 > 10.2.0.3.18080: Flags [S], seq 1, win 64240, length 0\n"
+    manager, traffic, route_keywords, tcpdump = capture_doubles("192.0.2.2 dev eth9 src 192.0.2.1 uid 0\n    cache ", udp_wire)
+    traffic.get_flow.return_value = IPsecPolicyFlow("192.0.2.1", "192.0.2.2", "10.1.0.7", "10.2.0.3", "udp", 18080)
+    with capture_patches(manager, route_keywords, tcpdump):
+        evidence = keyword.capture_flow(manager.addfinalizer, scenario_with(traffic), [SPI], NonCallableMock())
+    assert evidence.get_flow_packet_count() == 2
+
+
+def test_capture_flow_registers_cleanup_first_then_captures_around_the_traffic(keyword):
+    """The finalizer exists before the capture starts, and the capture is read only after the traffic and the stop."""
+    manager, traffic, route_keywords, tcpdump = capture_doubles("192.0.2.2 dev eth9 src 192.0.2.1 uid 0\n    cache ")
+    with capture_patches(manager, route_keywords, tcpdump):
+        keyword.capture_flow(manager.addfinalizer, scenario_with(traffic), [SPI], NonCallableMock())
+    steps = ["addfinalizer", "kernel", "tcpdump.start_capture", "traffic.send_traffic", "tcpdump.stop_capture", "kernel", "tcpdump.read_capture"]
+    assert [item[0] for item in manager.mock_calls if item[0] in steps] == steps
+    tcpdump.start_capture.assert_called_once_with("eth9", WIRE_FILTER, "/tmp/run-1-wire", direction="out")
+    tcpdump.stop_capture.assert_called_once_with("/tmp/run-1-wire")
+
+
+def test_capture_flow_reports_kernel_counters_and_tcpdump_counts_around_the_capture(keyword):
+    """The client's selected-state counters before and after the capture and tcpdump's own counts reach the log line."""
+    manager, traffic, route_keywords, tcpdump = capture_doubles("192.0.2.2 dev eth9 src 192.0.2.1 uid 0\n    cache ")
+    with capture_patches(manager, route_keywords, tcpdump):
+        evidence = keyword.capture_flow(manager.addfinalizer, scenario_with(traffic), [SPI], NonCallableMock())
+    assert "kernel_packets_out={'0xc82988c1': '30->33'}" in str(evidence)
+    assert "tcpdump=[7 packets captured; 9 packets received by filter; 0 packets dropped by kernel]" in str(evidence)
+    tcpdump.read_capture_summary.assert_called_once_with("/tmp/run-1-wire")
+
+
+def test_capture_flow_cleanup_is_logged_and_removes_the_capture(keyword):
+    """The registered finalizer logs a teardown step and cleans the capture of this run."""
+    manager, traffic, route_keywords, tcpdump = capture_doubles("192.0.2.2 dev eth9 src 192.0.2.1 uid 0\n    cache ")
+    with capture_patches(manager, route_keywords, tcpdump):
+        keyword.capture_flow(manager.addfinalizer, scenario_with(traffic), [SPI], NonCallableMock())
+    with patch(f"{MODULE}.get_logger") as logger:
+        manager.addfinalizer.call_args.args[0]()
+    logger.return_value.log_teardown_step.assert_called_once_with("Remove packet capture /tmp/run-1-wire")
+    tcpdump.cleanup_capture.assert_called_once_with("/tmp/run-1-wire")
+
+
+def test_capture_flow_rejects_a_server_host_that_is_local_to_the_client(keyword):
+    """A destination on the client host never reaches the wire, so nothing is registered or started."""
+    manager, traffic, route_keywords, tcpdump = capture_doubles("local 192.0.2.2 dev lo table local src 192.0.2.2 uid 0\n    cache <local> ")
+    with capture_patches(manager, route_keywords, tcpdump):
+        with pytest.raises(KeywordException, match="no wire to capture"):
+            keyword.capture_flow(manager.addfinalizer, scenario_with(traffic), [SPI], NonCallableMock())
+    manager.addfinalizer.assert_not_called()
+    tcpdump.start_capture.assert_not_called()
+    traffic.send_traffic.assert_not_called()
