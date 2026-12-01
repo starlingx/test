@@ -1,5 +1,6 @@
 import os
 import re
+import secrets
 import shlex
 import shutil
 import time
@@ -573,6 +574,48 @@ class FileKeywords(BaseKeyword):
             self.ssh_connection.send(f"mv {source} {destination}")
         self.validate_success_return_code(self.ssh_connection)
 
+    def write_secret_file(self, secret: str) -> str:
+        """Write a secret to an owner-only file on the target host over SFTP.
+
+        Tools such as sshpass can read a secret from a file, so the secret is never part
+        of a command line. The SSH connection logs every command it sends, and ps shows them.
+        The parameter name ends in "secret" so the keyword log masks the value.
+
+        Args:
+            secret (str): Secret to write.
+
+        Returns:
+            str: Path of the secret file on the target host.
+        """
+        secret_file = f"/tmp/.secret_{secrets.token_hex(8)}"
+        sftp_client = self.ssh_connection.get_sftp_client()
+        try:
+            with sftp_client.open(secret_file, "w") as secret_handle:
+                secret_handle.chmod(0o600)
+                secret_handle.write(secret)
+        except Exception:
+            # Do not leave a partly written secret behind on the target host.
+            self.remove_secret_file(secret_file)
+            raise
+        return secret_file
+
+    def remove_secret_file(self, file_path: str) -> None:
+        """Remove a secret file written by write_secret_file.
+
+        Cleanup is best effort. A failure is logged as a warning and not raised, so it
+        cannot hide the error from the operation that used the secret file.
+
+        Args:
+            file_path (str): Path of the secret file on the target host.
+        """
+        try:
+            self.ssh_connection.get_sftp_client().remove(file_path)
+        except FileNotFoundError:
+            get_logger().log_debug(f"Secret file {file_path} does not exist, nothing to remove")
+        except Exception as e:
+            # Teardown is best effort. A dead SFTP session can raise paramiko or socket errors, not only OSError.
+            get_logger().log_warning(f"Could not remove secret file {file_path}: {e}")
+
     def rsync_to_remote_server(self, local_dest_path: str, remote_server: str, remote_user: str, remote_password: str, remote_path: str, recursive: bool = False, rsync_options: str = "") -> None:
         """
         Rsync a file or directory to a remote server from the target host.
@@ -608,16 +651,21 @@ class FileKeywords(BaseKeyword):
         if ":" in remote_server and not remote_server.startswith("["):
             remote_server = f"[{remote_server}]"
 
-        cmd = f"sshpass -p '{remote_password}' rsync {opts} -e 'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10' {local_dest_path} {remote_user}@{remote_server}:{remote_path}"
-
-        get_logger().log_info(f"Executing rsync command: {cmd}")
-
+        password_file = None
         try:
+            password_file = self.write_secret_file(remote_password)
+            cmd = f"sshpass -f {password_file} rsync {opts} -e 'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10' {local_dest_path} {remote_user}@{remote_server}:{remote_path}"
+
+            get_logger().log_info(f"Executing rsync command: {cmd}")
+
             self.ssh_connection.send(cmd)
             self.validate_success_return_code(self.ssh_connection)
         except Exception as e:
             get_logger().log_error(f"Failed to rsync file from {local_dest_path} to {remote_user}@{remote_server}:{remote_path}: {e}")
             raise KeywordException(f"Failed to rsync file from {local_dest_path} to {remote_user}@{remote_server}:{remote_path}: {e}") from e
+        finally:
+            if password_file:
+                self.remove_secret_file(password_file)
 
     def rsync_from_remote_server(self, remote_server: str, remote_user: str, remote_password: str, remote_path: str, local_dest_path: str, recursive: bool = False, rsync_options: str = "", command_timeout: int = None) -> None:
         """
@@ -655,16 +703,21 @@ class FileKeywords(BaseKeyword):
         if ":" in remote_server and not remote_server.startswith("["):
             remote_server = f"[{remote_server}]"
 
-        cmd = f"sshpass -p '{remote_password}' rsync {opts} -e 'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10' {remote_user}@{remote_server}:{remote_path} {local_dest_path}"
-
-        get_logger().log_info(f"Executing rsync command: {cmd}")
-
+        password_file = None
         try:
+            password_file = self.write_secret_file(remote_password)
+            cmd = f"sshpass -f {password_file} rsync {opts} -e 'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10' {remote_user}@{remote_server}:{remote_path} {local_dest_path}"
+
+            get_logger().log_info(f"Executing rsync command: {cmd}")
+
             self.ssh_connection.send(cmd, command_timeout=command_timeout)
             self.validate_success_return_code(self.ssh_connection)
         except Exception as e:
             get_logger().log_error(f"Failed to rsync file from {remote_user}@{remote_server}:{remote_path} to {local_dest_path}: {e}")
             raise KeywordException(f"Failed to rsync file from {remote_user}@{remote_server}:{remote_path} to {local_dest_path}: {e}") from e
+        finally:
+            if password_file:
+                self.remove_secret_file(password_file)
 
         return True
 

@@ -424,7 +424,7 @@ class PatchingKeywords:
             remote_server = f"[{remote_server}]"
 
         cmd = [
-            "sshpass", "-p", patch_config['password'],
+            "sshpass", "-e",
             "rsync", "-avzr", "--mkpath",
             "-e", "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10",
             f"{local_dir}/",
@@ -433,6 +433,7 @@ class PatchingKeywords:
 
         get_logger().log_info(f"Copying files from {local_dir} to {remote_server}:{patch_config['log_path']}")
         try:
-            subprocess.run(cmd, check=True)
+            # sshpass -e reads the password from SSHPASS, so it is not in the command that a failure message prints
+            subprocess.run(cmd, check=True, env={**os.environ, "SSHPASS": patch_config['password']})
         except subprocess.CalledProcessError as e:
             get_logger().log_warning(f"Results upload to {remote_server}:{patch_config['log_path']} failed (non-fatal): {e}. Local results remain in {local_dir}.")

@@ -169,7 +169,11 @@ class SessionLockoutKeywords(BaseKeyword):
         failed_count = 0
         for i in range(attempts):
             get_logger().log_info(f"SSH login attempt {i + 1}/{attempts} for '{username}@{host}'")
-            output = self.ssh_connection.send(f"sshpass -p '{password}' ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 {username}@{host} 'exit' 2>&1")
+            password_file = self.file_keywords.write_secret_file(password)
+            try:
+                output = self.ssh_connection.send(f"sshpass -f {password_file} ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 {username}@{host} 'exit' 2>&1")
+            finally:
+                self.file_keywords.remove_secret_file(password_file)
             raw = "\n".join(output) if isinstance(output, list) else str(output)
             if "Permission denied" in raw or "Authentication failed" in raw or "Connection refused" in raw:
                 failed_count += 1
