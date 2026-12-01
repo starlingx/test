@@ -7,6 +7,7 @@ from framework.resources.resource_finder import get_stx_resource_path
 from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
+from keywords.cloud_platform.system.application.system_application_apply_keywords import SystemApplicationApplyKeywords
 from keywords.cloud_platform.version_info.cloud_platform_software_version import CloudPlatformSoftwareVersion
 from keywords.cloud_platform.version_info.cloud_platform_version_manager import CloudPlatformVersionManager
 from keywords.docker.images.docker_load_image_keywords import DockerLoadImageKeywords
@@ -38,6 +39,12 @@ def test_policy_labels_on_platform_namespaces():
     expected_ns = ["cert-manager", "deployment", "flux-helm", "kube-system"]
     if current_version.is_after_or_equal_to(CloudPlatformSoftwareVersion.STARLINGX_12_0):
         expected_ns = ["calico-system", "cert-manager", "deployment", "flux-helm", "kube-system", "tigera-operator"]
+    if current_version.is_after_or_equal_to(CloudPlatformSoftwareVersion.STARLINGX_13_0):
+        # From 27.03 the istio application labels istio-system privileged, so the namespace joins
+        # the list whenever istio is applied.
+        istio_name = ConfigurationManager.get_app_config().get_istio_app_name()
+        if SystemApplicationApplyKeywords(active_ssh).is_already_applied(istio_name):
+            expected_ns = sorted(expected_ns + ["istio-system"])
     get_logger().log_info("Get the platform namespaces with labels")
     actual_ns = KubectlGetNamespacesKeywords(active_ssh).get_namespaces_by_label(label=label).get_namespaces()
     actual_ns_names = [ns.get_name() for ns in actual_ns]

@@ -2,6 +2,7 @@ import time
 
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
+from keywords.k8s.namespace.object.kubectl_get_namespace_output import KubectlGetNamespaceOutput
 from keywords.k8s.namespace.object.kubectl_get_namespaces_output import KubectlGetNamespacesOutput
 
 
@@ -45,6 +46,19 @@ class KubectlGetNamespacesKeywords(K8sBaseKeyword):
         namespaces_list_output = KubectlGetNamespacesOutput(kubectl_get_namespaces_output)
 
         return namespaces_list_output
+
+    def get_namespace(self, namespace: str) -> KubectlGetNamespaceOutput:
+        """Get one namespace with its labels, in a single call.
+
+        Args:
+            namespace (str): The namespace name.
+
+        Returns:
+            KubectlGetNamespaceOutput: Parsed namespace, with its status and labels.
+        """
+        kubectl_get_namespace_output = self.ssh_connection.send(self.k8s_config.export(f"kubectl get namespace {namespace} -o json"))
+        self.validate_success_return_code(self.ssh_connection)
+        return KubectlGetNamespaceOutput(kubectl_get_namespace_output)
 
     def wait_for_namespace_deleted(self, namespace: str, timeout: int = 300, interval: int = 60) -> bool:
         """Wait until the namespace no longer exists.
