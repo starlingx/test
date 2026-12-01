@@ -712,6 +712,87 @@ def test_backup_restore_local_single_duplex_subcloud_n_minus_2_release(request):
     manage_and_validate_health(system_controller_ssh, result.get_name())
 
 
+# --- Local Restore With Registry Images - Duplex ---
+
+
+@mark.p2
+@mark.lab_has_subcloud
+@mark.subcloud_lab_is_duplex
+def test_backup_restore_local_single_duplex_subcloud_n_release_with_registry_images(request):
+    """Restore a duplex subcloud running N release from a local backup with registry images.
+
+    Consumes the backup produced by
+    test_backup_create_local_single_duplex_subcloud_n_release_with_registry_images.
+
+    Test Steps:
+        1. Select an online duplex subcloud with a local backup available
+        2. Restore the subcloud from its local backup including registry images and verify it completes
+        3. Manage the restored subcloud
+        4. Validate the subcloud cluster is healthy
+    """
+    backup_release = "N"
+    system_controller_ssh, result = SubcloudPickerKeywords.pick_with_fallback(
+        availability=DcManagerSubcloudListAvailabilityEnum.ONLINE,
+        backup_mode="local",
+        backup_release=backup_release,
+        lab_type=LabTypeEnum.DUPLEX,
+    )
+    DcManagerSubcloudBackupKeywords(system_controller_ssh).restore_local_backup(result.get_name(), backup_release, registry=True)
+    manage_and_validate_health(system_controller_ssh, result.get_name())
+
+
+@mark.p2
+@mark.lab_has_subcloud
+@mark.subcloud_lab_is_duplex
+def test_backup_restore_local_single_duplex_subcloud_n_minus_1_release_with_registry_images(request):
+    """Restore a duplex subcloud running N-1 release from a local backup with registry images.
+
+    Consumes the backup produced by
+    test_backup_create_local_single_duplex_subcloud_n_minus_1_release_with_registry_images.
+
+    Test Steps:
+        1. Select an online duplex subcloud with a local backup available
+        2. Restore the subcloud from its local backup including registry images and verify it completes
+        3. Manage the restored subcloud
+        4. Validate the subcloud cluster is healthy
+    """
+    backup_release = "N-1"
+    system_controller_ssh, result = SubcloudPickerKeywords.pick_with_fallback(
+        availability=DcManagerSubcloudListAvailabilityEnum.ONLINE,
+        backup_mode="local",
+        backup_release=backup_release,
+        lab_type=LabTypeEnum.DUPLEX,
+    )
+    DcManagerSubcloudBackupKeywords(system_controller_ssh).restore_local_backup(result.get_name(), backup_release, registry=True)
+    manage_and_validate_health(system_controller_ssh, result.get_name())
+
+
+@mark.p2
+@mark.lab_has_subcloud
+@mark.subcloud_lab_is_duplex
+def test_backup_restore_local_single_duplex_subcloud_n_minus_2_release_with_registry_images(request):
+    """Restore a duplex subcloud running N-2 release from a local backup with registry images.
+
+    Consumes the backup produced by
+    test_backup_create_local_single_duplex_subcloud_n_minus_2_release_with_registry_images.
+
+    Test Steps:
+        1. Select an online duplex subcloud with a local backup available
+        2. Restore the subcloud from its local backup including registry images and verify it completes
+        3. Manage the restored subcloud
+        4. Validate the subcloud cluster is healthy
+    """
+    backup_release = "N-2"
+    system_controller_ssh, result = SubcloudPickerKeywords.pick_with_fallback(
+        availability=DcManagerSubcloudListAvailabilityEnum.ONLINE,
+        backup_mode="local",
+        backup_release=backup_release,
+        lab_type=LabTypeEnum.DUPLEX,
+    )
+    DcManagerSubcloudBackupKeywords(system_controller_ssh).restore_local_backup(result.get_name(), backup_release, registry=True)
+    manage_and_validate_health(system_controller_ssh, result.get_name())
+
+
 # --- Restore From System Controller 1 - Simplex ---
 
 
