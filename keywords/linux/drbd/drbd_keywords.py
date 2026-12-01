@@ -25,3 +25,18 @@ class DrbdKeywords(BaseKeyword):
         if isinstance(output, list):
             return "\n".join(output)
         return output
+
+    def is_connected_and_uptodate(self) -> bool:
+        """Tell whether every DRBD resource is connected and fully synchronized.
+
+        Reads /proc/drbd and checks each resource line (the lines that carry 'cs:') for
+        'cs:Connected' and 'ds:UpToDate/UpToDate'. Roles are not checked, so the result
+        is the same before and after a swact.
+
+        Returns:
+            bool: True if at least one resource is listed and all of them are Connected and UpToDate/UpToDate.
+        """
+        resource_lines = [line for line in self.get_drbd_status().splitlines() if "cs:" in line]
+        if not resource_lines:
+            return False
+        return all("cs:Connected" in line and "ds:UpToDate/UpToDate" in line for line in resource_lines)
