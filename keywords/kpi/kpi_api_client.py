@@ -5,8 +5,9 @@ Provides easy-to-use functions for recording KPI measurements by
 coordinating the underlying database operations.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from framework.database.objects.kpi import Kpi
 from framework.database.operations.kpi_measure_operation import KpiMeasureOperation
 from framework.database.operations.kpi_operation import KpiOperation
 from framework.database.operations.lab_runtime_config_operation import LabRuntimeConfigOperation
@@ -243,3 +244,31 @@ class KpiApiClient:
         )
         get_logger().log_info(f"Created kpi_measure_id: {measure_id}")
         return measure_id
+
+    def get_or_create_kpis(self, kpis: List[Kpi]) -> Dict[Tuple[str, str, str, str, str], int]:
+        """Get the ids of many KPIs, creating the missing ones in one batch.
+
+        Args:
+            kpis (List[Kpi]): The KPIs; duplicates are allowed.
+
+        Returns:
+            Dict[Tuple[str, str, str, str, str], int]: kpi_id for each KPI key, see KpiOperation.get_kpi_key.
+        """
+        get_logger().log_info(f"Resolving {len(kpis)} KPIs in one batch")
+        kpi_ids = self._kpi_operation.get_or_create_kpis(kpis)
+        get_logger().log_info(f"Resolved {len(kpi_ids)} distinct KPIs")
+        return kpi_ids
+
+    def insert_kpi_measures(self, measures: List[Dict[str, Any]]) -> List[int]:
+        """Insert many KPI measurements in one multi-row INSERT.
+
+        Args:
+            measures (List[Dict[str, Any]]): Measurements, see KpiMeasureOperation.create_kpi_measures.
+
+        Returns:
+            List[int]: The kpi_measure_ids, in input order.
+        """
+        get_logger().log_info(f"Inserting {len(measures)} kpi_measure rows in one batch")
+        measure_ids = self._measure_operation.create_kpi_measures(measures)
+        get_logger().log_info(f"Created {len(measure_ids)} kpi_measure rows")
+        return measure_ids
