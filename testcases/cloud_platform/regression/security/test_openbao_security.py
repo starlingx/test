@@ -23,9 +23,15 @@ from keywords.cloud_platform.system.application.system_application_remove_keywor
 from keywords.cloud_platform.system.application.system_application_upload_keywords import SystemApplicationUploadInput, SystemApplicationUploadKeywords
 from keywords.cloud_platform.system.helm.system_helm_override_keywords import SystemHelmOverrideKeywords
 from keywords.cloud_platform.system.openbao.openbao_keywords import OpenBaoKeywords
+from keywords.k8s.certificate.kubectl_get_certificate_keywords import KubectlGetCertStatusKeywords
+from keywords.k8s.cronjobs.kubectl_get_cronjobs_keywords import KubectlGetCronjobsKeywords
+from keywords.k8s.jobs.kubectl_create_jobs_keywords import KubectlCreateJobsKeywords
+from keywords.k8s.jobs.kubectl_delete_jobs_keywords import KubectlDeleteJobsKeywords
+from keywords.k8s.jobs.kubectl_get_jobs_keywords import KubectlGetJobsKeywords
 from keywords.k8s.namespace.kubectl_delete_namespace_keywords import KubectlDeleteNamespaceKeywords
 from keywords.k8s.pods.kubectl_delete_pods_keywords import KubectlDeletePodsKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
+from keywords.k8s.pods.kubectl_logs_keywords import KubectlLogsKeywords
 from keywords.k8s.service.kubectl_get_service_keywords import KubectlGetServiceKeywords
 from keywords.linux.ls.ls_keywords import LsKeywords
 from keywords.linux.netstat.netstat_keywords import NetstatKeywords
@@ -803,3 +809,77 @@ def test_openbao_apply_failure_raises_and_clears_alarm(request: FixtureRequest):
     get_logger().log_test_case_step("Confirming the application is applied, the server is unsealed and the alarm is cleared")
     validate_equals(openbao.wait_for_unseal(timeout=300), True, "OpenBao server must be unsealed after the clean re-apply")
     validate_equals_with_retry(lambda: alarms.is_alarm_present(apply_failure_alarm, app_entity), False, "Application apply-failure alarm must clear after a successful re-apply", timeout=180, polling_sleep_time=15)
+
+
+@mark.p2
+def test_openbao_server_cert_reissue_reloaded_without_restart(request: FixtureRequest):
+    """Test that a re-issued OpenBao server certificate is reloaded without a restart.
+
+    Deleting the server TLS secret makes cert-manager issue a new certificate.
+    The running server keeps serving the old certificate until the certificate
+    reload job runs; the job signals the server to reload it from disk, after
+    which the new certificate is served. The server pod is not restarted and
+    stays unsealed throughout.
+
+    Test Steps:
+        - set up the OpenBao application (applied, unsealed, configured)
+        - record the served certificate fingerprint, pod UID and restart count
+        - delete the server TLS secret and wait for cert-manager to re-issue it
+        - confirm a new certificate was issued and the server still serves the old one
+        - wait until the certificate file mounted in the server pod is the new one
+        - run the certificate reload job from its cronjob
+        - confirm the server serves the new certificate with no pod restart and stays unsealed
+        - Teardown: log and delete the reload job, then clean up the OpenBao environment
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    security_config = ConfigurationManager.get_security_config()
+    openbao = OpenBaoKeywords(ssh_connection, security_config.get_ssh_user_home())
+    reload_cronjob = "stx-openbao-cert-reload"
+    reload_job = "openbao-cert-reload-test"
+
+    def cleanup():
+        get_logger().log_teardown_step("Logging and deleting the reload job, then cleaning up the OpenBao environment")
+        try:
+            if reload_job in [job.get_name() for job in KubectlGetJobsKeywords(ssh_connection).get_jobs(NAMESPACE).get_jobs()]:
+                get_logger().log_info(f"Reload job log:\n{KubectlLogsKeywords(ssh_connection).get_logs(f'job/{reload_job}', NAMESPACE)}")
+                KubectlDeleteJobsKeywords(ssh_connection).delete_job(reload_job, NAMESPACE)
+        finally:
+            cleanup_openbao_environment(ssh_connection)
+
+    request.addfinalizer(cleanup)
+    setup_openbao_environment(ssh_connection)
+    pods = KubectlGetPodsKeywords(ssh_connection)
+
+    get_logger().log_test_case_step("Recording the served certificate fingerprint, pod UID and restart count")
+    server_pod = openbao.get_server_pod_name()
+    old_fingerprint = openbao.get_served_cert_fingerprint(server_pod)
+    validate_equals(openbao.get_server_tls_secret_fingerprint(), old_fingerprint, "Server must initially serve the certificate stored in its TLS secret")
+    old_uid = openbao.get_pod_uid(server_pod)
+    old_restarts = pods.get_pod_restart_count(server_pod, NAMESPACE)
+
+    get_logger().log_test_case_step("Deleting the server TLS secret and waiting for cert-manager to re-issue it")
+    openbao.kubectl_delete.delete_resource("secret", openbao.SERVER_TLS_SECRET, NAMESPACE)
+    validate_equals_with_retry(lambda: openbao.is_secret_present(openbao.SERVER_TLS_SECRET), True, "cert-manager must re-create the server TLS secret", timeout=180, polling_sleep_time=10)
+    KubectlGetCertStatusKeywords(ssh_connection).wait_for_certs_status(openbao.SERVER_TLS_SECRET, True, NAMESPACE)
+
+    get_logger().log_test_case_step("Confirming a new certificate was issued and the server still serves the old one")
+    new_fingerprint = openbao.get_server_tls_secret_fingerprint()
+    validate_not_equals(new_fingerprint, old_fingerprint, "cert-manager must issue a new server certificate")
+    validate_equals(openbao.get_served_cert_fingerprint(server_pod), old_fingerprint, "Server must keep serving the old certificate until it is reloaded")
+
+    get_logger().log_test_case_step("Waiting until the certificate file mounted in the server pod is the new one")
+    validate_equals_with_retry(lambda: openbao.get_mounted_cert_fingerprint(server_pod), new_fingerprint, "Re-issued certificate must be synced into the server pod's mounted secret", timeout=300, polling_sleep_time=15)
+
+    get_logger().log_test_case_step("Running the certificate reload job from its cronjob")
+    validate_equals(KubectlGetCronjobsKeywords(ssh_connection).is_cronjob_present(reload_cronjob, NAMESPACE), True, "Certificate reload cronjob must be deployed by the application")
+    KubectlCreateJobsKeywords(ssh_connection).create_job_from_cronjob(reload_job, reload_cronjob, NAMESPACE)
+    KubectlGetJobsKeywords(ssh_connection).wait_for_job_completed(reload_job, NAMESPACE, timeout=300)
+
+    get_logger().log_test_case_step("Confirming the server serves the new certificate with no pod restart and stays unsealed")
+    validate_equals(openbao.get_served_cert_fingerprint(server_pod), new_fingerprint, "Server must serve the re-issued certificate after the reload job")
+    validate_equals(openbao.get_pod_uid(server_pod), old_uid, "Server pod must not be recreated by the certificate reload")
+    validate_equals(pods.get_pod_restart_count(server_pod, NAMESPACE), old_restarts, "Server container must not restart during the certificate reload")
+    validate_equals(openbao.get_server_pod_health_code(server_pod), "200", "Server must stay unsealed after the certificate reload")

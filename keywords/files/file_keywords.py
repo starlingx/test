@@ -599,6 +599,21 @@ class FileKeywords(BaseKeyword):
             raise
         return secret_file
 
+    def read_secret_file(self, file_path: str) -> list[str]:
+        """Read a file that holds secrets over SFTP, so its contents are not written to the SSH log.
+
+        Use this instead of read_file for files such as bootstrap overrides that hold
+        keys or passwords; read_file runs cat, whose output the SSH connection logs.
+
+        Args:
+            file_path (str): Path of the file on the target host.
+
+        Returns:
+            list[str]: The file lines, without line endings.
+        """
+        with self.ssh_connection.get_sftp_client().open(file_path, "r") as file_handle:
+            return file_handle.read().decode().splitlines()
+
     def remove_secret_file(self, file_path: str) -> None:
         """Remove a secret file written by write_secret_file.
 

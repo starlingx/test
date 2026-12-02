@@ -22,6 +22,7 @@ from keywords.k8s.pvc.kubectl_get_pvc_keywords import KubectlGetPvcKeywords
 from keywords.k8s.secret.kubectl_create_secret_keywords import KubectlCreateSecretsKeywords
 from keywords.k8s.secret.kubectl_get_secret_keywords import KubectlGetSecretsKeywords
 from keywords.linux.systemctl.systemctl_is_active_keywords import SystemCTLIsActiveKeywords
+from keywords.linux.systemctl.systemctl_show_keywords import SystemCTLShowKeywords
 from keywords.linux.systemctl.systemctl_status_keywords import SystemCTLStatusKeywords
 
 
@@ -38,6 +39,8 @@ class OpenBaoKeywords(BaseKeyword):
     MANAGER_LABEL = "component=openbao-manager"
     UNSEAL_CURRENT_SECRET = "openbao-unseal-current"
     CA_SECRET = "openbao-ca"
+    SERVER_TLS_SECRET = "openbao-server-tls"
+    POD_SERVER_CERT_PATH = "/openbao/userconfig/openbao-server-tls/tls.crt"
     POD_BAO_ADDR = "https://127.0.0.1:8200"
     POD_CA_CERT = "/openbao/userconfig/openbao-server-tls/ca.crt"
     HOST_SERVICE_NAME = "openbao"
@@ -1238,6 +1241,112 @@ class OpenBaoKeywords(BaseKeyword):
         text = "".join(output) if isinstance(output, list) else str(output)
         match = re.search(r"HTTP/[0-9.]+ (\d{3})", text)
         return match.group(1) if match else ""
+
+    def get_server_tls_secret_fingerprint(self) -> str:
+        """Get the SHA-256 fingerprint of the certificate stored in the server TLS secret.
+
+        Returns:
+            str: The colon-separated SHA-256 fingerprint of the secret's ``tls.crt``.
+
+        Raises:
+            KeywordException: If no fingerprint could be read from the secret.
+        """
+        cmd = f"kubectl get secret {self.SERVER_TLS_SECRET} -n {self.NAMESPACE} -o jsonpath='{{.data.tls\\.crt}}' | base64 -d | openssl x509 -noout -fingerprint -sha256"
+        output = "".join(self.ssh_connection.send(self.k8s.k8s_config.export(cmd)))
+        self.validate_success_return_code(self.ssh_connection)
+        match = re.search(r"Fingerprint=([0-9A-F:]+)", output)
+        if not match:
+            raise KeywordException(f"No certificate fingerprint found in secret {self.SERVER_TLS_SECRET}: {output.strip()}")
+        return match.group(1)
+
+    def get_mounted_cert_fingerprint(self, pod_name: str) -> str:
+        """Get the SHA-256 fingerprint of the server certificate file mounted in a server pod.
+
+        The file is the kubelet-synced copy of the server TLS secret, so it can lag
+        the secret after a re-issue. The server image has no ``openssl``, so the file
+        is read through ``kubectl exec`` and fingerprinted on the controller. Safe to
+        poll: an unreadable file returns an empty string.
+
+        Args:
+            pod_name (str): Name of the OpenBao server pod.
+
+        Returns:
+            str: The colon-separated SHA-256 fingerprint, or "" if the file could not be read.
+        """
+        cmd = f"kubectl exec -n {self.NAMESPACE} {pod_name} -- cat {self.POD_SERVER_CERT_PATH} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null"
+        output = "".join(self.ssh_connection.send(self.k8s.k8s_config.export(cmd)))
+        match = re.search(r"Fingerprint=([0-9A-F:]+)", output)
+        return match.group(1) if match else ""
+
+    def get_served_cert_fingerprint(self, pod_name: str) -> str:
+        """Get the SHA-256 fingerprint of the certificate a server pod is serving.
+
+        Connects from the controller to the pod IP on the API port, so the result
+        is the certificate the running ``bao`` process presents, not the file on disk.
+
+        Args:
+            pod_name (str): Name of the OpenBao server pod.
+
+        Returns:
+            str: The colon-separated SHA-256 fingerprint of the served certificate.
+
+        Raises:
+            KeywordException: If no certificate could be read from the pod.
+        """
+        pod_ip = self.kubectl_resource.get_resource_field("pod", pod_name, "{.status.podIP}", self.NAMESPACE).strip()
+        cmd = f"echo | timeout 10 openssl s_client -connect '[{pod_ip}]:8200' 2>/dev/null | openssl x509 -noout -fingerprint -sha256"
+        output = "".join(self.ssh_connection.send(cmd))
+        match = re.search(r"Fingerprint=([0-9A-F:]+)", output)
+        if not match:
+            raise KeywordException(f"No certificate served by pod {pod_name} at [{pod_ip}]:8200: {output.strip()}")
+        return match.group(1)
+
+    def get_host_served_cert_serial(self, ssh_connection: SSHConnection = None) -> str:
+        """Get the serial of the certificate the host OpenBao service is serving.
+
+        Connects to the host service on the IPv6 loopback listener, so the result
+        is the certificate the running ``bao`` process presents, not the file on disk.
+
+        Args:
+            ssh_connection (SSHConnection): Connection to the host to check; defaults
+                to this keyword's connection.
+
+        Returns:
+            str: The served certificate serial, or "" if none could be read.
+        """
+        ssh = ssh_connection or self.ssh_connection
+        output = "".join(ssh.send(f"echo | timeout 10 openssl s_client -connect '{self.HOST_BAO_ADDR.replace('https://', '')}' 2>/dev/null | openssl x509 -noout -serial 2>/dev/null"))
+        return output.split("serial=", 1)[1].strip() if "serial=" in output else ""
+
+    def is_host_unsealed(self) -> bool:
+        """Check that the host OpenBao service reports itself unsealed.
+
+        Reads the ``Sealed`` row of ``bao status`` exactly, so other ``false``
+        values (for example ``HA Enabled``) cannot produce a false pass.
+
+        Returns:
+            bool: True if the ``Sealed`` row is ``false``.
+        """
+        for line in self.host_bao_status_with_ca().splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[0] == "Sealed":
+                return fields[1] == "false"
+        return False
+
+    def get_host_service_instance(self, ssh_connection: SSHConnection = None) -> str:
+        """Get the host OpenBao service's main PID and start time as one identifier.
+
+        A reload keeps both values; a restart changes them.
+
+        Args:
+            ssh_connection (SSHConnection): Connection to the host to check; defaults
+                to this keyword's connection.
+
+        Returns:
+            str: "<MainPID>@<ActiveEnterTimestamp>".
+        """
+        show = SystemCTLShowKeywords(ssh_connection or self.ssh_connection)
+        return f"{show.get_property(self.HOST_SERVICE_NAME, 'MainPID')}@{show.get_property(self.HOST_SERVICE_NAME, 'ActiveEnterTimestamp')}"
 
     def is_app_service_reachable_from_server_pod(self) -> bool:
         """Check the OpenBao app service is reachable from the server pod (probe control).

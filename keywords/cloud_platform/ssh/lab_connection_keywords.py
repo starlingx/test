@@ -302,6 +302,42 @@ class LabConnectionKeywords(BaseKeyword):
 
         return connection
 
+    def get_subcloud_host_ssh(self, subcloud_name: str, hostname: str) -> SSHConnection:
+        """Gets an SSH connection to a named host of a subcloud, through the system controller.
+
+        Works like get_subcloud_controller0_ssh, but for any host defined in the
+        subcloud's config (for example controller-1).
+
+        Args:
+            subcloud_name (str): The name of the subcloud.
+            hostname (str): The subcloud host to connect to.
+
+        Returns:
+            SSHConnection: SSH connection to the subcloud host.
+
+        Raises:
+            ValueError: If the subcloud or host is not defined in the config.
+        """
+        lab_config = self._get_lab_config()
+        subcloud_config: LabConfig = lab_config.get_subcloud(subcloud_name)
+        if not subcloud_config:
+            raise ValueError(f"There is no 'subcloud' node named {subcloud_name} defined in your config file.")
+        host_node = subcloud_config.get_node(hostname)
+        if not host_node:
+            raise ValueError(f"Subcloud '{subcloud_name}' has no '{hostname}' node defined in the config.")
+        jump_host_config = None
+        if lab_config.is_use_jump_server():
+            jump_host_config = lab_config.get_jump_host_configuration()
+        return SSHConnectionManager.create_proxy_ssh_connection(
+            target_host=host_node.get_ip(),
+            target_username=lab_config.get_admin_credentials().get_user_name(),
+            target_password=lab_config.get_admin_credentials().get_password(),
+            first_jump_host=jump_host_config,
+            second_jump_host=lab_config.get_floating_ip(),
+            second_jump_username=lab_config.get_admin_credentials().get_user_name(),
+            second_jump_password=lab_config.get_admin_credentials().get_password(),
+        )
+
     def get_subcloud_factory_ssh(self, subcloud_name: str, require_connected: bool = False) -> SSHConnection:
         """Gets an SSH connection to the subcloud using its factory IP and factory credentials.
 

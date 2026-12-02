@@ -1,9 +1,18 @@
+import base64
+import json
 import shlex
 
 from config.configuration_manager import ConfigurationManager
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.base_keyword import BaseKeyword
+from keywords.cloud_platform.dcmanager.dcmanager_subcloud_list_keywords import DcManagerSubcloudListKeywords
+from keywords.cloud_platform.security.ipsec_keywords import IPSecKeywords
+from keywords.cloud_platform.security.objects.bootstrap_ca_overrides_object import BootstrapCaOverridesObject
+from keywords.cloud_platform.security.objects.generated_ca_object import GeneratedCaObject
+from keywords.cloud_platform.security.objects.platform_certificate_snapshot_object import PlatformCertificateSnapshotObject
+from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
+from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.k8s_command_wrapper import export_k8s_config
 from keywords.k8s.pods.kubectl_apply_pods_keywords import KubectlApplyPodsKeywords
@@ -25,6 +34,7 @@ class PlatformCertificateRotationKeywords(BaseKeyword):
     PLAYBOOK_PATH = "/usr/share/ansible/stx-ansible/playbooks/update_platform_certificates.yml"
     CERT_MANAGER_NAMESPACE = "cert-manager"
     SYSTEM_LOCAL_CA_SECRET = "system-local-ca"
+    PLATFORM_LEAF_SECRETS = ("system-openldap-local-certificate", "system-registry-local-certificate", "system-restapi-gui-certificate", "system-openbao-local-certificate")
 
     def __init__(self, ssh_connection: SSHConnection):
         """Initialize platform certificate rotation keywords.
@@ -112,41 +122,306 @@ class PlatformCertificateRotationKeywords(BaseKeyword):
         Returns:
             bool: True if the playbook completed successfully.
         """
-        admin_password = ConfigurationManager.get_lab_config().get_admin_credentials().get_password()
-        command = f"ansible-playbook {self.PLAYBOOK_PATH} " f'--extra-vars "target_list=localhost mode=update ansible_become_pass={admin_password} admin_password={admin_password}"'
         get_logger().log_info("Running update_platform_certificates to re-issue platform certificates (CA unchanged)")
-        self.ssh_connection.send(command, command_timeout=timeout, reconnect_timeout=timeout)
-        self.validate_success_return_code(self.ssh_connection)
+        self._run_playbook({}, "localhost", timeout)
         return True
 
-    def rotate_system_local_ca(self, root_ca_cert_b64: str, local_ca_cert_b64: str, local_ca_key_b64: str, inventory_path: str = "/tmp/update_platform_certs_inventory.yml", timeout: int = 2700) -> bool:
+    def rotate_system_local_ca(self, root_ca_cert_b64_secret: str, local_ca_cert_b64_secret: str, local_ca_key_b64_secret: str, timeout: int = 2700, target_list: str = "localhost") -> bool:
         """Rotate the ``system-local-ca`` signing CA via update_platform_certificates.
 
-        Writes an overrides inventory file with the provided base64-encoded CA
-        material and runs the update_platform_certificates playbook against
-        localhost in update mode. The playbook re-issues the IPSec leaf
-        certificates under the new CA.
+        Runs the playbook in update mode with the provided base64-encoded CA
+        material. The playbook re-issues the platform leaf certificates under the
+        new CA on every host in ``target_list``.
 
         Args:
-            root_ca_cert_b64 (str): Base64-encoded root CA certificate.
-            local_ca_cert_b64 (str): Base64-encoded intermediate (local) CA certificate.
-            local_ca_key_b64 (str): Base64-encoded intermediate (local) CA private key.
-            inventory_path (str): Path on the host to write the overrides inventory.
+            root_ca_cert_b64_secret (str): Base64-encoded root CA certificate.
+            local_ca_cert_b64_secret (str): Base64-encoded intermediate (local) CA certificate.
+            local_ca_key_b64_secret (str): Base64-encoded intermediate (local) CA private key.
             timeout (int): Maximum seconds to allow the playbook to run.
+            target_list (str): Playbook target list, e.g. "localhost" or
+                "localhost,all_online_subclouds" on a system controller.
 
         Returns:
             bool: True if the playbook completed successfully.
         """
-        admin_password = ConfigurationManager.get_lab_config().get_admin_credentials().get_password()
-        vars_contents = "---\n" f"system_root_ca_cert: {root_ca_cert_b64}\n" f"system_local_ca_cert: {local_ca_cert_b64}\n" f"system_local_ca_key: {local_ca_key_b64}\n"
-        self.file_keywords.create_file_with_heredoc(inventory_path, vars_contents)
-
-        command = f"ansible-playbook {self.PLAYBOOK_PATH} --extra-vars @{inventory_path} " f'--extra-vars "target_list=localhost mode=update ansible_become_pass={admin_password} admin_password={admin_password}"'
-        get_logger().log_info("Running update_platform_certificates to rotate system-local-ca")
-        self.ssh_connection.send(command, command_timeout=timeout, reconnect_timeout=timeout)
-        self.validate_success_return_code(self.ssh_connection)
-        self.file_keywords.delete_file(inventory_path)
+        overrides = {"system_root_ca_cert": root_ca_cert_b64_secret, "system_local_ca_cert": local_ca_cert_b64_secret, "system_local_ca_key": local_ca_key_b64_secret}
+        get_logger().log_info(f"Running update_platform_certificates to rotate system-local-ca on target_list={target_list}")
+        self._run_playbook(overrides, target_list, timeout)
         return True
+
+    def _run_playbook(self, overrides_secret: dict[str, str], target_list: str, timeout: int) -> None:
+        """Run update_platform_certificates in update mode without exposing secrets.
+
+        The CA material and the sysadmin and sudo passwords go into an owner-only
+        variables file written over SFTP, so they never appear in a command line,
+        the SSH log or the process list. The file is always removed.
+
+        Args:
+            overrides_secret (dict[str, str]): Extra playbook variables (CA material), may be empty. The name ends in "secret" so the keyword log masks it.
+            target_list (str): Playbook target list.
+            timeout (int): Maximum seconds to allow the playbook to run.
+        """
+        credentials = ConfigurationManager.get_lab_config().get_admin_credentials()
+        playbook_vars = dict(overrides_secret)
+        playbook_vars.update({"ansible_become_pass": credentials.get_password(), "admin_password": credentials.get_password()})
+        if target_list != "localhost":
+            playbook_vars.update({"ansible_ssh_user": credentials.get_user_name(), "ansible_ssh_pass": credentials.get_password()})
+        vars_file = self.file_keywords.write_secret_file("---\n" + "".join(f"{key}: {json.dumps(value)}\n" for key, value in playbook_vars.items()))
+        try:
+            command = f'ansible-playbook {self.PLAYBOOK_PATH} --extra-vars @{vars_file} --extra-vars "target_list={target_list} mode=update"'
+            self.ssh_connection.send(command, command_timeout=timeout, reconnect_timeout=timeout)
+            self.validate_success_return_code(self.ssh_connection)
+        finally:
+            self.file_keywords.remove_secret_file(vars_file)
+
+    def get_bootstrap_ca_overrides(self, bootstrap_file: str = "/home/sysadmin/localhost.yml") -> BootstrapCaOverridesObject:
+        """Read the base64 CA overrides from the bootstrap overrides file.
+
+        The file is read over SFTP, so the CA material never appears in a command or in the SSH log.
+
+        Args:
+            bootstrap_file (str): Path to the bootstrap overrides file on the controller.
+
+        Returns:
+            BootstrapCaOverridesObject: The root CA, local CA and local CA key values ("" if absent).
+        """
+        values = {}
+        for line in self.file_keywords.read_secret_file(bootstrap_file):
+            key, separator, value = line.partition(":")
+            if separator and key.strip() in ("system_root_ca_cert", "system_local_ca_cert", "system_local_ca_key"):
+                values[key.strip()] = value.strip().strip("\"'")
+        return BootstrapCaOverridesObject(values.get("system_root_ca_cert", ""), values.get("system_local_ca_cert", ""), values.get("system_local_ca_key", ""))
+
+    def get_base64_cert_serial(self, cert_b64_secret: str) -> str:
+        """Get the serial number of the first certificate in a base64-encoded PEM.
+
+        The PEM is decoded in Python and passed to openssl over stdin through an
+        owner-only file, so it never appears in a command.
+
+        Args:
+            cert_b64_secret (str): Base64-encoded PEM certificate (or bundle).
+
+        Returns:
+            str: The certificate serial number, or "" if it could not be decoded.
+        """
+        output = self._openssl_on_secret_file(cert_b64_secret, "openssl x509 -noout -serial -in {path}")
+        return output.split("serial=", 1)[1].strip() if "serial=" in output else ""
+
+    def is_base64_key_matching_cert(self, key_b64_secret: str, cert_b64_secret: str) -> bool:
+        """Check that a base64-encoded private key belongs to a base64-encoded certificate.
+
+        Args:
+            key_b64_secret (str): Base64-encoded PEM private key.
+            cert_b64_secret (str): Base64-encoded PEM certificate.
+
+        Returns:
+            bool: True if both public keys are identical and non-empty.
+        """
+        key_pub = self._openssl_on_secret_file(key_b64_secret, "openssl pkey -pubout -in {path} 2>/dev/null | sha256sum")
+        cert_pub = self._openssl_on_secret_file(cert_b64_secret, "openssl x509 -noout -pubkey -in {path} 2>/dev/null | sha256sum")
+        empty_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        return bool(key_pub) and key_pub == cert_pub and not key_pub.startswith(empty_digest)
+
+    def _openssl_on_secret_file(self, pem_b64_secret: str, command_template: str) -> str:
+        """Run an openssl command on base64 PEM material without putting it in a command line.
+
+        Args:
+            pem_b64_secret (str): Base64-encoded PEM material.
+            command_template (str): Command with a ``{path}`` placeholder for the PEM file.
+
+        Returns:
+            str: The command output, stripped.
+        """
+        try:
+            pem = base64.b64decode(pem_b64_secret).decode()
+        except (ValueError, UnicodeDecodeError):
+            return ""
+        pem_file = self.file_keywords.write_secret_file(pem)
+        try:
+            return "".join(self.ssh_connection.send(command_template.format(path=pem_file))).strip()
+        finally:
+            self.file_keywords.remove_secret_file(pem_file)
+
+    def get_secret_cert_serial(self, secret_name: str, namespace: str) -> str:
+        """Get the serial number of the certificate stored in a TLS secret.
+
+        Args:
+            secret_name (str): Name of the TLS secret.
+            namespace (str): Namespace of the secret.
+
+        Returns:
+            str: The certificate serial number, or "" if the secret has no readable certificate.
+        """
+        cmd = f"kubectl get secret {secret_name} -n {namespace} -o jsonpath='{{.data.tls\\.crt}}' 2>/dev/null | base64 -d 2>/dev/null | openssl x509 -noout -serial 2>/dev/null"
+        output = "".join(self.ssh_connection.send(export_k8s_config(cmd)))
+        return output.split("serial=", 1)[1].strip() if "serial=" in output else ""
+
+    def is_secret_cert_signed_by_system_local_ca(self, secret_name: str, namespace: str) -> bool:
+        """Check that a TLS secret's certificate verifies against the current system-local-ca.
+
+        Args:
+            secret_name (str): Name of the TLS secret.
+            namespace (str): Namespace of the secret.
+
+        Returns:
+            bool: True if openssl verifies the leaf against the installed CA chain.
+        """
+        get_ca = f"kubectl get secret {self.SYSTEM_LOCAL_CA_SECRET} -n {self.CERT_MANAGER_NAMESPACE} -o jsonpath"
+        get_leaf = f"kubectl get secret {secret_name} -n {namespace} -o jsonpath='{{.data.tls\\.crt}}' | base64 -d"
+        cmd = f"{get_ca}='{{.data.ca\\.crt}}' | base64 -d > /tmp/_rca.pem; " f"{get_ca}='{{.data.tls\\.crt}}' | base64 -d > /tmp/_ica.pem; " f"{get_leaf} | openssl verify -CAfile /tmp/_rca.pem -untrusted /tmp/_ica.pem /dev/stdin; rm -f /tmp/_rca.pem /tmp/_ica.pem"
+        output = "".join(self.ssh_connection.send(export_k8s_config(cmd)))
+        return output.strip().endswith(": OK")
+
+    def generate_root_and_intermediate_ca(self, common_name_prefix: str, work_dir: str = "/tmp/ca_rotation_test", validity_days: int = 4015) -> GeneratedCaObject:
+        """Generate a new 4096-bit RSA root CA and an intermediate CA signed by it.
+
+        The playbook rejects an intermediate CA valid for less than three years,
+        so the default validity is well beyond that.
+
+        Args:
+            common_name_prefix (str): Prefix of the CA common names ("<prefix>-root-ca", "<prefix>-local-ca").
+            work_dir (str): Directory on the controller for the generated files.
+            validity_days (int): Validity of both CA certificates in days.
+
+        Returns:
+            GeneratedCaObject: The generated CA material and its location.
+        """
+        local_common_name = f"{common_name_prefix}-local-ca"
+        self.file_keywords.create_directory(work_dir)
+        self.openssl_keywords.generate_rsa_key(f"{work_dir}/root.key", bits=4096)
+        self.openssl_keywords.create_self_signed_ca_certificate(f"{work_dir}/root.key", f"{work_dir}/root.crt", subj=f"/CN={common_name_prefix}-root-ca/O=StarlingX", days=validity_days)
+        self.openssl_keywords.generate_rsa_key(f"{work_dir}/local.key", bits=4096)
+        self.openssl_keywords.create_certificate_signing_request(f"{work_dir}/local.key", f"{work_dir}/local.csr", subj=f"/CN={local_common_name}/O=StarlingX")
+        self.openssl_keywords.sign_certificate(f"{work_dir}/local.csr", f"{work_dir}/root.crt", f"{work_dir}/root.key", f"{work_dir}/local.crt", days=validity_days, is_ca=True)
+        root_cert, local_cert, local_key = (base64.b64encode("\n".join(self.file_keywords.read_secret_file(f"{work_dir}/{name}")).encode() + b"\n").decode() for name in ("root.crt", "local.crt", "local.key"))
+        return GeneratedCaObject(root_cert, local_cert, local_key, work_dir, local_common_name)
+
+    def remove_generated_ca(self, generated_ca: GeneratedCaObject) -> None:
+        """Remove the files of a CA generated by generate_root_and_intermediate_ca.
+
+        Args:
+            generated_ca (GeneratedCaObject): The generated CA.
+        """
+        self.file_keywords.delete_folder_with_sudo(generated_ca.get_work_dir())
+
+    def get_rotation_target_list(self) -> str:
+        """Get the playbook target list for this system.
+
+        On a system controller with online subclouds that are defined in the lab
+        config, the playbook must target them too, so their CA stays consistent
+        with the system controller. Otherwise only localhost is targeted.
+
+        Returns:
+            str: "localhost,all_online_subclouds" or "localhost".
+        """
+        return "localhost,all_online_subclouds" if self.get_online_subclouds() else "localhost"
+
+    def get_online_subclouds(self) -> list[str]:
+        """Get the online subclouds that are defined in the lab config.
+
+        Returns:
+            list[str]: Subcloud names, empty on a system that is not a system controller.
+        """
+        lab_config = ConfigurationManager.get_lab_config()
+        if not lab_config.is_dc():
+            return []
+        subclouds = DcManagerSubcloudListKeywords(self.ssh_connection).get_dcmanager_subcloud_list().get_dcmanager_subcloud_list_objects()
+        return [subcloud.get_name() for subcloud in subclouds if subcloud.get_availability() == "online" and lab_config.get_subcloud(subcloud.get_name())]
+
+    def get_platform_certificate_snapshots(self) -> list[PlatformCertificateSnapshotObject]:
+        """Take a certificate snapshot of this system and of every online subcloud.
+
+        Each snapshot holds the system-local-ca serial and the serial of every
+        platform leaf present on that system: the cert-manager leaves in the
+        deployment namespace and the IPSec certificate of every host that has one.
+
+        Returns:
+            list[PlatformCertificateSnapshotObject]: One snapshot per system, "localhost" first.
+        """
+        return [self._take_snapshot(system_name) for system_name in ["localhost"] + self.get_online_subclouds()]
+
+    def _take_snapshot(self, system_name: str) -> PlatformCertificateSnapshotObject:
+        """Take the certificate snapshot of one system.
+
+        Args:
+            system_name (str): "localhost" or a subcloud name.
+
+        Returns:
+            PlatformCertificateSnapshotObject: The snapshot.
+        """
+        system_ssh = self._get_system_ssh(system_name)
+        system_rotation = PlatformCertificateRotationKeywords(system_ssh)
+        leaf_serials = {secret: system_rotation.get_secret_cert_serial(secret, "deployment") for secret in self.PLATFORM_LEAF_SECRETS}
+        leaf_serials = {secret: serial for secret, serial in leaf_serials.items() if serial}
+        for hostname in self._get_hostnames(system_ssh):
+            host_ipsec = IPSecKeywords(self._get_host_ssh(system_name, hostname))
+            if host_ipsec.is_ipsec_certificate_present(hostname):
+                leaf_serials[f"ipsec:{hostname}"] = host_ipsec.get_certificate_serial(host_ipsec.get_ipsec_certificate_path(hostname))
+        snapshot = PlatformCertificateSnapshotObject(system_name, system_rotation.get_secret_cert_serial(self.SYSTEM_LOCAL_CA_SECRET, self.CERT_MANAGER_NAMESPACE), leaf_serials)
+        get_logger().log_info(f"Certificate snapshot {snapshot}")
+        return snapshot
+
+    def get_leaves_not_signed_by_ca(self, snapshot: PlatformCertificateSnapshotObject, ca_common_name: str) -> list[str]:
+        """Get the leaves in a snapshot that are not issued by, or do not verify against, the system's CA.
+
+        Args:
+            snapshot (PlatformCertificateSnapshotObject): Snapshot listing the leaves to check.
+            ca_common_name (str): Expected issuer common name of the IPSec leaves.
+
+        Returns:
+            list[str]: Names of the leaves that failed the check; empty if all passed.
+        """
+        system_ssh = self._get_system_ssh(snapshot.get_system_name())
+        system_rotation = PlatformCertificateRotationKeywords(system_ssh)
+        failed = []
+        for leaf in snapshot.get_leaf_names():
+            if leaf.startswith("ipsec:"):
+                hostname = leaf.split(":", 1)[1]
+                host_ipsec = IPSecKeywords(self._get_host_ssh(snapshot.get_system_name(), hostname))
+                passed = host_ipsec.get_ipsec_leaf_issuer_cn(hostname) == ca_common_name and host_ipsec.is_ipsec_leaf_trusted(hostname)
+            else:
+                passed = system_rotation.is_secret_cert_signed_by_system_local_ca(leaf, "deployment")
+            if not passed:
+                failed.append(leaf)
+        return failed
+
+    def _get_system_ssh(self, system_name: str) -> SSHConnection:
+        """Get a connection to the active controller of a system.
+
+        Args:
+            system_name (str): "localhost" or a subcloud name.
+
+        Returns:
+            SSHConnection: Connection to that system.
+        """
+        if system_name == "localhost":
+            return self.ssh_connection
+        return LabConnectionKeywords().get_subcloud_controller0_ssh(system_name)
+
+    def _get_host_ssh(self, system_name: str, hostname: str) -> SSHConnection:
+        """Get a connection to one host of a system.
+
+        Args:
+            system_name (str): "localhost" or a subcloud name.
+            hostname (str): Host to connect to.
+
+        Returns:
+            SSHConnection: Connection to that host.
+        """
+        if system_name == "localhost":
+            return LabConnectionKeywords().get_ssh_for_hostname(hostname)
+        return LabConnectionKeywords().get_subcloud_host_ssh(system_name, hostname)
+
+    def _get_hostnames(self, system_ssh: SSHConnection) -> list[str]:
+        """Get the hostnames of a system.
+
+        Args:
+            system_ssh (SSHConnection): Connection to the system's active controller.
+
+        Returns:
+            list[str]: Hostnames from system host-list.
+        """
+        return [host.get_host_name() for host in SystemHostListKeywords(system_ssh).get_system_host_list().get_hosts()]
 
     def is_ca_trust_file_present(self, ca_file_name: str) -> bool:
         """Check whether a CA trust-store file is present on the host.
