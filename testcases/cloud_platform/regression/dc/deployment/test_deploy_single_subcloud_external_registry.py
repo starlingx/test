@@ -377,7 +377,6 @@ def test_deploy_single_subcloud_n_minus_2_release_with_registry_routes(request: 
 @mark.p1
 @mark.lab_has_subcloud
 @mark.subcloud_lab_is_ipv6
-@mark.lab_has_standby_controller
 def test_deploy_single_subcloud_n_release_with_registry_routes_from_system_controller_1(request: FixtureRequest):
     """Deploy a single subcloud on N release with external registry route injection, driven from controller-1.
 
@@ -447,7 +446,6 @@ def test_deploy_single_subcloud_n_release_with_registry_routes_from_system_contr
 @mark.p1
 @mark.lab_has_subcloud
 @mark.subcloud_lab_is_ipv6
-@mark.lab_has_standby_controller
 def test_deploy_single_subcloud_n_minus_1_release_with_registry_routes_from_system_controller_1(request: FixtureRequest):
     """Deploy a single subcloud on N-1 release with external registry route injection, driven from controller-1.
 
@@ -531,7 +529,6 @@ def test_deploy_single_subcloud_n_minus_1_release_with_registry_routes_from_syst
 @mark.p1
 @mark.lab_has_subcloud
 @mark.subcloud_lab_is_ipv6
-@mark.lab_has_standby_controller
 def test_deploy_single_subcloud_n_minus_2_release_with_registry_routes_from_system_controller_1(request: FixtureRequest):
     """Deploy a single subcloud on N-2 release with external registry route injection, driven from controller-1.
 
