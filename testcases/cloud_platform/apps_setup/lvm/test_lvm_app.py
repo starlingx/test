@@ -1,3 +1,5 @@
+import os
+
 from pytest import mark
 
 from framework.logging.automation_logger import get_logger
@@ -60,8 +62,8 @@ def test_pre_upgrade_check_lvm_app():
     validate_equals(lvg.get_lvm_type(), "thin", f"'{LVM_VG}' type should be 'thin'.")
 
     get_logger().log_test_case_step("Create the writer PVC and Pod on the cgts-vg storage class.")
-    file_keywords.upload_file(get_stx_resource_path(WRITER_RESOURCE), WRITER_YAML_PATH, overwrite=True)
-    kubectl_apply_file_keywords.apply_resource_from_yaml(WRITER_YAML_PATH)
+    generated_yaml_path = file_keywords.generate_file_from_template(get_stx_resource_path(WRITER_RESOURCE), {"node_name": active_controller}, os.path.basename(WRITER_YAML_PATH), os.path.dirname(WRITER_YAML_PATH))
+    kubectl_apply_file_keywords.apply_resource_from_yaml(generated_yaml_path)
 
     get_logger().log_test_case_step("Verify the writer Pod is Running and the writer PVC is Bound.")
     kubectl_get_pvc_keywords.wait_for_pvcs_to_reach_status("Bound", pvc_names=[WRITER_PVC], namespace="default", timeout=300)

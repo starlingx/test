@@ -30,6 +30,15 @@ spec:
       labels:
         app: lvm-writer-cgts-vg
     spec:
+      tolerations:
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      nodeSelector:
+        kubernetes.io/hostname: "{{ node_name }}"
       restartPolicy: Always
       containers:
         - name: lvm-writer-cgts-vg
