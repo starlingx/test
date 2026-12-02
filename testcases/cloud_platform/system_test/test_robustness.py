@@ -303,7 +303,7 @@ def _execute_worker_reboot(worker_names: list[str], timing_logger: TimingLogger)
     lab_connection = LabConnectionKeywords()
     for worker_name in worker_names:
         worker_ssh = lab_connection.get_compute_ssh(worker_name)
-        worker_ssh.send_as_sudo("reboot")
+        worker_ssh.send_as_sudo_non_interactive("reboot -ff", reconnect_timeout=1)
     get_logger().log_info(f"Reboot command issued for worker(s) {worker_names}")
 
     get_logger().log_test_case_step("Waiting for worker(s) to go offline or degraded...")
@@ -833,7 +833,7 @@ def test_uncontrolled_swact() -> None:
         host_lock_keywords.unlock_host(standby_name)
     
     get_logger().log_test_case_step(f"Rebooting active controller {active_name} to trigger uncontrolled swact...")
-    ssh_connection.send_as_sudo("reboot")
+    ssh_connection.send_as_sudo_non_interactive("reboot -ff", reconnect_timeout=1)
     wait_for_ssh_connection_drop(ssh_connection)
     
     get_logger().log_test_case_step("Waiting for standby to become active...")
