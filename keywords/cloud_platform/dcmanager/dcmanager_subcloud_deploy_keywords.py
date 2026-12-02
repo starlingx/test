@@ -1,6 +1,7 @@
 from typing import Optional, Tuple
 
 from config.configuration_manager import ConfigurationManager
+from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.command_wrappers import source_openrc
@@ -264,7 +265,10 @@ class DCManagerSubcloudDeployKeywords(BaseKeyword):
 
 
     def dcmanager_subcloud_deploy_resume(self, subcloud_name: str, wait_for_status: bool = True):
-        """Creates the subcloud using 'dcmanager subcloud deploy resume'.
+        """Resumes the subcloud deployment using 'dcmanager subcloud deploy resume'.
+
+        The --bootstrap-values option is only passed when bootstrap has not been executed yet,
+        because dcmanager rejects it otherwise (e.g. when resuming from config-aborted).
 
         Args:
             subcloud_name (str): a str name for the subcloud.
@@ -282,7 +286,13 @@ class DCManagerSubcloudDeployKeywords(BaseKeyword):
         # Get the subcloud bootstrap address
         boot_add = sc_config.get_first_controller().get_ip()
         # Execute the command
-        cmd = f"dcmanager subcloud deploy resume {subcloud_name} --bootstrap-address {boot_add} --bootstrap-values {bootstrap_file} --deploy-config {deploy_file} --sysadmin-password {admin_creds.get_password()} --bmc-password {sc_config.get_bm_password()} "
+        subcloud_list_object = DcManagerSubcloudListKeywords(self.ssh_connection).get_dcmanager_subcloud_list().get_subcloud_by_name(subcloud_name)
+        cmd = f"dcmanager subcloud deploy resume {subcloud_name} --bootstrap-address {boot_add}"
+        if subcloud_list_object.is_bootstrap_executed():
+            get_logger().log_info(f"Subcloud {subcloud_name} deploy status is '{subcloud_list_object.get_deploy_status()}', bootstrap already executed: omitting --bootstrap-values")
+        else:
+            cmd += f" --bootstrap-values {bootstrap_file}"
+        cmd += f" --deploy-config {deploy_file} --sysadmin-password {admin_creds.get_password()} --bmc-password {sc_config.get_bm_password()} "
         self.ssh_connection.send(source_openrc(cmd))
         self.validate_success_return_code(self.ssh_connection)
 

@@ -125,6 +125,20 @@ class DcManagerSubcloudListObject:
         """
         self.prestage_status = prestage_status
 
+    def is_bootstrap_executed(self) -> bool:
+        """
+        Checks whether the bootstrap phase of the phased deployment has already been executed for this subcloud.
+
+        'dcmanager subcloud deploy resume' rejects --bootstrap-values once bootstrap has run (see
+        RESUMABLE_STATES in dcmanager's phased_subcloud_deploy.py), so callers use this to decide whether
+        the option may be passed.
+
+        Returns:
+            bool: True if the deploy status shows that bootstrap already ran (bootstrap-complete or any later phase state), False otherwise.
+        """
+        bootstrap_executed_deploy_statuses = ("bootstrap-complete", "pre-config", "pre-config-failed", "configuring", "config-failed", "config-aborted", "complete")
+        return self.deploy_status in bootstrap_executed_deploy_statuses
+
     def __repr__(self) -> str:
         """
         Return the developer-facing representation of the object.
