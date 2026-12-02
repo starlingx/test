@@ -28,6 +28,12 @@ def test_default_app_config():
     assert default_config.get_rook_ceph_app_tarball() == "fake_path", "rook-ceph app tarball default was incorrect"
     assert default_config.get_cert_manager_name() == "cert-manager", "cert manager default app name was incorrect"
     assert default_config.get_nginx_ingress_controller_name() == "nginx-ingress-controller", "nginx ingress controller default app name was incorrect"
+    assert default_config.get_machine_operator_namespace() == "machine-operator-system", "machine operator namespace default was incorrect"
+    assert default_config.get_machine_operator_release_name() == "machine-operator", "machine operator release_name default was incorrect"
+    assert default_config.get_machine_operator_chart_ref() == "", "machine operator chart_ref should have no default"
+    assert default_config.get_machine_operator_chart_version() == "", "machine operator chart_version should have no default"
+    assert default_config.get_machine_operator_image_registry() == "", "machine operator image_registry should have no default"
+    assert default_config.get_machine_operator_image_tag() == "", "machine operator image_tag should have no default"
 
 
 def test_custom_app_config():
@@ -57,3 +63,9 @@ def test_custom_app_config():
     assert custom_config.get_rook_ceph_app_tarball() == "fake_rook_ceph_path", "rook-ceph app tarball custom was incorrect"
     assert custom_config.get_cert_manager_name() == "cert-manager_custom", "cert manager custom app name was incorrect"
     assert custom_config.get_nginx_ingress_controller_name() == "nginx-ingress-controller_custom", "nginx ingress controller custom app name was incorrect"
+    assert custom_config.get_machine_operator_namespace() == "machine-operator-system_custom", "machine operator namespace custom was incorrect"
+    assert custom_config.get_machine_operator_release_name() == "machine-operator_custom", "machine operator release_name custom was incorrect"
+    assert custom_config.get_machine_operator_chart_ref() == "oci://registry.example.com/project/charts/machine-operator_custom", "machine operator chart_ref custom was incorrect"
+    assert custom_config.get_machine_operator_chart_version() == "1.0.0_custom", "machine operator chart_version custom was incorrect"
+    assert custom_config.get_machine_operator_image_registry() == "registry.example.com/project_custom", "machine operator image_registry custom was incorrect"
+    assert custom_config.get_machine_operator_image_tag() == "tag_custom", "machine operator image_tag custom was incorrect"

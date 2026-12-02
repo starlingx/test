@@ -15,5 +15,11 @@
   rook_ceph_app_name: "rook-ceph_custom",
   rook_ceph_app_tarball: "fake_rook_ceph_path",
   cert_manager_name: "cert-manager_custom",
-  nginx_ingress_controller_name: "nginx-ingress-controller_custom"
+  nginx_ingress_controller_name: "nginx-ingress-controller_custom",
+  machine_operator_namespace: "machine-operator-system_custom",
+  machine_operator_release_name: "machine-operator_custom",
+  machine_operator_chart_ref: "oci://registry.example.com/project/charts/machine-operator_custom",
+  machine_operator_chart_version: "1.0.0_custom",
+  machine_operator_image_registry: "registry.example.com/project_custom",
+  machine_operator_image_tag: "tag_custom"
 }
