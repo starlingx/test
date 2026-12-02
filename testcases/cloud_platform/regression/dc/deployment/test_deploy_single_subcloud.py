@@ -382,7 +382,6 @@ def test_deploy_single_duplex_subcloud_n_minus_2_release(request: FixtureRequest
 
 @mark.p0
 @mark.subcloud_lab_is_simplex
-@mark.lab_has_standby_controller
 def test_deploy_single_simplex_subcloud_n_release_from_system_controller_1(request: FixtureRequest):
     """Deploy a single simplex subcloud on N release with controller-1 as the active system controller.
 
@@ -434,7 +433,6 @@ def test_deploy_single_simplex_subcloud_n_release_from_system_controller_1(reque
 
 @mark.p0
 @mark.subcloud_lab_is_simplex
-@mark.lab_has_standby_controller
 def test_deploy_single_simplex_subcloud_n_minus_1_release_from_system_controller_1(request: FixtureRequest):
     """Deploy a single simplex subcloud on N-1 release with controller-1 as the active system controller.
 
@@ -498,7 +496,6 @@ def test_deploy_single_simplex_subcloud_n_minus_1_release_from_system_controller
 
 @mark.p0
 @mark.subcloud_lab_is_simplex
-@mark.lab_has_standby_controller
 def test_deploy_single_simplex_subcloud_n_minus_2_release_from_system_controller_1(request: FixtureRequest):
     """Deploy a single simplex subcloud on N-2 release with controller-1 as the active system controller.
 
@@ -565,7 +562,6 @@ def test_deploy_single_simplex_subcloud_n_minus_2_release_from_system_controller
 
 @mark.p0
 @mark.subcloud_lab_is_duplex
-@mark.lab_has_standby_controller
 def test_deploy_single_duplex_subcloud_n_release_from_system_controller_1(request: FixtureRequest):
     """Deploy a single duplex subcloud on N release with controller-1 as the active system controller.
 
@@ -617,7 +613,6 @@ def test_deploy_single_duplex_subcloud_n_release_from_system_controller_1(reques
 
 @mark.p0
 @mark.subcloud_lab_is_duplex
-@mark.lab_has_standby_controller
 def test_deploy_single_duplex_subcloud_n_minus_1_release_from_system_controller_1(request: FixtureRequest):
     """Deploy a single duplex subcloud on N-1 release with controller-1 as the active system controller.
 
@@ -681,7 +676,6 @@ def test_deploy_single_duplex_subcloud_n_minus_1_release_from_system_controller_
 
 @mark.p0
 @mark.subcloud_lab_is_duplex
-@mark.lab_has_standby_controller
 def test_deploy_single_duplex_subcloud_n_minus_2_release_from_system_controller_1(request: FixtureRequest):
     """Deploy a single duplex subcloud on N-2 release with controller-1 as the active system controller.
 
