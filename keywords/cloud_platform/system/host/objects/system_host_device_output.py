@@ -125,6 +125,17 @@ class SystemHostDeviceOutput:
         """
         return any(item.vendor_name == "Intel Corporation" and item.class_name == "Processing accelerators" and item.device_id == "57c2" for item in self.system_host_devices)
 
+    def has_host_nvidia_gpu(self) -> bool:
+        """Check if this host has an NVIDIA GPU.
+
+        A device is considered an NVIDIA GPU when its vendor name contains NVIDIA and its class is
+        "3D controller".
+
+        Returns:
+            bool: True if this host has at least one NVIDIA 3D controller device.
+        """
+        return any("nvidia" in (item.vendor_name or "").lower() and item.class_name == "3D controller" for item in self.system_host_devices)
+
     def get_device_address_by_device_id(self, device_id: str) -> list[str]:
         """Get enabled device addresses matching the given device ID.
 
