@@ -159,3 +159,22 @@ class SystemHostRebootKeywords(BaseKeyword):
         except Exception as e:
             # The connection dropping as the host reboots is expected.
             get_logger().log_info(f"Reboot command connection closed as expected: {e}")
+
+    def host_force_reboot_no_wait_non_interactive(self) -> None:
+        """Fire ``sudo reboot -f`` once over a non-interactive channel, without waiting.
+
+        Use this instead of ``host_force_reboot_no_wait`` when the connection goes
+        through the floating OAM IP and the target is the active controller.
+        ``send_as_sudo`` retries internally and can reconnect through the floating IP
+        to the new active controller and reboot it as well. The non-interactive
+        variant is a single send() that honours ``reconnect_timeout``, so it gives
+        up as soon as the connection drops.
+
+        Initialize this class with an SSH connection to the host to reboot.
+        """
+        get_logger().log_info("Force rebooting host (fire-and-forget, non-interactive)")
+        try:
+            self.ssh_connection.send_as_sudo_non_interactive("reboot -f", command_timeout=10, reconnect_timeout=1)
+        except Exception as e:
+            # The connection dropping as the host reboots is expected.
+            get_logger().log_info(f"Reboot command connection closed as expected: {e}")
