@@ -1220,6 +1220,25 @@ class OpenBaoKeywords(BaseKeyword):
             raise KeywordException(f"Network probe from {server_pod} did not run: {text.strip()}")
         return int(match.group(1))
 
+    def get_server_pod_health_code(self, pod_name: str) -> str:
+        """Get the HTTP status code of the health endpoint served inside a server pod.
+
+        Queries the pod's own listener, so it reports that pod's seal state even
+        when the pod is not Ready and has no service endpoint. Safe to poll while
+        the pod is starting: a probe that cannot run returns an empty string.
+
+        Args:
+            pod_name (str): Name of the OpenBao server pod.
+
+        Returns:
+            str: The HTTP status code (e.g. "200" unsealed, "503" sealed), or "" if unavailable.
+        """
+        cmd = f"sh -c 'wget -S -T 5 -q -O /dev/null --no-check-certificate {self.POD_BAO_ADDR}/v1/sys/health 2>&1'"
+        output = self.kubectl_exec.run_pod_exec_cmd(pod_name, cmd, options=f"-n {self.NAMESPACE}", ignore_error=True)
+        text = "".join(output) if isinstance(output, list) else str(output)
+        match = re.search(r"HTTP/[0-9.]+ (\d{3})", text)
+        return match.group(1) if match else ""
+
     def is_app_service_reachable_from_server_pod(self) -> bool:
         """Check the OpenBao app service is reachable from the server pod (probe control).
 

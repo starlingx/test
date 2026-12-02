@@ -7,11 +7,14 @@ server over its Kubernetes service endpoint:
     - RBAC: a read-only policy/role allows reads but denies writes
 """
 
+import time
+
 from pytest import FixtureRequest, mark
 
 from config.configuration_manager import ConfigurationManager
 from framework.logging.automation_logger import get_logger
-from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_list_contains, validate_not_equals, validate_str_contains
+from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_less_than_or_equal, validate_list_contains, validate_not_equals, validate_str_contains
+from keywords.cloud_platform.fault_management.alarms.alarm_list_keywords import AlarmListKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.application.system_application_apply_keywords import SystemApplicationApplyKeywords
 from keywords.cloud_platform.system.application.system_application_delete_keywords import SystemApplicationDeleteInput, SystemApplicationDeleteKeywords
@@ -23,7 +26,9 @@ from keywords.cloud_platform.system.openbao.openbao_keywords import OpenBaoKeywo
 from keywords.k8s.namespace.kubectl_delete_namespace_keywords import KubectlDeleteNamespaceKeywords
 from keywords.k8s.pods.kubectl_delete_pods_keywords import KubectlDeletePodsKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
+from keywords.k8s.service.kubectl_get_service_keywords import KubectlGetServiceKeywords
 from keywords.linux.ls.ls_keywords import LsKeywords
+from keywords.linux.netstat.netstat_keywords import NetstatKeywords
 
 APP_NAME = "openbao"
 CHART_PATH = "/usr/local/share/applications/helm/openbao-[0-9]*"
@@ -557,3 +562,244 @@ def test_openbao_manager_pod_recovery_resumes_watch(request: FixtureRequest):
     get_logger().log_test_case_step("Confirming the server stayed unsealed and the manager logged no errors")
     validate_equals(openbao.rest_health_trusts_ca(), True, "Server must stay unsealed across the manager pod restart")
     validate_equals(openbao.manager_log_has_major_errors(), False, "Recovered manager log must not contain FATAL or panic")
+
+
+@mark.p1
+def test_openbao_host_and_app_side_by_side(request: FixtureRequest):
+    """Test that the host OpenBao service and the OpenBao application run side by side.
+
+    The host OpenBao service listens on the platform loopback and management
+    addresses, while the OpenBao application is exposed in-cluster only through a
+    ClusterIP service, so the two do not collide on host ports. Both instances
+    serve and are unsealed at the same time, and an application pod cannot reach
+    the host instance.
+
+    Test Steps:
+        - set up the OpenBao application (applied, unsealed, configured)
+        - confirm the host OpenBao service listens on its API and cluster ports
+        - confirm the application service is ClusterIP (in-cluster only, no host port)
+        - confirm the host OpenBao instance is active and unsealed
+        - confirm the application OpenBao instance serves and is unsealed
+        - confirm an application pod reaches the app service but not the host API
+        - confirm no OpenBao alarms are raised
+        - Teardown: clean up the OpenBao environment
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    security_config = ConfigurationManager.get_security_config()
+    openbao = OpenBaoKeywords(ssh_connection, security_config.get_ssh_user_home())
+
+    request.addfinalizer(lambda: cleanup_openbao_environment(ssh_connection))
+    setup_openbao_environment(ssh_connection)
+
+    get_logger().log_test_case_step("Confirming the host OpenBao service listens on its API and cluster ports")
+    netstat = NetstatKeywords(ssh_connection)
+    validate_equals(netstat.is_port_listening(8200), True, "Host OpenBao must listen on API port 8200")
+    validate_equals(netstat.is_port_listening(8201), True, "Host OpenBao must listen on cluster port 8201")
+
+    get_logger().log_test_case_step("Confirming the application service is ClusterIP (in-cluster only, no host port)")
+    app_service = KubectlGetServiceKeywords(ssh_connection).get_service("stx-openbao", NAMESPACE)
+    validate_equals(app_service.get_type(), "ClusterIP", "OpenBao application service must be in-cluster only and not bind a host port")
+
+    get_logger().log_test_case_step("Confirming the host OpenBao instance is active and unsealed")
+    validate_equals(openbao.is_host_service_active(), True, "Host OpenBao service must be active alongside the application")
+    validate_str_contains(openbao.host_bao_status_with_ca(), "false", "Host OpenBao must be unsealed alongside the application")
+
+    get_logger().log_test_case_step("Confirming the application OpenBao instance serves and is unsealed")
+    validate_equals(openbao.rest_health_trusts_ca(), True, "Application OpenBao must serve its health endpoint unsealed alongside the host service")
+
+    get_logger().log_test_case_step("Confirming an application pod reaches the app service but not the host API")
+    validate_equals(openbao.is_app_service_reachable_from_server_pod(), True, "Application pod must reach the in-cluster OpenBao app service")
+    validate_equals(openbao.host_api_reachable_from_pod(), False, "Application pod must not be able to reach the host OpenBao API")
+
+    get_logger().log_test_case_step("Confirming no OpenBao alarms are raised")
+    openbao_alarms = [alarm.get_alarm_id() for alarm in AlarmListKeywords(ssh_connection).alarm_list() if "openbao" in f"{alarm.get_entity_id()} {alarm.get_reason_text()}".lower()]
+    validate_equals(openbao_alarms, [], "No OpenBao alarms must be raised while the host service and application run side by side")
+
+
+@mark.p2
+def test_openbao_missing_unseal_material_keeps_server_sealed(request: FixtureRequest):
+    """Test that a server without its unseal material stays sealed and recovers on restore.
+
+    With the current unseal-key generation secret deleted, a restarted server pod
+    cannot be unsealed by the manager, so it stays sealed and serves no secrets.
+    Restoring the generation secret from backup lets the manager unseal it again,
+    with the previously stored secret intact.
+
+    Test Steps:
+        - set up the OpenBao application (applied, unsealed, configured)
+        - store a known secret and back up the current generation secret
+        - delete the generation secret and restart the server pod
+        - confirm the server stays sealed and serves no secrets
+        - confirm the manager reports it cannot load the generation secret
+        - restore the generation secret and restart the server pod
+        - confirm the server unseals and the known secret is intact
+        - Teardown: restore the generation secret if missing and clean up the OpenBao environment
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    security_config = ConfigurationManager.get_security_config()
+    openbao = OpenBaoKeywords(ssh_connection, security_config.get_ssh_user_home())
+    backup = {"path": None, "secret": None}
+
+    def cleanup():
+        get_logger().log_teardown_step("Restoring the generation secret if missing and cleaning up the OpenBao environment")
+        try:
+            if backup["path"] and not openbao.is_secret_present(backup["secret"]):
+                openbao.restore_secret_yaml(backup["path"])
+        finally:
+            cleanup_openbao_environment(ssh_connection)
+
+    request.addfinalizer(cleanup)
+    setup_openbao_environment(ssh_connection)
+
+    get_logger().log_test_case_step("Storing a known secret and backing up the current generation secret")
+    root_token = openbao.get_root_token()
+    openbao.create_secret_rest("basic-secret/sealcheck", {"k": "v"}, root_token)
+    backup["secret"] = openbao.get_current_gen_secret_name()
+    backup["path"] = openbao.backup_secret_yaml(backup["secret"])
+
+    get_logger().log_test_case_step("Deleting the generation secret and restarting the server pod")
+    server_pod = openbao.get_server_pod_name()
+    old_uid = openbao.get_pod_uid(server_pod)
+    openbao.kubectl_delete.delete_resource("secret", backup["secret"], NAMESPACE)
+    KubectlDeletePodsKeywords(ssh_connection).delete_pod(server_pod, namespace=NAMESPACE)
+
+    get_logger().log_test_case_step("Confirming the server stays sealed and serves no secrets")
+    validate_equals_with_retry(lambda: openbao.get_server_pod_health_code(server_pod), "503", "Restarted server without its unseal material must report sealed (HTTP 503)", timeout=300, polling_sleep_time=15)
+    validate_equals(openbao.has_pod_restarted(server_pod, old_uid), False, "Sealed server pod must not become Ready without its unseal material")
+    validate_not_equals(openbao.rest_status_code("basic-secret/sealcheck", root_token), "200", "A sealed server must not serve secrets")
+
+    get_logger().log_test_case_step("Confirming the manager reports it cannot load the generation secret")
+    validate_equals_with_retry(lambda: openbao.manager_log_contains("Failed to load generation secret"), True, "Manager must report it cannot load the missing generation secret", timeout=120, polling_sleep_time=10)
+
+    get_logger().log_test_case_step("Restoring the generation secret and restarting the server pod")
+    openbao.restore_secret_yaml(backup["path"])
+    validate_equals(openbao.is_secret_present(backup["secret"]), True, "Generation secret must be present again after restore")
+    sealed_uid = openbao.get_pod_uid(server_pod)
+    KubectlDeletePodsKeywords(ssh_connection).delete_pod(server_pod, namespace=NAMESPACE)
+
+    get_logger().log_test_case_step("Confirming the server unseals and the known secret is intact")
+    validate_equals_with_retry(lambda: openbao.has_pod_restarted(server_pod, sealed_uid), True, "Server pod must be recreated, unsealed and Ready after the generation secret is restored", timeout=300, polling_sleep_time=15)
+    validate_equals(openbao.get_server_pod_health_code(server_pod), "200", "Restored server must report unsealed (HTTP 200)")
+    validate_equals(openbao.rest_status_code("basic-secret/sealcheck", root_token), "200", "The secret stored before the fault must be readable after recovery")
+
+
+@mark.p3
+def test_openbao_apply_and_unseal_time_within_limit(request: FixtureRequest):
+    """Test that OpenBao applies and unseals within the configured time limits.
+
+    Measures the time from application-apply to the applied state, and from the
+    applied state to an unsealed server, and checks both against the configured
+    limits. The measured times are logged on every run.
+
+    Test Steps:
+        - upload the OpenBao application if it is not already present
+        - apply the application and measure the time until it is applied
+        - measure the time until the server is unsealed
+        - confirm both times are within the configured limits
+        - Teardown: clean up the OpenBao environment
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    security_config = ConfigurationManager.get_security_config()
+    openbao = OpenBaoKeywords(ssh_connection, security_config.get_ssh_user_home())
+    apply_limit = security_config.get_openbao_test_apply_kpi_seconds()
+    unseal_limit = security_config.get_openbao_test_unseal_kpi_seconds()
+
+    request.addfinalizer(lambda: cleanup_openbao_environment(ssh_connection))
+
+    get_logger().log_test_case_step("Uploading the OpenBao application if it is not already present")
+    app_list = SystemApplicationListKeywords(ssh_connection)
+    validate_equals(app_list.is_app_present("platform-integ-apps"), True, "platform-integ-apps must be present for OpenBao PVC")
+    app_apply = SystemApplicationApplyKeywords(ssh_connection)
+    validate_equals(app_apply.is_already_applied(APP_NAME), False, "OpenBao must not already be applied, so the full apply time is measured")
+    if not app_list.is_app_present(APP_NAME):
+        upload_input = SystemApplicationUploadInput()
+        upload_input.set_tar_file_path(LsKeywords(ssh_connection).get_first_matching_file(CHART_PATH))
+        upload_input.set_app_name(APP_NAME)
+        SystemApplicationUploadKeywords(ssh_connection).system_application_upload(upload_input)
+
+    get_logger().log_test_case_step("Applying the application and measuring the time until it is applied")
+    apply_start = time.time()
+    app_apply.system_application_apply(APP_NAME, timeout=apply_limit * 3)
+    apply_seconds = int(time.time() - apply_start)
+
+    get_logger().log_test_case_step("Measuring the time until the server is unsealed")
+    unseal_start = time.time()
+    validate_equals(openbao.wait_for_unseal(timeout=unseal_limit * 3), True, "OpenBao server must unseal after apply")
+    unseal_seconds = int(time.time() - unseal_start)
+    get_logger().log_info(f"OpenBao timing: apply={apply_seconds}s (limit {apply_limit}s), time-to-unsealed={unseal_seconds}s (limit {unseal_limit}s)")
+
+    get_logger().log_test_case_step("Confirming both times are within the configured limits")
+    validate_less_than_or_equal(apply_seconds, apply_limit, f"OpenBao application-apply must complete within {apply_limit}s")
+    validate_less_than_or_equal(unseal_seconds, unseal_limit, f"OpenBao server must unseal within {unseal_limit}s after apply")
+
+
+@mark.p2
+def test_openbao_apply_failure_raises_and_clears_alarm(request: FixtureRequest):
+    """Test that a failed OpenBao apply raises the application alarm and a good re-apply clears it.
+
+    An invalid manager chart override (a malformed cron schedule for the
+    certificate reload job) makes the manager helm release fail, so the
+    application goes to apply-failed and the platform raises the application
+    apply-failure alarm against the OpenBao application. Resetting the override
+    and re-applying brings the application back to applied and clears the alarm.
+
+    Test Steps:
+        - set up the OpenBao application (applied, unsealed, configured)
+        - confirm no OpenBao application apply-failure alarm is present
+        - set an invalid manager chart override and re-apply the application
+        - confirm the application is apply-failed and the apply-failure alarm is raised
+        - reset the override and re-apply the application
+        - confirm the application is applied, the server is unsealed and the alarm is cleared
+        - Teardown: reset the override and clean up the OpenBao environment
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    security_config = ConfigurationManager.get_security_config()
+    openbao = OpenBaoKeywords(ssh_connection, security_config.get_ssh_user_home())
+    manager_chart = "openbao-manager"
+    apply_failure_alarm = "750.002"
+    app_entity = f"k8s_application={APP_NAME}"
+
+    def cleanup():
+        get_logger().log_teardown_step("Resetting the manager chart override and cleaning up the OpenBao environment")
+        try:
+            SystemHelmOverrideKeywords(ssh_connection).delete_system_helm_override(APP_NAME, manager_chart, NAMESPACE)
+        finally:
+            cleanup_openbao_environment(ssh_connection)
+
+    request.addfinalizer(cleanup)
+    setup_openbao_environment(ssh_connection)
+    alarms = AlarmListKeywords(ssh_connection)
+    app_list = SystemApplicationListKeywords(ssh_connection)
+    app_apply = SystemApplicationApplyKeywords(ssh_connection)
+    helm = SystemHelmOverrideKeywords(ssh_connection)
+
+    get_logger().log_test_case_step("Confirming no OpenBao application apply-failure alarm is present")
+    validate_equals(alarms.is_alarm_present(apply_failure_alarm, app_entity), False, "No OpenBao apply-failure alarm must be present before the fault")
+
+    get_logger().log_test_case_step("Setting an invalid manager chart override and re-applying the application")
+    helm.update_helm_override_via_set("certReload.schedule=not-a-cron", APP_NAME, manager_chart, NAMESPACE)
+    app_apply.system_application_apply(APP_NAME, wait_for_applied=False)
+
+    get_logger().log_test_case_step("Confirming the application is apply-failed and the apply-failure alarm is raised")
+    app_list.validate_app_status(APP_NAME, "apply-failed", timeout=300, polling_sleep_time=10, failure_values=["applied"])
+    validate_equals_with_retry(lambda: alarms.is_alarm_present(apply_failure_alarm, app_entity), True, "Application apply-failure alarm must be raised against the OpenBao application", timeout=180, polling_sleep_time=15)
+
+    get_logger().log_test_case_step("Resetting the override and re-applying the application")
+    helm.delete_system_helm_override(APP_NAME, manager_chart, NAMESPACE)
+    app_apply.system_application_apply(APP_NAME)
+
+    get_logger().log_test_case_step("Confirming the application is applied, the server is unsealed and the alarm is cleared")
+    validate_equals(openbao.wait_for_unseal(timeout=300), True, "OpenBao server must be unsealed after the clean re-apply")
+    validate_equals_with_retry(lambda: alarms.is_alarm_present(apply_failure_alarm, app_entity), False, "Application apply-failure alarm must clear after a successful re-apply", timeout=180, polling_sleep_time=15)

@@ -78,6 +78,8 @@ class SecurityConfig:
         openbao_config = oidc_keycloak_config.get("openbao_test", {})
         self.openbao_test_secret_password = openbao_config.get("secret_password", "")
         self.openbao_test_secret_username = openbao_config.get("secret_username", "pvtest")
+        self.openbao_test_apply_kpi_seconds = openbao_config.get("apply_kpi_seconds", 180)
+        self.openbao_test_unseal_kpi_seconds = openbao_config.get("unseal_kpi_seconds", 120)
         kube_rootca_config = oidc_keycloak_config.get("kube_rootca_update", {})
         self.kube_rootca_cert_validity_years = kube_rootca_config.get("cert_validity_years", 5)
         self.kube_rootca_cert_subject = kube_rootca_config.get("cert_subject", "C=CA ST=ON L=Ottawa O=WindRiver OU=StarlingX CN=kubernetes")
@@ -955,6 +957,22 @@ class SecurityConfig:
             str: Username used for the OpenBao secret tests.
         """
         return self.openbao_test_secret_username
+
+    def get_openbao_test_apply_kpi_seconds(self) -> int:
+        """Getter for the OpenBao application-apply time limit.
+
+        Returns:
+            int: Maximum seconds allowed from application-apply to the applied state.
+        """
+        return self.openbao_test_apply_kpi_seconds
+
+    def get_openbao_test_unseal_kpi_seconds(self) -> int:
+        """Getter for the OpenBao time-to-unsealed limit.
+
+        Returns:
+            int: Maximum seconds allowed from the applied state to an unsealed server.
+        """
+        return self.openbao_test_unseal_kpi_seconds
 
     def get_kube_rootca_cert_validity_years(self) -> int:
         """Get kube rootca certificate validity in years.
