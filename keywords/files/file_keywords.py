@@ -14,6 +14,7 @@ from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals_with_retry, validate_less_than_or_equal
 from keywords.base_keyword import BaseKeyword
+from keywords.files.object.file_match_output import FileMatchOutput
 from keywords.files.object.head_files_output import HeadFilesOutput
 from keywords.linux.df.df_keywords import DfKeywords
 
@@ -977,6 +978,20 @@ class FileKeywords(BaseKeyword):
         output = self.ssh_connection.send_as_sudo(f"grep -E '{pattern}' {file_path} || true")
         raw = "\n".join(output) if isinstance(output, list) else str(output)
         return raw
+
+    def get_file_matches(self, file_path: str, pattern: str) -> FileMatchOutput:
+        """Get the lines of a root-owned file that match a pattern.
+
+        Runs: sudo grep -E '<pattern>' <file_path>
+
+        Args:
+            file_path (str): Absolute path of the file to search.
+            pattern (str): Extended regular expression to search for.
+
+        Returns:
+            FileMatchOutput: The parsed matching lines, empty when nothing matches.
+        """
+        return FileMatchOutput(self.grep_file_with_sudo(file_path, pattern))
 
     def read_file_as_base64(self, file_path: str) -> str:
         """Read a file and return its content as base64-encoded string.
