@@ -42,6 +42,17 @@ class DcManagerSubcloudUpdateKeywords(BaseKeyword):
 
         return dcmanager_subcloud_show_output
 
+    def dcmanager_subcloud_update_install_values(self, subcloud_name: str, install_values_file: str, bmc_password: str) -> None:
+        """Register install values for a subcloud using 'dcmanager subcloud update'.
+
+        Args:
+            subcloud_name (str): Name of the subcloud.
+            install_values_file (str): Path to the install values file on the system controller.
+            bmc_password (str): BMC password of the subcloud.
+        """
+        self.ssh_connection.send(source_openrc(f"dcmanager subcloud update {subcloud_name} --install-values {install_values_file} --bmc-password '{bmc_password}'"))
+        self.validate_success_return_code(self.ssh_connection)
+
     def dcmanager_subcloud_update_network(self, subcloud_name: str, network_attr: DcManagerSubcloudNetworkObject) -> None:
         """
         Updates the subcloud network configuration using 'dcmanager subcloud update' command.

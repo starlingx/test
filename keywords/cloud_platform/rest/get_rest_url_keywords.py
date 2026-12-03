@@ -65,6 +65,14 @@ class GetRestUrlKeywords(BaseKeyword):
         """
         return f"{self.base_url}:{self.rest_api_config.get_barbican_base()}"
 
+    def get_dc_url(self) -> str:
+        """Return the distributed cloud manager (dcmanager) url.
+
+        Returns:
+            str: The dcmanager API URL.
+        """
+        return f"{self.base_url}:{self.rest_api_config.get_dc_base()}"
+
     def get_software_update_url(self) -> str:
         """Return the software update (patching) url.
 
