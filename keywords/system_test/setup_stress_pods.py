@@ -25,6 +25,32 @@ from keywords.k8s.secret.kubectl_create_secret_keywords import KubectlCreateSecr
 # if it has the 'worker' subfunction, which includes AIO controllers).
 PODS_PER_WORKER = 30
 
+# Scale labs (more worker-capable nodes than this) use the fixed SCALE_LAB_REPLICAS plan instead of
+# PODS_PER_WORKER, because the hugepage and SR-IOV deployments cannot grow with the worker count.
+SCALE_LAB_WORKER_THRESHOLD = 40
+
+# Replicas per deployment on a scale lab, as run on a Standard system with 100 workers.
+# Totals: small 2400, mixed 2700, large 2700, stress 2400. Deployments not listed use an even split.
+SCALE_LAB_REPLICAS = {
+    "small": 1800,
+    "sriov-small": 600,
+    "huge-1g-mixed": 240,
+    "sriov-mixed": 240,
+    "besteffort-mixed": 740,
+    "burstable-stress-mixed": 740,
+    "guaranteed-fio-mixed": 740,
+    "huge-1g-large": 240,
+    "sriov-large": 240,
+    "besteffort-large": 740,
+    "burstable-stress-large": 740,
+    "guaranteed-fio-large": 740,
+    "huge-1g": 240,
+    "sriov-io-stressor": 240,
+    "besteffort": 640,
+    "burstable-random-stressor": 640,
+    "guaranteed-cpu-stressor": 640,
+}
+
 
 class SetupStressPods:
     """
@@ -51,12 +77,25 @@ class SetupStressPods:
         worker_count = len(SystemHostListKeywords(ssh_connection).get_workers())
         self.pods_per_worker = PODS_PER_WORKER
         self.scale_factor = PODS_PER_WORKER * worker_count
-        get_logger().log_info(f"Stress pod scale_factor = {PODS_PER_WORKER} pods/worker x {worker_count} worker-capable nodes = {self.scale_factor} total pods")
+        self.scale_lab = worker_count > SCALE_LAB_WORKER_THRESHOLD
+        if self.scale_lab:
+            get_logger().log_info(f"Scale lab ({worker_count} worker-capable nodes > {SCALE_LAB_WORKER_THRESHOLD}): deployments use the SCALE_LAB_REPLICAS plan")
+        else:
+            get_logger().log_info(f"Stress pod scale_factor = {PODS_PER_WORKER} pods/worker x {worker_count} worker-capable nodes = {self.scale_factor} total pods")
         self.services_path = "resources/cloud_platform/system_test/pod_scaling/services"
         self.deployments_path = "resources/cloud_platform/system_test/pod_scaling/deployments"
         # Naive UTC time at which the first image push finished; resource metric
         # windows start here so they exclude file upload, namespace cleanup and image push.
         self.measurement_start_utc: Optional[datetime] = None
+
+    def is_scale_lab(self) -> bool:
+        """
+        Check whether the system is a scale lab that uses the SCALE_LAB_REPLICAS plan.
+
+        Returns:
+            bool: True when the system has more than SCALE_LAB_WORKER_THRESHOLD worker-capable nodes.
+        """
+        return self.scale_lab
 
     def get_measurement_start_utc(self) -> Optional[datetime]:
         """
@@ -265,6 +304,9 @@ class SetupStressPods:
         """
         Scale all deployments in the specified namespace according to replicas.
 
+        On a scale lab, deployments listed in SCALE_LAB_REPLICAS are scaled to their plan value instead
+        of an even split of replicas. Scaling to 0 is not changed.
+
         Args:
             replicas (int): The desired number of replicas for each deployment
             namespace (str): The Kubernetes namespace containing the deployments
@@ -278,7 +320,10 @@ class SetupStressPods:
         deployments = deployments_obj.get_deployments()
         start_scale = time()
         for deployment in deployments:
-            pod_scaler.scale_deployment(deployment.get_name(), replicas=int(replicas / len(deployments)), namespace=namespace)
+            deployment_replicas = int(replicas / len(deployments))
+            if self.scale_lab and replicas > 0:
+                deployment_replicas = SCALE_LAB_REPLICAS.get(deployment.get_name(), deployment_replicas)
+            pod_scaler.scale_deployment(deployment.get_name(), replicas=deployment_replicas, namespace=namespace)
         assert pod_getter.wait_for_all_pods_status(expected_statuses=["Running", "Completed"])
         scale_time = time() - start_scale
 
