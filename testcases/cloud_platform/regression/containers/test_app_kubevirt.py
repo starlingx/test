@@ -1571,6 +1571,9 @@ def test_launch_debian11_vm_with_cdi_upload(request: FixtureRequest):
     get_logger().log_setup_step("Setting up kubevirt environment")
     setup_kubevirt_environment(ssh_connection)
 
+    get_logger().log_setup_step("Setting up registry secret for image pulls in default namespace")
+    setup_registry_secret(ssh_connection, request, namespace="default")
+
     get_logger().log_test_case_step("Copy VM yaml file to controller")
     FileKeywords(ssh_connection).create_directory(KUBEVIRT_VM_DIR)
     FileKeywords(ssh_connection).upload_file(
@@ -1678,6 +1681,9 @@ def test_launch_debian12_vm_with_cdi_upload(request: FixtureRequest):
     get_logger().log_setup_step("Setting up kubevirt environment")
     setup_kubevirt_environment(ssh_connection)
 
+    get_logger().log_setup_step("Setting up registry secret for image pulls in default namespace")
+    setup_registry_secret(ssh_connection, request, namespace="default")
+
     get_logger().log_test_case_step("Copy VM yaml file to controller")
     FileKeywords(ssh_connection).create_directory(KUBEVIRT_VM_DIR)
     FileKeywords(ssh_connection).upload_file(
@@ -1783,6 +1789,9 @@ def test_launch_ubuntu_lunar_vm_with_cdi_upload(request: FixtureRequest) -> None
 
     get_logger().log_setup_step("Setting up kubevirt environment")
     setup_kubevirt_environment(ssh_connection)
+
+    get_logger().log_setup_step("Setting up registry secret for image pulls in default namespace")
+    setup_registry_secret(ssh_connection, request, namespace="default")
 
     get_logger().log_test_case_step("Copy VM yaml file to controller")
     FileKeywords(ssh_connection).create_directory(KUBEVIRT_VM_DIR)
