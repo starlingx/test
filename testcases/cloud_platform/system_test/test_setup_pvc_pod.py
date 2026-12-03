@@ -27,6 +27,8 @@ from keywords.cloud_platform.helm.helm_release_keywords import HelmReleaseKeywor
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.storage.system_storage_backend_keywords import SystemStorageBackendKeywords
 from keywords.files.file_keywords import FileKeywords
+from keywords.k8s.namespace.kubectl_delete_namespace_keywords import KubectlDeleteNamespaceKeywords
+from keywords.k8s.namespace.kubectl_get_namespaces_keywords import KubectlGetNamespacesKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 from keywords.k8s.pvc.kubectl_get_pvc_keywords import KubectlGetPvcKeywords
 
@@ -38,6 +40,8 @@ LVM_CHART_FILENAME = "availability-test-pods-lvm-0.2.0.tgz"
 LVM_STORAGE_BACKEND = "lvm"
 RELEASE_NAME = "availability-test-pods"
 RELEASE_NAMESPACE = "test-pods"
+# The chart creates RELEASE_NAMESPACE itself, so the helm release record is kept in "default"
+HELM_RELEASE_NAMESPACE = "default"
 POD_NAME_PREFIXES = ["availability-test-service", "availability-test-service-with-pvc"]
 
 
@@ -73,7 +77,8 @@ def test_setup_pvc_pod() -> None:
         - Upload Helm chart to controller
 
     Test Steps:
-        1. Install availability-test-pods Helm chart
+        1. Install availability-test-pods Helm chart (a leftover test-pods
+           namespace not owned by the release is deleted first)
         2. Verify PVCs reach Bound status
         3. Verify pods reach Running status
 
@@ -93,9 +98,12 @@ def test_setup_pvc_pod() -> None:
     FileKeywords(ssh_connection).upload_file(local_chart_path, remote_chart_path, overwrite=True)
 
     get_logger().log_test_case_step("Install availability-test-pods Helm chart")
-    HelmReleaseKeywords(ssh_connection).helm_upgrade_install(
-        RELEASE_NAME, remote_chart_path, RELEASE_NAMESPACE, create_namespace=True
-    )
+    helm_release_keywords = HelmReleaseKeywords(ssh_connection)
+    namespace_exists = KubectlGetNamespacesKeywords(ssh_connection).get_namespaces().is_namespace(RELEASE_NAMESPACE)
+    if namespace_exists and not helm_release_keywords.is_release_present(RELEASE_NAME, HELM_RELEASE_NAMESPACE):
+        get_logger().log_info(f"Deleting leftover namespace {RELEASE_NAMESPACE} (not owned by the helm release)")
+        KubectlDeleteNamespaceKeywords(ssh_connection).delete_namespace(RELEASE_NAMESPACE)
+    helm_release_keywords.helm_upgrade_install(RELEASE_NAME, remote_chart_path, HELM_RELEASE_NAMESPACE)
 
     get_logger().log_test_case_step("Verify PVCs reach Bound status")
     KubectlGetPvcKeywords(ssh_connection).wait_for_pvcs_to_reach_status(
@@ -133,7 +141,7 @@ def test_teardown_pvc_pod() -> None:
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
     get_logger().log_test_case_step("Uninstall the availability-test-pods Helm release")
-    HelmReleaseKeywords(ssh_connection).helm_uninstall(RELEASE_NAME, RELEASE_NAMESPACE)
+    HelmReleaseKeywords(ssh_connection).helm_uninstall(RELEASE_NAME, HELM_RELEASE_NAMESPACE)
 
     get_logger().log_test_case_step("Verify pods are fully terminated")
     KubectlGetPodsKeywords(ssh_connection).wait_for_pods_to_be_deleted(namespace=RELEASE_NAMESPACE)
