@@ -56,7 +56,9 @@ class KpiExtractor:
         self.sm_customer_log = '/var/log/sm-customer.log'
         self.swact_start_pattern = "node-scn"
         self.swact_end_pattern = "service-group-scn\s+\|\s+controller-services\s+\|\s+go-active\s+\|\s+active"
-        self.uncontrolled_swact_start_pattern = "service-group-scn\s+\|\s+controller-services\s+\|\s+standby\s+\|\s+go-active"
+        self.sm_log = '/var/log/sm.log'
+        # Written by SM on the surviving controller when it declares the active controller failed
+        self.uncontrolled_swact_start_pattern = "Entering fail-pending state"
 
     def extract_lock_timing(self, host_name: str) -> float:
         """
@@ -385,17 +387,27 @@ class KpiExtractor:
 
     def extract_uncontrolled_swact_timing(self) -> float:
         """
-        Extract uncontrolled swact timing from sm-customer.log.
+        Extract uncontrolled swact timing from the logs of the new active controller.
+
+        The start is the last "Entering fail-pending state" line in sm.log at or before the end, written
+        when SM declares the active controller failed. The end is the last controller-services
+        go-active -> active line in sm-customer.log. Must be called with an SSH connection to the new
+        active controller.
 
         Returns:
-            Uncontrolled swact timing in seconds
+            float: Uncontrolled swact timing in seconds
 
         Raises:
             ValueError: If patterns not found or extraction fails
         """
-        start_pattern = self.uncontrolled_swact_start_pattern
-        end_pattern = self.swact_end_pattern
-        return self._extract_timing_from_sm_log(start_pattern, end_pattern)
+        end_timestamp = self._get_timestamp_from_sm_log(self.swact_end_pattern)
+        start_timestamp = self._get_timestamp_from_sm_log(self.uncontrolled_swact_start_pattern, log_file=self.sm_log, before_timestamp=end_timestamp)
+
+        time_diff = (end_timestamp - start_timestamp).total_seconds()
+        if time_diff < 0:
+            raise ValueError(f"Negative timing detected: {time_diff}s. End timestamp may be before start timestamp.")
+
+        return time_diff
 
     def _extract_timing_from_sm_log(self, start_pattern: str, end_pattern: str) -> float:
         """
@@ -420,27 +432,36 @@ class KpiExtractor:
 
         return time_diff
 
-    def _get_timestamp_from_sm_log(self, pattern: str) -> datetime.datetime:
+    def _get_timestamp_from_sm_log(self, pattern: str, log_file: Optional[str] = None, before_timestamp: Optional[datetime.datetime] = None) -> datetime.datetime:
         """
-        Get timestamp from sm-customer.log pattern.
+        Get the timestamp of the last line matching a pattern in an SM log.
 
         Args:
-            pattern: Pattern to search for in logs
+            pattern (str): Pattern to search for in logs
+            log_file (Optional[str]): Log file to search. Defaults to sm-customer.log.
+            before_timestamp (Optional[datetime.datetime]): If set, only lines at or before this time are considered
 
         Returns:
-            Parsed timestamp
+            datetime.datetime: Parsed timestamp
 
         Raises:
             ValueError: If pattern not found or timestamp parsing fails
         """
-        cmd = f"grep -a -E '{pattern}' {self.sm_customer_log} | tail -1"
+        log_file = log_file or self.sm_customer_log
+        cmd = f"grep -a -E '{pattern}' {log_file}"
+        if before_timestamp is None:
+            cmd = f"{cmd} | tail -1"
         output = self.ssh_connection.send(cmd)
 
-        if not output or not output[0].strip():
-            raise ValueError(f"Pattern not found in sm-customer.log: {pattern}")
+        timestamps = []
+        for line in output or []:
+            match = re.search(self.timestamp_pattern, line)
+            if match:
+                timestamp = datetime.datetime.strptime(match.group(), self.timestamp_format)
+                if before_timestamp is None or timestamp <= before_timestamp:
+                    timestamps.append(timestamp)
 
-        match = re.search(self.timestamp_pattern, output[0])
-        if not match:
-            raise ValueError(f"Timestamp not found in log output for pattern '{pattern}': {output[0]}")
+        if not timestamps:
+            raise ValueError(f"Pattern not found in {log_file}: {pattern}")
 
-        return datetime.datetime.strptime(match.group(), self.timestamp_format)
+        return timestamps[-1]
