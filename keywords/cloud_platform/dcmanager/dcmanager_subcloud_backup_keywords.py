@@ -1,6 +1,7 @@
 import time
 from typing import List, Optional
 
+from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.ssh.prompt_response import PromptResponse
 from framework.ssh.ssh_connection import SSHConnection
@@ -11,6 +12,8 @@ from keywords.cloud_platform.dcmanager.dcmanager_subcloud_list_keywords import D
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_manager_keywords import DcManagerSubcloudManagerKeywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_show_keywords import DcManagerSubcloudShowKeywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_state_watcher_keywords import BACKUP_IN_PROGRESS_STATES, RESTORE_IN_PROGRESS_STATES, DcManagerSubcloudStateWatcherKeywords
+from keywords.cloud_platform.dcmanager.dcmanager_subcloud_update_keywords import DcManagerSubcloudUpdateKeywords
+from keywords.cloud_platform.rest.dcmanager.get_subcloud_keywords import GetSubcloudKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.kpi.dc_kpi_recorder_keywords import DcKpiRecorderKeywords
 from keywords.cloud_platform.version_info.cloud_platform_version_manager import CloudPlatformVersionManager, CloudPlatformVersionManagerClass
@@ -494,6 +497,9 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
             registry = False
             release = False
 
+        if with_install:
+            self._ensure_install_values([subcloud] if subcloud else subcloud_list or [])
+
         if local_only:
             cmd += " --local-only"
         if subcloud:
@@ -602,6 +608,9 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
         Returns:
             tuple: (output_str, return_code_int).
         """
+        if with_install and subcloud:
+            self._ensure_install_values([subcloud])
+
         cmd = "dcmanager subcloud-backup restore"
         if sysadmin_password:
             cmd += f" --sysadmin-password {sysadmin_password}"
@@ -626,6 +635,38 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
         if isinstance(output, list):
             output = "\n".join(str(line).strip() for line in output)
         return output, rc
+
+    def _ensure_install_values(self, subcloud_names: List[str]) -> None:
+        """Register install values for subclouds that have none, before a restore with install.
+
+        dcmanager rejects a restore with install for a subcloud without install values,
+        before checking the other arguments.
+
+        Args:
+            subcloud_names (List[str]): Names of the subclouds to be restored.
+
+        Raises:
+            KeywordException: If a subcloud has no install values and its install values file or BMC password is not available.
+        """
+        deployment_assets_config = ConfigurationManager.get_deployment_assets_config()
+        for subcloud_name in subcloud_names:
+            if GetSubcloudKeywords().has_install_values(subcloud_name):
+                continue
+            install_file = None
+            if deployment_assets_config.has_subcloud_deployment_assets(subcloud_name):
+                install_file = deployment_assets_config.get_subcloud_deployment_assets(subcloud_name).get_install_file()
+            if not install_file:
+                raise KeywordException(f"Subcloud '{subcloud_name}' has no install values and no install values file is configured for it in the deployment assets.")
+            if not FileKeywords(self.ssh_connection).file_exists(install_file):
+                raise KeywordException(f"Subcloud '{subcloud_name}' has no install values and its install values file was not found on the system controller: {install_file}")
+            get_logger().log_info(f"Subcloud '{subcloud_name}' has no install values, registering them from {install_file}")
+            subcloud_config = ConfigurationManager.get_lab_config().get_subcloud(subcloud_name)
+            if not subcloud_config:
+                raise KeywordException(f"Subcloud '{subcloud_name}' is not in the lab config, cannot get its BMC password.")
+            bmc_password = subcloud_config.get_bm_password()
+            if not bmc_password:
+                raise KeywordException(f"Subcloud '{subcloud_name}' has no bm_password in the lab config, cannot register install values.")
+            DcManagerSubcloudUpdateKeywords(self.ssh_connection).dcmanager_subcloud_update_install_values(subcloud_name, install_file, bmc_password)
 
     def restore_subcloud_backup_prompt_check(self, subcloud: str) -> str:
         """Run restore without --sysadmin-password and capture the password prompt.
