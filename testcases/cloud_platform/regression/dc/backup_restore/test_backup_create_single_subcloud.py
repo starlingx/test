@@ -408,6 +408,69 @@ def test_backup_create_local_single_duplex_subcloud_n_minus_2_release(request):
     DcManagerSubcloudBackupKeywords(system_controller_ssh).create_local_backup(result.get_name())
 
 
+# --- Local Backup With Registry Images - Duplex ---
+
+
+@mark.p0
+@mark.lab_has_subcloud
+@mark.subcloud_lab_is_duplex
+def test_backup_create_local_single_duplex_subcloud_n_release_with_registry_images(request):
+    """Create a local backup with registry images for a duplex subcloud running N release.
+
+    Test Steps:
+        1. Select an online duplex subcloud running N release
+        2. Create a local backup including registry images and verify it completes
+        3. Validate the backup contains the registry images archive
+    """
+    system_controller_ssh, result = SubcloudPickerKeywords.pick_with_fallback(
+        availability=DcManagerSubcloudListAvailabilityEnum.ONLINE,
+        load="N",
+        lab_type=LabTypeEnum.DUPLEX,
+    )
+    DcManagerSubcloudBackupKeywords(system_controller_ssh).create_local_backup(result.get_name(), registry=True)
+    validate_registry_backup_created(result.get_name(), result.get_software_version())
+
+
+@mark.p2
+@mark.lab_has_subcloud
+@mark.subcloud_lab_is_duplex
+def test_backup_create_local_single_duplex_subcloud_n_minus_1_release_with_registry_images(request):
+    """Create a local backup with registry images for a duplex subcloud running N-1 release.
+
+    Test Steps:
+        1. Select an online duplex subcloud running N-1 release
+        2. Create a local backup including registry images and verify it completes
+        3. Validate the backup contains the registry images archive
+    """
+    system_controller_ssh, result = SubcloudPickerKeywords.pick_with_fallback(
+        availability=DcManagerSubcloudListAvailabilityEnum.ONLINE,
+        load="N-1",
+        lab_type=LabTypeEnum.DUPLEX,
+    )
+    DcManagerSubcloudBackupKeywords(system_controller_ssh).create_local_backup(result.get_name(), registry=True)
+    validate_registry_backup_created(result.get_name(), result.get_software_version())
+
+
+@mark.p2
+@mark.lab_has_subcloud
+@mark.subcloud_lab_is_duplex
+def test_backup_create_local_single_duplex_subcloud_n_minus_2_release_with_registry_images(request):
+    """Create a local backup with registry images for a duplex subcloud running N-2 release.
+
+    Test Steps:
+        1. Select an online duplex subcloud running N-2 release
+        2. Create a local backup including registry images and verify it completes
+        3. Validate the backup contains the registry images archive
+    """
+    system_controller_ssh, result = SubcloudPickerKeywords.pick_with_fallback(
+        availability=DcManagerSubcloudListAvailabilityEnum.ONLINE,
+        load="N-2",
+        lab_type=LabTypeEnum.DUPLEX,
+    )
+    DcManagerSubcloudBackupKeywords(system_controller_ssh).create_local_backup(result.get_name(), registry=True)
+    validate_registry_backup_created(result.get_name(), result.get_software_version())
+
+
 # --- Local Backup - Standard ---
 
 
