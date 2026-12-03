@@ -1,8 +1,9 @@
 from typing import List
 
+from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import validate_list_contains_with_retry
+from framework.validation.validation import validate_equals_with_retry, validate_list_contains_with_retry
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.command_wrappers import source_openrc
 from keywords.cloud_platform.system.host.objects.system_host_object import SystemHostObject
@@ -76,6 +77,36 @@ class SystemHostListKeywords(BaseKeyword):
 
         """
         return self.get_active_controller().get_host_name() == host
+
+    def wait_for_active_controller(self, timeout: int = 900, polling_sleep_time: int = 30) -> None:
+        """Wait until the platform API answers on this connection and reports an active controller.
+
+        Right after a swact or a failover, the floating IP can land on a controller whose
+        platform services are not up yet. 'system host-list' then fails with a Keystone
+        connection error or "credentials can only be loaded from the active controller".
+        This polls until host-list succeeds and one controller is reported as active.
+
+        Args:
+            timeout (int): Maximum time to wait, in seconds.
+            polling_sleep_time (int): Seconds between polls.
+        """
+
+        def is_active_controller_reported() -> bool:
+            try:
+                active_controller = self.get_active_controller()
+            except (AssertionError, KeywordException) as error:
+                get_logger().log_info(f"Active controller not reachable yet: {error}")
+                return False
+            get_logger().log_info(f"Active controller is {active_controller.get_host_name()}")
+            return True
+
+        validate_equals_with_retry(
+            function_to_execute=is_active_controller_reported,
+            expected_value=True,
+            validation_description="Platform API reports an active controller",
+            timeout=timeout,
+            polling_sleep_time=polling_sleep_time,
+        )
 
     def get_controllers(self) -> [SystemHostObject]:
         """
