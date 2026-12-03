@@ -22,6 +22,7 @@ from keywords.cloud_platform.system.addrpool.system_addrpool_list_keywords impor
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_route_keywords import SystemHostRouteKeywords
 from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
+from keywords.cloud_platform.version_info.cloud_platform_version_manager import CloudPlatformVersionManagerClass
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 
 
@@ -278,7 +279,7 @@ def test_rehome_single_duplex_subcloud_n_minus_1_release():
     oam_floating_address_before_rehome = sys_addrpool_output.get_system_controller_oam_floating_address_from_subcloud()
 
     get_logger().log_info(f"Rehoming subcloud {subcloud_name} from origin to destination")
-    perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values)
+    perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values, release=str(CloudPlatformVersionManagerClass().get_last_major_release()))
 
     get_logger().log_info(f"Validating subcloud {subcloud_name} is healthy after rehome")
     verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
@@ -338,7 +339,7 @@ def test_rehome_single_simplex_subcloud_n_minus_1_release():
     HealthKeywords(subcloud_ssh).validate_healty_cluster()
 
     get_logger().log_info(f"Rehoming subcloud {subcloud_name} to destination system controller")
-    perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values)
+    perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values, release=str(CloudPlatformVersionManagerClass().get_last_major_release()))
 
     get_logger().log_info("Validating subcloud health and counting pods after rehoming")
     verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
@@ -400,7 +401,7 @@ def test_rehome_single_duplex_subcloud_n_minus_2_release():
     oam_floating_address_before_rehome = sys_addrpool_output.get_system_controller_oam_floating_address_from_subcloud()
 
     get_logger().log_info(f"Rehoming subcloud {subcloud_name} from origin to destination")
-    perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values)
+    perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values, release=str(CloudPlatformVersionManagerClass().get_second_last_major_release()))
 
     get_logger().log_info(f"Validating subcloud {subcloud_name} is healthy after rehome")
     verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
@@ -464,7 +465,7 @@ def test_rehome_single_simplex_subcloud_n_minus_2_release():
     HealthKeywords(subcloud_ssh).validate_healty_cluster()
 
     get_logger().log_info(f"Rehoming subcloud {subcloud_name} to destination system controller")
-    perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values)
+    perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values, release=str(CloudPlatformVersionManagerClass().get_second_last_major_release()))
 
     get_logger().log_info("Validating subcloud health and counting pods after rehoming")
     verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
