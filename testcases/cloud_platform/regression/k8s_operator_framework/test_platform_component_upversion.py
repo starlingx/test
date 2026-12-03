@@ -28,13 +28,13 @@ HELM_APP_FILE = "hello-kitty-min-k8s-version.tgz"
 
 
 @mark.p3
-@mark.lab_has_ceph
 def test_kubectl_delete_helm_release(request: FixtureRequest):
     """
     Verify that if helm release is deleted the helm release does not come back
     """
-    namespace = "kube-system"
-    helm_release_name = "rbd-provisioner"
+    app_name = "cert-manager"
+    namespace = "cert-manager"
+    helm_release_name = "cert-manager"
 
     # Step 1: Get helm release to delete
     get_logger().log_test_case_step("Get helm release to delete")
@@ -48,8 +48,8 @@ def test_kubectl_delete_helm_release(request: FixtureRequest):
 
     def teardown():
         # Step 4: Clean up the test environment by deleting the created resources (teardown).
-        get_logger().log_test_case_step(f"Reapplying platform-integ-apps to reinstall {helm_release_name}.")
-        SystemApplicationApplyKeywords(ssh_connection).system_application_apply("platform-integ-apps")
+        get_logger().log_test_case_step(f"Reapplying {app_name} to reinstall {helm_release_name}.")
+        SystemApplicationApplyKeywords(ssh_connection).system_application_apply(app_name)
 
     request.addfinalizer(teardown)
 
@@ -217,38 +217,38 @@ def test_delete_helm_and_source_pods(request: FixtureRequest):
 
 
 @mark.p3
-@mark.lab_has_ceph
-def test_delete_helm_stx_rbd_provisioner_release():
+def test_delete_helm_cert_manager_release():
     """
     Verify that a helm release comes back after manually deleting it via helm uninstall.
 
     Test Steps:
-        - Verify platform-integ-apps is applied
-        - Run helm ls -A and verify stx-rbd-provisioner appears
-        - Uninstall stx-rbd-provisioner via helm uninstall
-        - Verify stx-rbd-provisioner is recreated automatically
+        - Verify cert-manager is applied
+        - Run helm ls -A and verify cm-cert-manager appears
+        - Uninstall cm-cert-manager via helm uninstall
+        - Verify cm-cert-manager is recreated automatically
     """
-    stx_provisioner = "stx-rbd-provisioner"
-    namespace = "kube-system"
+    app_name = "cert-manager"
+    helm_release = "cm-cert-manager"
+    namespace = "cert-manager"
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
-    # Step 1: Verify platform-integ-apps is applied
-    get_logger().log_test_case_step("Verify platform-integ-apps is applied")
-    app_show = SystemApplicationShowKeywords(ssh_connection).get_system_application_show("platform-integ-apps")
+    # Step 1: Verify cert-manager is applied
+    get_logger().log_test_case_step(f"Verify {app_name} is applied")
+    app_show = SystemApplicationShowKeywords(ssh_connection).get_system_application_show(app_name)
     app_status = app_show.get_system_application_object().get_status()
-    get_logger().log_info(f"platform-integ-apps status is {app_status}")
-    validate_equals(app_status, "applied", "platform-integ-apps is applied")
+    get_logger().log_info(f"{app_name} status is {app_status}")
+    validate_equals(app_status, "applied", f"{app_name} is applied")
 
-    # Step 2: Verify stx-rbd-provisioner exists
-    get_logger().log_test_case_step(f"Verify {stx_provisioner} helm release exists")
+    # Step 2: Verify the helm release exists
+    get_logger().log_test_case_step(f"Verify {helm_release} helm release exists")
     helm_keywords = HelmReleaseKeywords(ssh_connection)
-    helm_keywords.wait_for_release_present(stx_provisioner, namespace=namespace)
+    helm_keywords.wait_for_release_present(helm_release, namespace=namespace)
 
-    # Step 3: Uninstall stx-rbd-provisioner
-    get_logger().log_test_case_step(f"Uninstall {stx_provisioner}")
-    helm_keywords.helm_uninstall(stx_provisioner, namespace=namespace)
+    # Step 3: Uninstall the helm release
+    get_logger().log_test_case_step(f"Uninstall {helm_release}")
+    helm_keywords.helm_uninstall(helm_release, namespace=namespace)
 
-    # Step 4: Verify stx-rbd-provisioner is recreated
-    get_logger().log_test_case_step(f"Verify {stx_provisioner} is recreated automatically")
-    helm_keywords.wait_for_release_present(stx_provisioner, namespace=namespace)
+    # Step 4: Verify the helm release is recreated
+    get_logger().log_test_case_step(f"Verify {helm_release} is recreated automatically")
+    helm_keywords.wait_for_release_present(helm_release, namespace=namespace)
