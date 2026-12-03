@@ -223,7 +223,9 @@
         // OpenBao test configuration
         "openbao_test": {
             "secret_password": "openbao_test_password",
-            "secret_username": "pvtest"
+            "secret_username": "pvtest",
+            "apply_kpi_seconds": 180,
+            "unseal_kpi_seconds": 120
         },
 
         // Kube rootca update test configuration

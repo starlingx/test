@@ -416,18 +416,19 @@ class AlarmListKeywords(BaseKeyword):
         """
         self._check_interval_in_seconds = check_interval_in_seconds
 
-    def is_alarm_present(self, alarm_id: str) -> bool:
+    def is_alarm_present(self, alarm_id: str, entity_id: str = None) -> bool:
         """
         Checks if a specific alarm is present in the alarm list.
 
         Args:
             alarm_id (str): The alarm ID to check for (e.g., '250.001').
+            entity_id (str): Optional entity instance ID the alarm must be raised against
+                (e.g., 'k8s_application=openbao'). If None, any entity matches.
 
         Returns:
             bool: True if the alarm is present, False otherwise.
         """
-        alarm_ids = [alarm.get_alarm_id() for alarm in self.alarm_list()]
-        return alarm_id in alarm_ids
+        return any(alarm.get_alarm_id() == alarm_id and (entity_id is None or alarm.get_entity_id() == entity_id) for alarm in self.alarm_list())
 
     def get_ssh_connection(self) -> SSHConnection:
         """
