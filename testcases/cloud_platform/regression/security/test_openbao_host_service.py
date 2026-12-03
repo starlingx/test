@@ -12,9 +12,10 @@ the controller directly, independent of the containerized application:
 from pytest import FixtureRequest, mark
 
 from framework.logging.automation_logger import get_logger
-from framework.validation.validation import validate_equals, validate_not_equals, validate_str_contains
+from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_not_equals, validate_str_contains
 from keywords.bmc.ipmitool.chassis.power.ipmitool_chassis_power_keywords import IPMIToolChassisPowerKeywords
 from keywords.cloud_platform.fault_management.alarms.alarm_list_keywords import AlarmListKeywords
+from keywords.cloud_platform.security.platform_certificate_rotation_keywords import PlatformCertificateRotationKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_lock_keywords import SystemHostLockKeywords
@@ -406,3 +407,163 @@ def test_host_openbao_bootstrap_init_unsealed():
 
     get_logger().log_test_case_step("Confirming no stuck config alarm remains")
     validate_equals(AlarmListKeywords(ssh_connection).is_alarm_present("250.001"), False, "No stuck 250.001 config-out-of-date alarm may remain after bootstrap")
+
+
+@mark.p2
+def test_platform_ca_rotation_reissues_leaf_certificates(request: FixtureRequest):
+    """Test that rotating system-local-ca re-issues every platform leaf under the new CA.
+
+    Rotates ``system-local-ca`` to a newly generated CA with the
+    update_platform_certificates playbook. On a system controller the playbook
+    also targets every online subcloud. On every targeted system the CA serial
+    changes, and every platform leaf present (openldap, registry.local, REST
+    API/GUI, host OpenBao and each host's IPSec certificate) gets a new serial
+    that verifies against the new CA. Teardown rotates back to the CA in the
+    bootstrap overrides file on the same targets.
+
+    Test Steps:
+        - confirm the bootstrap overrides hold the installed CA, so teardown can restore it
+        - take a certificate snapshot of every targeted system
+        - generate a new root and intermediate CA
+        - rotate system-local-ca with the playbook on every targeted system
+        - confirm every targeted system is on the new CA
+        - confirm every leaf has a new serial and is signed by the new CA
+        - Teardown: rotate back to the bootstrap CA and confirm it is installed
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    rotation = PlatformCertificateRotationKeywords(ssh_connection)
+    target_list = rotation.get_rotation_target_list()
+
+    get_logger().log_test_case_step("Confirming the bootstrap overrides hold the installed CA, so teardown can restore it")
+    bootstrap_ca = rotation.get_bootstrap_ca_overrides()
+    original_ca_serial = rotation.get_secret_cert_serial(rotation.SYSTEM_LOCAL_CA_SECRET, rotation.CERT_MANAGER_NAMESPACE)
+    validate_equals(rotation.get_base64_cert_serial(bootstrap_ca.get_local_ca_cert_b64()), original_ca_serial, "Bootstrap overrides must hold the installed system-local-ca, so teardown can restore it")
+    validate_equals(rotation.is_base64_key_matching_cert(bootstrap_ca.get_local_ca_key_b64(), bootstrap_ca.get_local_ca_cert_b64()), True, "Bootstrap CA key must match its certificate")
+
+    def teardown():
+        get_logger().log_teardown_step(f"Rotating back to the bootstrap CA on target_list={target_list}")
+        restore = PlatformCertificateRotationKeywords(LabConnectionKeywords().get_active_controller_ssh())
+        restore.rotate_system_local_ca(bootstrap_ca.get_root_ca_cert_b64(), bootstrap_ca.get_local_ca_cert_b64(), bootstrap_ca.get_local_ca_key_b64(), target_list=target_list)
+        restored_ca_serials = {snapshot.get_ca_serial() for snapshot in restore.get_platform_certificate_snapshots()}
+        validate_equals(restored_ca_serials, {original_ca_serial}, "Every targeted system must be back on the bootstrap system-local-ca")
+
+    request.addfinalizer(teardown)
+
+    get_logger().log_test_case_step(f"Taking a certificate snapshot of every targeted system ({target_list})")
+    before = rotation.get_platform_certificate_snapshots()
+
+    get_logger().log_test_case_step("Generating a new root and intermediate CA")
+    new_ca = rotation.generate_root_and_intermediate_ca(common_name_prefix="ca-rotation-test")
+    request.addfinalizer(lambda: PlatformCertificateRotationKeywords(LabConnectionKeywords().get_active_controller_ssh()).remove_generated_ca(new_ca))
+
+    get_logger().log_test_case_step(f"Rotating system-local-ca with the playbook on target_list={target_list}")
+    rotation.rotate_system_local_ca(new_ca.get_root_ca_cert_b64(), new_ca.get_local_ca_cert_b64(), new_ca.get_local_ca_key_b64(), target_list=target_list)
+    after = rotation.get_platform_certificate_snapshots()
+
+    get_logger().log_test_case_step("Confirming every targeted system is on the new CA")
+    new_ca_serial = rotation.get_base64_cert_serial(new_ca.get_local_ca_cert_b64())
+    validate_equals({snapshot.get_ca_serial() for snapshot in after}, {new_ca_serial}, "Every targeted system must be on the new system-local-ca")
+
+    get_logger().log_test_case_step("Confirming every leaf has a new serial and is signed by the new CA")
+    unchanged = [f"{old.get_system_name()}/{leaf}" for old, new in zip(before, after) for leaf in old.get_unchanged_leaves(new)]
+    validate_equals(unchanged, [], "Every platform leaf certificate must be re-issued by the rotation")
+    not_signed = [f"{snapshot.get_system_name()}/{leaf}" for snapshot in after for leaf in rotation.get_leaves_not_signed_by_ca(snapshot, new_ca.get_local_ca_common_name())]
+    validate_equals(not_signed, [], "Every platform leaf certificate must be issued by and verify against the new system-local-ca")
+
+
+@mark.p2
+def test_host_openbao_reloads_rotated_certificate_on_active_controller(request: FixtureRequest):
+    """Test that host OpenBao on the active controller reloads its certificate after a CA rotation.
+
+    Rotates ``system-local-ca`` to a newly generated CA. Host OpenBao on the
+    active controller serves the re-issued certificate after a reload, not a
+    restart, and stays unsealed. Runs on any lab, including AIO-SX. Teardown
+    rotates back to the CA in the bootstrap overrides file.
+
+    Test Steps:
+        - confirm the bootstrap overrides hold the installed CA, so teardown can restore it
+        - record the host OpenBao service instance on the active controller
+        - generate a new CA and rotate system-local-ca with the playbook
+        - confirm host OpenBao serves the re-issued certificate
+        - confirm the service was reloaded, not restarted, and is unsealed
+        - Teardown: rotate back to the bootstrap CA
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    rotation = PlatformCertificateRotationKeywords(ssh_connection)
+    target_list = rotation.get_rotation_target_list()
+    host_openbao = OpenBaoKeywords(ssh_connection)
+
+    get_logger().log_test_case_step("Confirming the bootstrap overrides hold the installed CA, so teardown can restore it")
+    bootstrap_ca = rotation.get_bootstrap_ca_overrides()
+    validate_equals(rotation.get_base64_cert_serial(bootstrap_ca.get_local_ca_cert_b64()), rotation.get_secret_cert_serial(rotation.SYSTEM_LOCAL_CA_SECRET, rotation.CERT_MANAGER_NAMESPACE), "Bootstrap overrides must hold the installed system-local-ca, so teardown can restore it")
+    request.addfinalizer(lambda: PlatformCertificateRotationKeywords(LabConnectionKeywords().get_active_controller_ssh()).rotate_system_local_ca(bootstrap_ca.get_root_ca_cert_b64(), bootstrap_ca.get_local_ca_cert_b64(), bootstrap_ca.get_local_ca_key_b64(), target_list=target_list))
+
+    get_logger().log_test_case_step("Recording the host OpenBao service instance on the active controller")
+    old_instance = host_openbao.get_host_service_instance()
+
+    get_logger().log_test_case_step("Generating a new CA and rotating system-local-ca with the playbook")
+    new_ca = rotation.generate_root_and_intermediate_ca(common_name_prefix="ca-rotation-test")
+    request.addfinalizer(lambda: PlatformCertificateRotationKeywords(LabConnectionKeywords().get_active_controller_ssh()).remove_generated_ca(new_ca))
+    rotation.rotate_system_local_ca(new_ca.get_root_ca_cert_b64(), new_ca.get_local_ca_cert_b64(), new_ca.get_local_ca_key_b64(), target_list=target_list)
+
+    get_logger().log_test_case_step("Confirming host OpenBao serves the re-issued certificate")
+    new_serial = rotation.get_secret_cert_serial("system-openbao-local-certificate", "deployment")
+    validate_equals_with_retry(host_openbao.get_host_served_cert_serial, new_serial, "Host OpenBao on the active controller must serve the re-issued certificate", timeout=300, polling_sleep_time=15)
+
+    get_logger().log_test_case_step("Confirming the service was reloaded, not restarted, and is unsealed")
+    validate_equals(host_openbao.get_host_service_instance(), old_instance, "Host OpenBao on the active controller must be reloaded, not restarted")
+    validate_equals(host_openbao.is_host_unsealed(), True, "Host OpenBao on the active controller must stay unsealed")
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_host_openbao_reloads_rotated_certificate_on_standby_controller(request: FixtureRequest):
+    """Test that host OpenBao on the standby controller reloads its certificate after a CA rotation.
+
+    Rotates ``system-local-ca`` to a newly generated CA. Host OpenBao on the
+    standby controller serves the re-issued certificate after a reload, not a
+    restart, and stays unsealed. Teardown rotates back to the CA in the bootstrap
+    overrides file.
+
+    Test Steps:
+        - confirm the bootstrap overrides hold the installed CA, so teardown can restore it
+        - record the host OpenBao service instance on the standby controller
+        - generate a new CA and rotate system-local-ca with the playbook
+        - confirm host OpenBao on the standby serves the re-issued certificate
+        - confirm the service was reloaded, not restarted, and is unsealed
+        - Teardown: rotate back to the bootstrap CA
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    rotation = PlatformCertificateRotationKeywords(ssh_connection)
+    target_list = rotation.get_rotation_target_list()
+    standby_openbao = OpenBaoKeywords(LabConnectionKeywords().get_standby_controller_ssh())
+
+    get_logger().log_test_case_step("Confirming the bootstrap overrides hold the installed CA, so teardown can restore it")
+    bootstrap_ca = rotation.get_bootstrap_ca_overrides()
+    validate_equals(rotation.get_base64_cert_serial(bootstrap_ca.get_local_ca_cert_b64()), rotation.get_secret_cert_serial(rotation.SYSTEM_LOCAL_CA_SECRET, rotation.CERT_MANAGER_NAMESPACE), "Bootstrap overrides must hold the installed system-local-ca, so teardown can restore it")
+    request.addfinalizer(lambda: PlatformCertificateRotationKeywords(LabConnectionKeywords().get_active_controller_ssh()).rotate_system_local_ca(bootstrap_ca.get_root_ca_cert_b64(), bootstrap_ca.get_local_ca_cert_b64(), bootstrap_ca.get_local_ca_key_b64(), target_list=target_list))
+
+    get_logger().log_test_case_step("Recording the host OpenBao service instance on the standby controller")
+    old_instance = standby_openbao.get_host_service_instance()
+
+    get_logger().log_test_case_step("Generating a new CA and rotating system-local-ca with the playbook")
+    new_ca = rotation.generate_root_and_intermediate_ca(common_name_prefix="ca-rotation-test")
+    request.addfinalizer(lambda: PlatformCertificateRotationKeywords(LabConnectionKeywords().get_active_controller_ssh()).remove_generated_ca(new_ca))
+    rotation.rotate_system_local_ca(new_ca.get_root_ca_cert_b64(), new_ca.get_local_ca_cert_b64(), new_ca.get_local_ca_key_b64(), target_list=target_list)
+
+    get_logger().log_test_case_step("Confirming host OpenBao on the standby serves the re-issued certificate")
+    new_serial = rotation.get_secret_cert_serial("system-openbao-local-certificate", "deployment")
+    validate_equals_with_retry(standby_openbao.get_host_served_cert_serial, new_serial, "Host OpenBao on the standby controller must serve the re-issued certificate", timeout=300, polling_sleep_time=15)
+
+    get_logger().log_test_case_step("Confirming the service was reloaded, not restarted, and is unsealed")
+    validate_equals(standby_openbao.get_host_service_instance(), old_instance, "Host OpenBao on the standby controller must be reloaded, not restarted")
+    validate_equals(standby_openbao.is_host_unsealed(), True, "Host OpenBao on the standby controller must stay unsealed")

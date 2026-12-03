@@ -281,6 +281,59 @@ class IPSecKeywords(BaseKeyword):
         local_ca_cert = self.get_certificate_info_subject_issuer("/etc/swanctl/x509ca/system-local-ca-1.crt").get_certificate()
         return leaf_cert.matches_issuer(local_ca_cert.get_subject())
 
+    def is_ipsec_certificate_present(self, hostname: str) -> bool:
+        """Check whether a host has an IPSec leaf certificate.
+
+        Run this on a connection to that host; each host keeps only its own
+        IPSec certificate.
+
+        Args:
+            hostname (str): Host whose IPSec certificate is looked for.
+
+        Returns:
+            bool: True if the certificate file exists.
+        """
+        return self.file_keywords.validate_file_exists_with_sudo(self.get_ipsec_certificate_path(hostname))
+
+    def is_ipsec_leaf_trusted(self, hostname: str) -> bool:
+        """Check that a host's IPSec leaf verifies against that host's IPSec CA store.
+
+        Concatenates the CA certificates in the host's ``x509ca`` directory into a
+        bundle and verifies the leaf with ``-CAfile``. That directory has no
+        OpenSSL hash links, so ``-CApath`` would only succeed through the
+        platform trust store. The result is independent of chain depth and of
+        any sudo prompt in the output.
+
+        Args:
+            hostname (str): Host whose IPSec leaf certificate is checked.
+
+        Returns:
+            bool: True if openssl reports the leaf as OK.
+        """
+        leaf = self.get_ipsec_certificate_path(hostname)
+        bundle = "/tmp/_ipsec_ca_bundle.pem"
+        output = self.ssh_connection.send_as_sudo(f"sh -c 'cat /etc/swanctl/x509ca/*.crt > {bundle}; openssl verify -CAfile {bundle} {leaf} 2>&1; rm -f {bundle}'")
+        lines = output if isinstance(output, list) else [output]
+        return any(line.strip().endswith(f"{leaf}: OK") for line in lines)
+
+    def get_ipsec_leaf_issuer_cn(self, hostname: str) -> str:
+        """Get the issuer common name of a host's IPSec leaf certificate.
+
+        Args:
+            hostname (str): Host whose IPSec leaf certificate is checked.
+
+        Returns:
+            str: The issuer CN, or "" if it could not be read.
+        """
+        output = self.ssh_connection.send_as_sudo(f"openssl x509 -in {self.get_ipsec_certificate_path(hostname)} -noout -issuer -nameopt RFC2253")
+        lines = output if isinstance(output, list) else [output]
+        for line in lines:
+            if "issuer=" in line:
+                for part in line.split("issuer=", 1)[1].strip().split(","):
+                    if part.startswith("CN="):
+                        return part[3:].strip()
+        return ""
+
     def get_certificate_info_cert_md5(self, cert_path: str) -> IPSecCertificateOutput:
         """Get the MD5 of the certificate's public key.
 
