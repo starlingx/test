@@ -18,6 +18,7 @@ from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
 from keywords.k8s.namespace.kubectl_create_namespace_keywords import KubectlCreateNamespacesKeywords
 from keywords.k8s.pods.kubectl_exec_in_pods_keywords import KubectlExecInPodsKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
+from keywords.k8s.pods.kubectl_logs_keywords import KubectlLogsKeywords
 from keywords.k8s.pvc.kubectl_get_pvc_keywords import KubectlGetPvcKeywords
 from keywords.k8s.secret.kubectl_create_secret_keywords import KubectlCreateSecretsKeywords
 from keywords.k8s.secret.kubectl_get_secret_keywords import KubectlGetSecretsKeywords
@@ -1222,6 +1223,73 @@ class OpenBaoKeywords(BaseKeyword):
         if not match:
             raise KeywordException(f"Network probe from {server_pod} did not run: {text.strip()}")
         return int(match.group(1))
+
+    def get_server_replica_counts(self) -> tuple[int, int]:
+        """Get the desired and ready replica counts of the OpenBao server StatefulSet.
+
+        Returns:
+            tuple[int, int]: The desired replicas and the ready replicas.
+        """
+        fields = self.kubectl_resource.get_resource_field("statefulset", "stx-openbao", "{.spec.replicas} {.status.readyReplicas}", self.NAMESPACE).split()
+        desired = int(fields[0]) if fields and fields[0].isdigit() else 0
+        ready = int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else 0
+        return desired, ready
+
+    def get_active_server_pod_name(self) -> str:
+        """Get the server pod that OpenBao labels as active.
+
+        Safe to poll during a failover: if no pod is labelled active, an empty
+        string is returned instead of raising.
+
+        Returns:
+            str: The name of the pod labelled ``openbao-active=true``, or "" if none is.
+        """
+        cmd = f"kubectl get pods -n {self.NAMESPACE} -l openbao-active=true -o jsonpath='{{.items[*].metadata.name}}'"
+        names = "".join(self.ssh_connection.send(self.k8s.k8s_config.export(cmd))).split()
+        return names[0] if len(names) == 1 else ""
+
+    def get_raft_peers(self, pod_name: str, token: str) -> dict[str, str]:
+        """Get the raft peers and their state, as seen from one server pod.
+
+        Args:
+            pod_name (str): Server pod to run ``bao operator raft list-peers`` in.
+            token (str): OpenBao token to authenticate with.
+
+        Returns:
+            dict[str, str]: Pod name to raft state ("leader" or "follower") for every voter.
+        """
+        output = self.kubectl_exec.run_pod_exec_cmd(pod_name, f"{self._pod_bao_env(token)} bao operator raft list-peers", options=f"-n {self.NAMESPACE}")
+        peers = {}
+        for line in output if isinstance(output, list) else str(output).splitlines():
+            fields = line.split()
+            if len(fields) == 4 and fields[3] == "true" and fields[2] in ("leader", "follower"):
+                peers[fields[1].split(".", 1)[0]] = fields[2]
+        return peers
+
+    def get_vote_rejection_count(self, pod_name: str) -> int:
+        """Count the raft vote requests a server pod has rejected.
+
+        A rejected vote request means a peer tried to start an election. After a
+        clean failover the recovered pod rejoins as a follower without one.
+
+        Args:
+            pod_name (str): Server pod whose log is read.
+
+        Returns:
+            int: The number of "rejecting vote request" lines in the pod log.
+        """
+        return KubectlLogsKeywords(self.ssh_connection).get_logs(pod_name, self.NAMESPACE).count("rejecting vote request")
+
+    def get_total_vote_rejection_count(self) -> int:
+        """Count the raft vote requests rejected by all running server pods.
+
+        If a pod starts an election, its peers are the ones that log the
+        rejected vote, so every server pod is checked.
+
+        Returns:
+            int: The total number of "rejecting vote request" lines across all server pod logs.
+        """
+        return sum(self.get_vote_rejection_count(pod_name) for pod_name in self.get_server_pod_names())
 
     def get_server_pod_health_code(self, pod_name: str) -> str:
         """Get the HTTP status code of the health endpoint served inside a server pod.
