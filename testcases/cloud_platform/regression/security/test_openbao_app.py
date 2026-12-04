@@ -71,7 +71,7 @@ def setup_openbao_environment(ssh_connection: object) -> None:
         app_apply.system_application_apply(APP_NAME)
 
     get_logger().log_info("Waiting for OpenBao pods to be running")
-    KubectlGetPodsKeywords(ssh_connection).wait_for_pods_to_reach_status("Running", namespace=NAMESPACE, timeout=600)
+    KubectlGetPodsKeywords(ssh_connection).wait_for_pods_to_reach_status(["Running", "Completed"], namespace=NAMESPACE, timeout=600)
 
     security_config = ConfigurationManager.get_security_config()
     openbao_keywords = OpenBaoKeywords(ssh_connection, security_config.get_ssh_user_home())
@@ -628,7 +628,7 @@ def test_openbao_cpu_core_switch_to_application(request: FixtureRequest):
         set_override=["manager.labels.isApplication=true"],
     )
     SystemApplicationApplyKeywords(ssh_connection).system_application_apply(APP_NAME)
-    KubectlGetPodsKeywords(ssh_connection).wait_for_pods_to_reach_status("Running", namespace=NAMESPACE, timeout=600)
+    KubectlGetPodsKeywords(ssh_connection).wait_for_pods_to_reach_status(["Running", "Completed"], namespace=NAMESPACE, timeout=600)
 
     openbao = OpenBaoKeywords(ssh_connection, ConfigurationManager.get_security_config().get_ssh_user_home())
 
@@ -636,7 +636,7 @@ def test_openbao_cpu_core_switch_to_application(request: FixtureRequest):
     for server_pod in openbao.get_server_pod_names():
         openbao.kubectl_delete.delete_resource("pod", server_pod, NAMESPACE)
     openbao.kubectl_delete.delete_resource("pod", "stx-openbao-manager-3-0", NAMESPACE)
-    KubectlGetPodsKeywords(ssh_connection).wait_for_pods_to_reach_status("Running", namespace=NAMESPACE, timeout=600)
+    KubectlGetPodsKeywords(ssh_connection).wait_for_pods_to_reach_status(["Running", "Completed"], namespace=NAMESPACE, timeout=600)
     validate_equals(openbao.wait_for_unseal(), True, "OpenBao should be unsealed after the core-label switch")
 
     get_logger().log_info("Verifying every OpenBao pod carries the application component label")

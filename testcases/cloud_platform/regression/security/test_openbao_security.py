@@ -68,7 +68,7 @@ def setup_openbao_environment(ssh_connection: object) -> None:
         get_logger().log_info(f"Applying {APP_NAME} application")
         app_apply.system_application_apply(APP_NAME)
 
-    KubectlGetPodsKeywords(ssh_connection).wait_for_pods_to_reach_status("Running", namespace=NAMESPACE, timeout=600)
+    KubectlGetPodsKeywords(ssh_connection).wait_for_pods_to_reach_status(["Running", "Completed"], namespace=NAMESPACE, timeout=600)
 
     security_config = ConfigurationManager.get_security_config()
     openbao = OpenBaoKeywords(ssh_connection, security_config.get_ssh_user_home())
@@ -883,3 +883,60 @@ def test_openbao_server_cert_reissue_reloaded_without_restart(request: FixtureRe
     validate_equals(openbao.get_pod_uid(server_pod), old_uid, "Server pod must not be recreated by the certificate reload")
     validate_equals(pods.get_pod_restart_count(server_pod, NAMESPACE), old_restarts, "Server container must not restart during the certificate reload")
     validate_equals(openbao.get_server_pod_health_code(server_pod), "200", "Server must stay unsealed after the certificate reload")
+
+
+@mark.p1
+@mark.lab_has_worker
+def test_openbao_app_ha_failover_keeps_standby_as_leader(request: FixtureRequest):
+    """Test that deleting the active OpenBao server pod fails over to a standby without a new election.
+
+    With three server replicas in a raft cluster, deleting the active pod makes a
+    standby take over. The recreated pod rejoins the cluster as a follower: it
+    does not take the active role back and does not trigger an election.
+
+    Test Steps:
+        - set up the OpenBao application (applied, unsealed, configured)
+        - confirm three server replicas are ready and record the active pod
+        - delete the active server pod
+        - confirm a different pod becomes active and the API stays available
+        - confirm the deleted pod is recreated as a new instance and is ready
+        - confirm the recreated pod is a follower, not active, and the cluster has three voters
+        - confirm no server pod rejected a vote request
+        - Teardown: clean up the OpenBao environment
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    security_config = ConfigurationManager.get_security_config()
+    openbao = OpenBaoKeywords(ssh_connection, security_config.get_ssh_user_home())
+
+    request.addfinalizer(lambda: cleanup_openbao_environment(ssh_connection))
+    setup_openbao_environment(ssh_connection)
+
+    get_logger().log_test_case_step("Confirming three server replicas are ready and recording the active pod")
+    validate_equals_with_retry(openbao.get_server_replica_counts, (3, 3), "OpenBao must run three ready server replicas for HA", timeout=300, polling_sleep_time=15)
+    old_active = openbao.get_active_server_pod_name()
+    validate_not_equals(old_active, "", "Exactly one server pod must be labelled active before the failover")
+    old_uid = openbao.get_pod_uid(old_active)
+
+    get_logger().log_test_case_step(f"Deleting the active server pod {old_active}")
+    KubectlDeletePodsKeywords(ssh_connection).delete_pod(old_active, namespace=NAMESPACE)
+
+    get_logger().log_test_case_step("Confirming a different pod becomes active and the API stays available")
+    validate_equals_with_retry(lambda: openbao.get_active_server_pod_name() not in ("", old_active), True, "A standby server pod must become active after the active pod is deleted", timeout=120, polling_sleep_time=5)
+    new_active = openbao.get_active_server_pod_name()
+    validate_equals_with_retry(openbao.rest_health_trusts_ca, True, "The OpenBao API must stay available through the failover", timeout=120, polling_sleep_time=10)
+
+    get_logger().log_test_case_step(f"Confirming {old_active} is recreated as a new instance and is ready")
+    validate_equals_with_retry(lambda: openbao.has_pod_restarted(old_active, old_uid), True, "The deleted server pod must be recreated with a new UID and become ready", timeout=300, polling_sleep_time=15)
+
+    get_logger().log_test_case_step("Confirming the recreated pod is a follower, not active, and the cluster has three voters")
+    validate_equals(openbao.get_active_server_pod_name(), new_active, "The recreated pod must not take the active role back")
+    raft_peers = openbao.get_raft_peers(new_active, openbao.get_root_token())
+    validate_equals(len(raft_peers), 3, "The raft cluster must have three voters after the failover")
+    validate_equals(raft_peers.get(old_active), "follower", "The recreated pod must rejoin the raft cluster as a follower")
+    validate_equals(raft_peers.get(new_active), "leader", "The new active pod must be the raft leader")
+
+    get_logger().log_test_case_step("Confirming no server pod rejected a vote request")
+    validate_equals(openbao.get_total_vote_rejection_count(), 0, "No server pod may reject a vote request after the failover, so the recreated pod started no election")
