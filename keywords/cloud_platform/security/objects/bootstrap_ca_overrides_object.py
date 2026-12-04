@@ -44,6 +44,15 @@ class BootstrapCaOverridesObject:
         """
         return self._local_ca_key_b64
 
+    def get_missing_values(self) -> list[str]:
+        """Get the names of the CA values that are absent.
+
+        Returns:
+            list[str]: Any of "system_root_ca_cert", "system_local_ca_cert" and "system_local_ca_key" that are empty.
+        """
+        values = {"system_root_ca_cert": self._root_ca_cert_b64, "system_local_ca_cert": self._local_ca_cert_b64, "system_local_ca_key": self._local_ca_key_b64}
+        return [name for name, value in values.items() if not value]
+
     def __str__(self) -> str:
         """Describe the overrides without exposing the values.
 

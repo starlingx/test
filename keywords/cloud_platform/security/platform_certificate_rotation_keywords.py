@@ -2,9 +2,13 @@ import base64
 import json
 import shlex
 
+import yaml
+
 from config.configuration_manager import ConfigurationManager
+from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
+from framework.validation.validation import validate_equals_with_retry
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_list_keywords import DcManagerSubcloudListKeywords
 from keywords.cloud_platform.security.ipsec_keywords import IPSecKeywords
@@ -154,43 +158,82 @@ class PlatformCertificateRotationKeywords(BaseKeyword):
 
         The CA material and the sysadmin and sudo passwords go into an owner-only
         variables file written over SFTP, so they never appear in a command line,
-        the SSH log or the process list. The file is always removed.
+        the SSH log or the process list.
+
+        The playbook runs detached on the controller and is then polled until it
+        finishes. If the SSH session drops, the framework re-sends the last command;
+        a long-running playbook command would then be started a second time, so only
+        short, repeatable commands are sent while waiting. A run is refused if
+        another update_platform_certificates playbook is already running.
 
         Args:
             overrides_secret (dict[str, str]): Extra playbook variables (CA material), may be empty. The name ends in "secret" so the keyword log masks it.
             target_list (str): Playbook target list.
             timeout (int): Maximum seconds to allow the playbook to run.
+
+        Raises:
+            KeywordException: If another run is in progress, or the playbook does not finish successfully.
         """
+        if self.is_playbook_running():
+            raise KeywordException("Another update_platform_certificates playbook is already running; refusing to start a second one")
         credentials = ConfigurationManager.get_lab_config().get_admin_credentials()
         playbook_vars = dict(overrides_secret)
-        playbook_vars.update({"ansible_become_pass": credentials.get_password(), "admin_password": credentials.get_password()})
-        if target_list != "localhost":
-            playbook_vars.update({"ansible_ssh_user": credentials.get_user_name(), "ansible_ssh_pass": credentials.get_password()})
+        # The playbook copies the IPsec CA to every host over SSH, even with
+        # target_list=localhost, so the SSH credentials are always needed.
+        playbook_vars.update({"ansible_ssh_user": credentials.get_user_name(), "ansible_ssh_pass": credentials.get_password(), "ansible_become_pass": credentials.get_password(), "admin_password": credentials.get_password()})
         vars_file = self.file_keywords.write_secret_file("---\n" + "".join(f"{key}: {json.dumps(value)}\n" for key, value in playbook_vars.items()))
+        run_log = f"{vars_file}.log"
+        exit_file = f"{vars_file}.rc"
         try:
-            command = f'ansible-playbook {self.PLAYBOOK_PATH} --extra-vars @{vars_file} --extra-vars "target_list={target_list} mode=update"'
-            self.ssh_connection.send(command, command_timeout=timeout, reconnect_timeout=timeout)
+            playbook = f'ansible-playbook {self.PLAYBOOK_PATH} --extra-vars @{vars_file} --extra-vars "target_list={target_list} mode=update"'
+            self.ssh_connection.send(f"nohup sh -c '{playbook} > {run_log} 2>&1; echo $? > {exit_file}' > /dev/null 2>&1 &")
             self.validate_success_return_code(self.ssh_connection)
+            validate_equals_with_retry(lambda: self.file_keywords.file_exists(exit_file), True, "update_platform_certificates playbook must finish", timeout=timeout, polling_sleep_time=30)
+            exit_code = "".join(self.file_keywords.read_file(exit_file)).strip()
+            recap = [line for line in self.file_keywords.read_file(run_log) if " : ok=" in line]
+            get_logger().log_info(f"update_platform_certificates exit code {exit_code}, recap: {recap}")
+            if exit_code != "0":
+                raise KeywordException(f"update_platform_certificates failed with exit code {exit_code}: {recap}")
         finally:
             self.file_keywords.remove_secret_file(vars_file)
+            self.ssh_connection.send(f"rm -f {run_log} {exit_file}")
+
+    def is_playbook_running(self) -> bool:
+        """Check whether an update_platform_certificates playbook is running on the controller.
+
+        Returns:
+            bool: True if an update_platform_certificates ansible-playbook process exists.
+        """
+        # The process runs as "python3 /usr/bin/ansible-playbook ...". The bracket keeps
+        # the pattern from matching the shell that runs this pgrep.
+        output = "".join(self.ssh_connection.send("pgrep -f '[a]nsible-playbook .*update_platform_certificates' > /dev/null && echo RUNNING || echo IDLE"))
+        return "RUNNING" in output
 
     def get_bootstrap_ca_overrides(self, bootstrap_file: str = "/home/sysadmin/localhost.yml") -> BootstrapCaOverridesObject:
         """Read the base64 CA overrides from the bootstrap overrides file.
 
-        The file is read over SFTP, so the CA material never appears in a command or in the SSH log.
+        The file is read over SFTP, so the CA material never appears in a command or
+        in the SSH log, and parsed as YAML, so quoted, folded and block values all work.
 
         Args:
             bootstrap_file (str): Path to the bootstrap overrides file on the controller.
 
         Returns:
             BootstrapCaOverridesObject: The root CA, local CA and local CA key values ("" if absent).
+
+        Raises:
+            KeywordException: If the file is not valid YAML.
         """
-        values = {}
-        for line in self.file_keywords.read_secret_file(bootstrap_file):
-            key, separator, value = line.partition(":")
-            if separator and key.strip() in ("system_root_ca_cert", "system_local_ca_cert", "system_local_ca_key"):
-                values[key.strip()] = value.strip().strip("\"'")
-        return BootstrapCaOverridesObject(values.get("system_root_ca_cert", ""), values.get("system_local_ca_cert", ""), values.get("system_local_ca_key", ""))
+        try:
+            overrides = yaml.safe_load("\n".join(self.file_keywords.read_secret_file(bootstrap_file))) or {}
+        except yaml.YAMLError as error:
+            raise KeywordException(f"{bootstrap_file} is not valid YAML: {getattr(error, 'problem', 'parse error')}")
+
+        def value_of(key: str) -> str:
+            value = overrides.get(key) if isinstance(overrides, dict) else None
+            return "".join(str(value).split()) if value else ""
+
+        return BootstrapCaOverridesObject(value_of("system_root_ca_cert"), value_of("system_local_ca_cert"), value_of("system_local_ca_key"))
 
     def get_base64_cert_serial(self, cert_b64_secret: str) -> str:
         """Get the serial number of the first certificate in a base64-encoded PEM.
