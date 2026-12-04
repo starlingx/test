@@ -1,6 +1,6 @@
 import datetime
 import re
-from typing import List
+from typing import List, Optional
 
 from pytest import FixtureRequest
 
@@ -94,8 +94,8 @@ class SwactKpiKeywords(BaseKeyword):
         output = ssh_connection.send("date +%Y-%m-%dT%H:%M:%S.%3N")
         return datetime.datetime.strptime(output[0].strip(), "%Y-%m-%dT%H:%M:%S.%f")
 
-    def validate_swact_log_is_fresh(self, start_pattern: str, not_before: datetime.datetime) -> None:
-        """Validate that the swact start line in sm-customer.log was written after the given time.
+    def validate_swact_log_is_fresh(self, start_pattern: str, not_before: datetime.datetime, log_file: Optional[str] = None) -> None:
+        """Validate that the swact start line in an SM log was written after the given time.
 
         KpiExtractor reads the last matching line without a time filter, so a line
         left by an earlier swact would give a wrong KPI.
@@ -103,15 +103,17 @@ class SwactKpiKeywords(BaseKeyword):
         Args:
             start_pattern (str): Regex of the swact start line, as used by KpiExtractor.
             not_before (datetime.datetime): Controller time taken before the swact or reboot started.
+            log_file (Optional[str]): Log file that holds the start line. Defaults to sm-customer.log.
 
         Raises:
             ValueError: If the start line is missing or has no timestamp.
         """
         ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
         extractor = KpiExtractor(ssh_connection)
-        output = ssh_connection.send(f"grep -a -E '{start_pattern}' {extractor.sm_customer_log} | tail -1")
+        log_file = log_file or extractor.sm_customer_log
+        output = ssh_connection.send(f"grep -a -E '{start_pattern}' {log_file} | tail -1")
         if not output or not output[0].strip():
-            raise ValueError(f"Pattern not found in {extractor.sm_customer_log}: {start_pattern}")
+            raise ValueError(f"Pattern not found in {log_file}: {start_pattern}")
         match = re.search(extractor.timestamp_pattern, output[0])
         if not match:
             raise ValueError(f"Timestamp not found in log line: {output[0]}")

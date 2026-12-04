@@ -132,5 +132,6 @@ def test_swact_uncontrolled_platform(request: FixtureRequest) -> None:
     final_time = KpiExtractor(ssh_connection).extract_uncontrolled_swact_timing()
     get_logger().log_info(f"Uncontrolled swact time: {final_time} seconds")
     validate_greater_than(final_time, 0, "Uncontrolled swact time is measured from the logs")
-    swact_kpi_keywords.validate_swact_log_is_fresh(KpiExtractor(ssh_connection).uncontrolled_swact_start_pattern, reboot_start_time)
+    extractor = KpiExtractor(ssh_connection)
+    swact_kpi_keywords.validate_swact_log_is_fresh(extractor.uncontrolled_swact_start_pattern, reboot_start_time, log_file=extractor.sm_log)
     swact_kpi_keywords.record_time_kpi("uncontrolled-swact", final_time)
