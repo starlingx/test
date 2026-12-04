@@ -10,6 +10,7 @@ from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
+from keywords.cloud_platform.system.host.system_host_cpu_keywords import SystemHostCPUKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.delete_resource.kubectl_delete_resource_keywords import KubectlDeleteResourceKeywords
@@ -1290,6 +1291,51 @@ class OpenBaoKeywords(BaseKeyword):
             int: The total number of "rejecting vote request" lines across all server pod logs.
         """
         return sum(self.get_vote_rejection_count(pod_name) for pod_name in self.get_server_pod_names())
+
+    def get_pod_cpu_affinity(self, pod_name: str) -> list[int]:
+        """Get the CPU cores a pod's main process is allowed to run on.
+
+        Reads ``Cpus_allowed_list`` from ``/proc/1/status`` inside the pod, so no
+        access to the node is needed.
+
+        Args:
+            pod_name (str): Pod in the OpenBao namespace.
+
+        Returns:
+            list[int]: The sorted allowed core IDs, or an empty list if they could not be read.
+        """
+        output = self.kubectl_exec.run_pod_exec_cmd(pod_name, "grep Cpus_allowed_list /proc/1/status", options=f"-n {self.NAMESPACE}", ignore_error=True)
+        text = " ".join(output) if isinstance(output, list) else str(output)
+        match = re.search(r"Cpus_allowed_list:\s*([0-9,\-]+)", text)
+        if not match:
+            return []
+        cores = set()
+        for part in match.group(1).split(","):
+            first, _, last = part.partition("-")
+            cores.update(range(int(first), int(last or first) + 1))
+        return sorted(cores)
+
+    def get_pods_outside_platform_cores(self) -> list[str]:
+        """Get the running OpenBao pods allowed to run outside their node's Platform cores.
+
+        Each pod's CPU affinity is compared with the Platform cores of the node it
+        runs on, from ``system host-cpu-list``.
+
+        Returns:
+            list[str]: "<pod> on <node>: affinity <cores>, Platform <cores>" for every pod
+                whose affinity is empty or not a subset of its node's Platform cores.
+        """
+        host_cpu = SystemHostCPUKeywords(self.ssh_connection)
+        platform_cores = {}
+        outside = []
+        for pod in self.kubectl_pods.get_pods(self.NAMESPACE).get_pods_with_status("Running"):
+            node = pod.get_node()
+            if node not in platform_cores:
+                platform_cores[node] = set(host_cpu.get_platform_cores(node))
+            affinity = self.get_pod_cpu_affinity(pod.get_name())
+            if not affinity or not set(affinity) <= platform_cores[node]:
+                outside.append(f"{pod.get_name()} on {node}: affinity {affinity}, Platform {sorted(platform_cores[node])}")
+        return outside
 
     def get_server_pod_health_code(self, pod_name: str) -> str:
         """Get the HTTP status code of the health endpoint served inside a server pod.
