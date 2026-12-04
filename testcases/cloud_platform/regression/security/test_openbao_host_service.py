@@ -439,6 +439,7 @@ def test_platform_ca_rotation_reissues_leaf_certificates(request: FixtureRequest
 
     get_logger().log_test_case_step("Confirming the bootstrap overrides hold the installed CA, so teardown can restore it")
     bootstrap_ca = rotation.get_bootstrap_ca_overrides()
+    validate_equals(bootstrap_ca.get_missing_values(), [], "Bootstrap overrides must define the root CA, local CA and local CA key, so teardown can restore them")
     original_ca_serial = rotation.get_secret_cert_serial(rotation.SYSTEM_LOCAL_CA_SECRET, rotation.CERT_MANAGER_NAMESPACE)
     validate_equals(rotation.get_base64_cert_serial(bootstrap_ca.get_local_ca_cert_b64()), original_ca_serial, "Bootstrap overrides must hold the installed system-local-ca, so teardown can restore it")
     validate_equals(rotation.is_base64_key_matching_cert(bootstrap_ca.get_local_ca_key_b64(), bootstrap_ca.get_local_ca_cert_b64()), True, "Bootstrap CA key must match its certificate")
@@ -501,6 +502,7 @@ def test_host_openbao_reloads_rotated_certificate_on_active_controller(request: 
 
     get_logger().log_test_case_step("Confirming the bootstrap overrides hold the installed CA, so teardown can restore it")
     bootstrap_ca = rotation.get_bootstrap_ca_overrides()
+    validate_equals(bootstrap_ca.get_missing_values(), [], "Bootstrap overrides must define the root CA, local CA and local CA key, so teardown can restore them")
     validate_equals(rotation.get_base64_cert_serial(bootstrap_ca.get_local_ca_cert_b64()), rotation.get_secret_cert_serial(rotation.SYSTEM_LOCAL_CA_SECRET, rotation.CERT_MANAGER_NAMESPACE), "Bootstrap overrides must hold the installed system-local-ca, so teardown can restore it")
     request.addfinalizer(lambda: PlatformCertificateRotationKeywords(LabConnectionKeywords().get_active_controller_ssh()).rotate_system_local_ca(bootstrap_ca.get_root_ca_cert_b64(), bootstrap_ca.get_local_ca_cert_b64(), bootstrap_ca.get_local_ca_key_b64(), target_list=target_list))
 
@@ -549,6 +551,7 @@ def test_host_openbao_reloads_rotated_certificate_on_standby_controller(request:
 
     get_logger().log_test_case_step("Confirming the bootstrap overrides hold the installed CA, so teardown can restore it")
     bootstrap_ca = rotation.get_bootstrap_ca_overrides()
+    validate_equals(bootstrap_ca.get_missing_values(), [], "Bootstrap overrides must define the root CA, local CA and local CA key, so teardown can restore them")
     validate_equals(rotation.get_base64_cert_serial(bootstrap_ca.get_local_ca_cert_b64()), rotation.get_secret_cert_serial(rotation.SYSTEM_LOCAL_CA_SECRET, rotation.CERT_MANAGER_NAMESPACE), "Bootstrap overrides must hold the installed system-local-ca, so teardown can restore it")
     request.addfinalizer(lambda: PlatformCertificateRotationKeywords(LabConnectionKeywords().get_active_controller_ssh()).rotate_system_local_ca(bootstrap_ca.get_root_ca_cert_b64(), bootstrap_ca.get_local_ca_cert_b64(), bootstrap_ca.get_local_ca_key_b64(), target_list=target_list))
 
