@@ -179,10 +179,11 @@ def test_openbao_rest_kv_secret(request: FixtureRequest):
 
 @mark.p1
 def test_openbao_cli_kv_secret(request: FixtureRequest):
-    """Verify a KV v2 secret via the in-pod ``bao`` CLI (non-interactive, TC-2).
+    """Verify a KV v2 secret via the in-pod ``bao`` CLI (non-interactive).
 
     Uses ``kubectl exec`` with BAO_TOKEN injected in the pod env (no interactive
-    shell). Distinct from TC-3 which authenticates via ``bao login``.
+    shell). Distinct from test_openbao_cli_login_kv_secret, which authenticates
+    via ``bao login``.
 
     Test Steps:
         - Set up OpenBao (KV v2 + kubernetes auth configured)
@@ -212,9 +213,9 @@ def test_openbao_cli_kv_secret(request: FixtureRequest):
 
 @mark.p1
 def test_openbao_cli_login_kv_secret(request: FixtureRequest):
-    """Verify KV v2 via the in-pod ``bao`` CLI authenticated with ``bao login`` (TC-3).
+    """Verify KV v2 via the in-pod ``bao`` CLI authenticated with ``bao login``.
 
-    Distinct from TC-2: authenticates through the ``bao login`` token method
+    Distinct from test_openbao_cli_kv_secret: authenticates through the ``bao login`` token method
     before reading, exercising the login codepath rather than BAO_TOKEN-in-env.
 
     Test Steps:
@@ -752,9 +753,9 @@ def test_openbao_psa_compliance(request: FixtureRequest):
 
 @mark.p1
 def test_openbao_shamir_key_config(request: FixtureRequest):
-    """Verify Shamir config: 5 shards + root token in one gen secret, threshold 3 (TC-61).
+    """Verify Shamir config: 5 shards + root token in one gen secret, threshold 3.
 
-    Confirms PR.2558.005/006/009 - the current generation secret holds all five
+    Confirms that the current generation secret holds all five
     unseal key shards plus the root token in a single immutable secret, and the
     Shamir seal reports Total Shares = 5 with Threshold = 3.
 
