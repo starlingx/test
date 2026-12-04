@@ -6,6 +6,7 @@ from framework.ssh.ssh_connection import SSHConnection
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.command_wrappers import source_openrc
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_list_keywords import DcManagerSubcloudListKeywords
+from keywords.cloud_platform.dcmanager.subcloud_deployment_assets_keywords import SubcloudDeploymentAssetsKeywords
 from keywords.server.power_keywords import PowerKeywords
 
 
@@ -45,6 +46,9 @@ class DcManagerSubcloudAddKeywords(BaseKeyword):
         boot_add = sc_config.get_floating_ip()
         admin_creds = sc_config.get_admin_credentials()
         release = "" if release_id is None else f"--release {release_id}"
+
+        # Fail before powering the subcloud off if its deployment assets are missing.
+        SubcloudDeploymentAssetsKeywords(self.ssh_connection).validate_subcloud_deployment_assets(subcloud_name)
 
         # For a duplex subcloud, the controllers must be powered off before add
         # reimages controller-0. Enforce this out-of-band via BMC regardless of

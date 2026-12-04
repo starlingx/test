@@ -12,6 +12,7 @@ from keywords.cloud_platform.dcmanager.dcmanager_subcloud_delete_keywords import
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_deploy_keywords import DCManagerSubcloudDeployKeywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_list_keywords import DcManagerSubcloudListKeywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_manager_keywords import DcManagerSubcloudManagerKeywords
+from keywords.cloud_platform.dcmanager.subcloud_deployment_assets_keywords import SubcloudDeploymentAssetsKeywords
 from keywords.cloud_platform.dcmanager.subcloud_picker_keywords import SubcloudPickerKeywords
 from keywords.cloud_platform.health.health_keywords import HealthKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
@@ -64,6 +65,8 @@ def get_undeployed_subcloud_name() -> str:
     get_logger().log_info("All config subclouds are deployed, removing one to free it")
     owner_ssh, result = SubcloudPickerKeywords.pick_with_fallback(present_in_config=True)
     subcloud_name = result.get_name()
+    # Fail before removing the subcloud if it cannot be deployed again.
+    SubcloudDeploymentAssetsKeywords(LabConnectionKeywords().get_active_controller_ssh()).validate_subcloud_deployment_assets(subcloud_name)
     _remove_subcloud(owner_ssh, subcloud_name)
     return subcloud_name
 
