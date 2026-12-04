@@ -570,6 +570,7 @@ def test_openbao_cpu_core_switch_to_application(request: FixtureRequest):
 
     Test Steps:
         - Apply OpenBao (default platform cores) and confirm the platform component label
+        - Confirm every pod's CPU affinity is within its node's Platform cores
         - Helm-override labels.isApplication=true on the openbao and openbao-manager charts
         - Reapply and restart the server and manager pods to pick up the changed label
         - Verify every pod carries component=application and its PSR is an application core
@@ -610,6 +611,10 @@ def test_openbao_cpu_core_switch_to_application(request: FixtureRequest):
     for pod in KubectlGetPodsKeywords(ssh_connection).get_pods(namespace=NAMESPACE).get_pods():
         labels = KubectlGetPodsKeywords(ssh_connection).get_pod_labels(pod.get_name(), namespace=NAMESPACE)
         validate_equals(labels.get(component_label_key), "platform", f"Pod {pod.get_name()} must default to the platform component")
+
+    get_logger().log_info("Confirming every OpenBao pod's CPU affinity is within its node's Platform cores")
+    default_openbao = OpenBaoKeywords(ssh_connection, ConfigurationManager.get_security_config().get_ssh_user_home())
+    validate_equals(default_openbao.get_pods_outside_platform_cores(), [], "Every OpenBao pod must be pinned to its node's Platform cores by default")
 
     get_logger().log_info("Applying helm overrides to switch OpenBao to application cores")
     helm = SystemHelmOverrideKeywords(ssh_connection)
