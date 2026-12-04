@@ -1,3 +1,4 @@
+import copy
 import math
 import re
 import time
@@ -9,6 +10,8 @@ from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.command_wrappers import source_openrc
 from keywords.cloud_platform.fault_management.alarms.objects.alarm_list_object import AlarmListObject
 from keywords.cloud_platform.fault_management.alarms.objects.alarm_list_output import AlarmListOutput
+
+ALARM_SEVERITIES = ["critical", "major", "minor", "warning"]
 
 
 class AlarmListKeywords(BaseKeyword):
@@ -429,6 +432,49 @@ class AlarmListKeywords(BaseKeyword):
             bool: True if the alarm is present, False otherwise.
         """
         return any(alarm.get_alarm_id() == alarm_id and (entity_id is None or alarm.get_entity_id() == entity_id) for alarm in self.alarm_list())
+
+    def get_alarm_ids_present(self, alarms: list[AlarmListObject], alarm_ids: list[str]) -> list[str]:
+        """
+        Gets the IDs from 'alarm_ids' that are present in 'alarms'.
+
+        For example, pass a snapshot of the alarms active before an operation to find which of the
+        given alarm IDs were already active.
+
+        Args:
+            alarms (list[AlarmListObject]): The alarms to look in.
+            alarm_ids (list[str]): The alarm IDs to look for (e.g. ['250.001']).
+
+        Returns:
+            list[str]: The alarm IDs from 'alarm_ids' found in 'alarms', without duplicates.
+        """
+        present_alarm_ids = []
+        for alarm in alarms:
+            alarm_id = alarm.get_alarm_id()
+            if alarm_id in alarm_ids and alarm_id not in present_alarm_ids:
+                present_alarm_ids.append(alarm_id)
+        return present_alarm_ids
+
+    def get_alarms_with_all_severities(self, alarms: list[AlarmListObject]) -> list[AlarmListObject]:
+        """
+        Gets a copy of each alarm for every severity, for use as 'excluded_alarms'.
+
+        wait_for_all_alarms_cleared_excluding() compares alarm ID, severity and entity ID. Passing a copy
+        of each alarm for every severity makes that comparison ignore the severity, so an alarm that was
+        active before an operation is still ignored if its severity changed.
+
+        Args:
+            alarms (list[AlarmListObject]): The alarms to copy.
+
+        Returns:
+            list[AlarmListObject]: One copy of each alarm per severity.
+        """
+        alarms_with_all_severities = []
+        for alarm in alarms:
+            for severity in ALARM_SEVERITIES:
+                alarm_copy = copy.copy(alarm)
+                alarm_copy.set_severity(severity)
+                alarms_with_all_severities.append(alarm_copy)
+        return alarms_with_all_severities
 
     def get_ssh_connection(self) -> SSHConnection:
         """
