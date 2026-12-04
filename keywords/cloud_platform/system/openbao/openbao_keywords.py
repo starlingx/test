@@ -24,6 +24,7 @@ from keywords.k8s.pvc.kubectl_get_pvc_keywords import KubectlGetPvcKeywords
 from keywords.k8s.secret.kubectl_create_secret_keywords import KubectlCreateSecretsKeywords
 from keywords.k8s.secret.kubectl_get_secret_keywords import KubectlGetSecretsKeywords
 from keywords.linux.systemctl.systemctl_is_active_keywords import SystemCTLIsActiveKeywords
+from keywords.linux.systemctl.systemctl_keywords import SystemCTLKeywords
 from keywords.linux.systemctl.systemctl_show_keywords import SystemCTLShowKeywords
 from keywords.linux.systemctl.systemctl_status_keywords import SystemCTLStatusKeywords
 
@@ -59,6 +60,8 @@ class OpenBaoKeywords(BaseKeyword):
     HOST_BAO_ADDR = "https://[::1]:8200"
     HOST_ADMIN_PW_FILE = "/var/luks/stx/luks_fs/controller/.openbao/users/admin/pw"
     HOST_LUKS_KEY_PATH = "/var/luks/stx/luks_fs/controller/.openbao/auto-unseal/stx-initial.key"
+    HOST_LUKSFS_MOUNT = "/var/luks/stx/luks_fs"
+    LUKS_FS_MGR_SERVICE = "luks-fs-mgr"
 
     def __init__(self, ssh_connection: SSHConnection, ssh_user_home: str = "/home/sysadmin"):
         """Initialize OpenBao keywords.
@@ -676,6 +679,75 @@ class OpenBaoKeywords(BaseKeyword):
         """
         target = ssh_connection if ssh_connection is not None else self.ssh_connection
         return SystemCTLIsActiveKeywords(target).is_active(self.HOST_SERVICE_NAME) == "active"
+
+    def get_host_service_state(self, ssh_connection: SSHConnection) -> str:
+        """Get the systemd active state of the host OpenBao service.
+
+        Unlike ``systemctl is-active``, which exits non-zero when the service is not
+        running, this reads the ``ActiveState`` property and works in every state.
+
+        Args:
+            ssh_connection (SSHConnection): Connection to the controller.
+
+        Returns:
+            str: The active state, e.g. "active", "inactive" or "failed".
+        """
+        return SystemCTLShowKeywords(ssh_connection).get_property(self.HOST_SERVICE_NAME, "ActiveState").strip()
+
+    def is_luksfs_mounted(self, ssh_connection: SSHConnection) -> bool:
+        """Check whether the encrypted LuksFS that holds the OpenBao unseal key is mounted.
+
+        Args:
+            ssh_connection (SSHConnection): Connection to the controller to check.
+
+        Returns:
+            bool: True if the LuksFS mount point is mounted.
+        """
+        output = "".join(ssh_connection.send(f"mountpoint -q {self.HOST_LUKSFS_MOUNT} && echo MOUNTED || echo NOT_MOUNTED"))
+        return "NOT_MOUNTED" not in output and "MOUNTED" in output
+
+    def get_luksfs_users(self, ssh_connection: SSHConnection) -> list[str]:
+        """Get the processes holding files open on the LuksFS mount.
+
+        Args:
+            ssh_connection (SSHConnection): Connection to the controller to check.
+
+        Returns:
+            list[str]: The PIDs using the mount; empty if nothing holds it.
+        """
+        output = "".join(ssh_connection.send_as_sudo(f"fuser -m {self.HOST_LUKSFS_MOUNT} 2>/dev/null; echo END_FUSER"))
+        return re.findall(r"\b\d+\b", output.split("END_FUSER")[0].split(":", 1)[-1])
+
+    def unmount_luksfs(self, ssh_connection: SSHConnection) -> None:
+        """Unmount the LuksFS on a controller.
+
+        Args:
+            ssh_connection (SSHConnection): Connection to the controller.
+        """
+        ssh_connection.send_as_sudo(f"umount {self.HOST_LUKSFS_MOUNT}")
+        self.validate_success_return_code(ssh_connection)
+
+    def restart_luks_fs_mgr(self, ssh_connection: SSHConnection) -> None:
+        """Restart the LuksFS manager service, which opens and mounts the LuksFS.
+
+        Args:
+            ssh_connection (SSHConnection): Connection to the controller.
+        """
+        SystemCTLKeywords(ssh_connection).systemctl_restart(self.LUKS_FS_MGR_SERVICE)
+
+    def is_host_start_condition_unmet(self, ssh_connection: SSHConnection) -> bool:
+        """Check whether the last start of the host OpenBao service was skipped by an unmet condition.
+
+        The service only starts when its unseal key on the LuksFS is present, so a
+        start without the LuksFS is skipped; systemd records ``ConditionResult=no``.
+
+        Args:
+            ssh_connection (SSHConnection): Connection to the controller.
+
+        Returns:
+            bool: True if systemd reports the unit's start condition as unmet.
+        """
+        return SystemCTLShowKeywords(ssh_connection).get_property(self.HOST_SERVICE_NAME, "ConditionResult").strip() == "no"
 
     def is_host_service_enabled(self, ssh_connection: SSHConnection = None) -> bool:
         """Check whether the host OpenBao systemd service is enabled at boot.
