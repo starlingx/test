@@ -23,6 +23,7 @@ from keywords.cloud_platform.system.host.system_host_reboot_keywords import Syst
 from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
 from keywords.cloud_platform.system.openbao.openbao_keywords import OpenBaoKeywords
 from keywords.linux.dpkg.dpkg_status import DpkgStatusKeywords
+from keywords.linux.systemctl.systemctl_keywords import SystemCTLKeywords
 from keywords.linux.user.linux_user_keywords import LinuxUserKeywords
 
 
@@ -570,3 +571,64 @@ def test_host_openbao_reloads_rotated_certificate_on_standby_controller(request:
     get_logger().log_test_case_step("Confirming the service was reloaded, not restarted, and is unsealed")
     validate_equals(standby_openbao.get_host_service_instance(), old_instance, "Host OpenBao on the standby controller must be reloaded, not restarted")
     validate_equals(standby_openbao.is_host_unsealed(), True, "Host OpenBao on the standby controller must stay unsealed")
+
+
+@mark.p1
+@mark.lab_has_standby_controller
+def test_host_openbao_does_not_start_without_luksfs(request: FixtureRequest):
+    """Test that host OpenBao does not start while its encrypted filesystem is unmounted.
+
+    The host OpenBao static unseal key lives on the encrypted LuksFS, and the
+    service only starts when that key is present. With the LuksFS unmounted, a
+    start is skipped; once the LuksFS manager mounts it again, the service starts
+    and is unsealed. Runs on the standby controller, so the active controller keeps
+    serving.
+
+    Test Steps:
+        - confirm host OpenBao is active and the LuksFS is mounted and not in use on the standby controller
+        - stop host OpenBao and unmount the LuksFS
+        - start host OpenBao and confirm it stays inactive because its start condition is unmet
+        - restart the LuksFS manager and confirm the LuksFS is mounted again
+        - start host OpenBao and confirm it is active and unsealed
+        - Teardown: mount the LuksFS if needed and start host OpenBao
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    standby_ssh = LabConnectionKeywords().get_standby_controller_ssh()
+    openbao = OpenBaoKeywords(LabConnectionKeywords().get_active_controller_ssh())
+    systemctl = SystemCTLKeywords(standby_ssh)
+
+    def teardown():
+        get_logger().log_teardown_step("Mounting the LuksFS if needed and starting host OpenBao on the standby controller")
+        recovery_ssh = LabConnectionKeywords().get_standby_controller_ssh()
+        if not openbao.is_luksfs_mounted(recovery_ssh):
+            openbao.restart_luks_fs_mgr(recovery_ssh)
+        SystemCTLKeywords(recovery_ssh).systemctl_start(openbao.HOST_SERVICE_NAME)
+
+    get_logger().log_test_case_step("Confirming host OpenBao is active and the LuksFS is mounted and not in use on the standby controller")
+    validate_equals(openbao.is_host_service_active(standby_ssh), True, "Host OpenBao must be active on the standby controller")
+    validate_equals(openbao.is_luksfs_mounted(standby_ssh), True, "The LuksFS must be mounted on the standby controller")
+    validate_equals(openbao.get_luksfs_users(standby_ssh), [], "No process may hold the LuksFS open, so it can be unmounted safely")
+
+    request.addfinalizer(teardown)
+
+    get_logger().log_test_case_step("Stopping host OpenBao and unmounting the LuksFS")
+    systemctl.systemctl_stop(openbao.HOST_SERVICE_NAME)
+    validate_equals(openbao.get_host_service_state(standby_ssh), "inactive", "Host OpenBao must be stopped before the LuksFS is unmounted")
+    openbao.unmount_luksfs(standby_ssh)
+    validate_equals(openbao.is_luksfs_mounted(standby_ssh), False, "The LuksFS must be unmounted")
+
+    get_logger().log_test_case_step("Starting host OpenBao without the LuksFS and confirming it stays inactive")
+    systemctl.systemctl_start(openbao.HOST_SERVICE_NAME)
+    validate_equals(openbao.get_host_service_state(standby_ssh), "inactive", "Host OpenBao must not start while the LuksFS is unmounted")
+    validate_equals(openbao.is_host_start_condition_unmet(standby_ssh), True, "The start must be skipped because the unseal key on the LuksFS is missing")
+
+    get_logger().log_test_case_step("Restarting the LuksFS manager and confirming the LuksFS is mounted again")
+    openbao.restart_luks_fs_mgr(standby_ssh)
+    validate_equals_with_retry(lambda: openbao.is_luksfs_mounted(standby_ssh), True, "The LuksFS manager must mount the LuksFS again", timeout=120, polling_sleep_time=10)
+
+    get_logger().log_test_case_step("Starting host OpenBao and confirming it is active and unsealed")
+    systemctl.systemctl_start(openbao.HOST_SERVICE_NAME)
+    validate_equals_with_retry(lambda: openbao.get_host_service_state(standby_ssh), "active", "Host OpenBao must start once the LuksFS is mounted", timeout=120, polling_sleep_time=10)
+    validate_equals_with_retry(lambda: OpenBaoKeywords(standby_ssh).is_host_unsealed(), True, "Host OpenBao must be unsealed after starting with the LuksFS mounted", timeout=120, polling_sleep_time=10)
