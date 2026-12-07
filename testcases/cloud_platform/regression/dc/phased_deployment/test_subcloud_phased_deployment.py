@@ -16,6 +16,9 @@ from keywords.cloud_platform.dcmanager.subcloud_deployment_assets_keywords impor
 from keywords.cloud_platform.dcmanager.subcloud_picker_keywords import SubcloudPickerKeywords
 from keywords.cloud_platform.health.health_keywords import HealthKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
+from keywords.cloud_platform.sync_files.sync_deployment_assets import SyncDeploymentAssets
+from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
+from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
 from keywords.cloud_platform.system.show.system_show_keywords import SystemShowKeywords
 from keywords.cloud_platform.yaml.deployment_assets_yaml import DeploymentAssetsHandler
 from keywords.files.file_keywords import FileKeywords
@@ -26,6 +29,10 @@ from keywords.server.power_keywords import PowerKeywords
 # the abort step a real running phase to act on.
 PHASE_START_TIMEOUT = 1800
 PHASE_START_POLLING_INTERVAL = 30
+CONTROLLER_READY_TIMEOUT = 900
+CONTROLLER_READY_POLLING_INTERVAL = 30
+SERVICES_SETTLED_TIMEOUT = 600
+SERVICES_SETTLED_POLLING_INTERVAL = 15
 
 
 def _remove_subcloud(ssh_connection: SSHConnection, subcloud_name: str) -> None:
@@ -72,6 +79,38 @@ def get_undeployed_subcloud_name() -> str:
     SubcloudDeploymentAssetsKeywords(LabConnectionKeywords().get_active_controller_ssh()).validate_subcloud_deployment_assets(subcloud_name)
     _remove_subcloud(owner_ssh, subcloud_name)
     return subcloud_name
+
+
+def wait_for_system_controller_ready(ssh_connection: SSHConnection) -> None:
+    """Wait until the system controller reports an active controller and its services have settled.
+
+    A swact or failover can leave the floating IP on a controller whose platform services are
+    still starting. Commands sent in that window fail even though the system recovers on its own.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to the system controller floating IP.
+    """
+    SystemHostListKeywords(ssh_connection).wait_for_active_controller(timeout=CONTROLLER_READY_TIMEOUT, polling_sleep_time=CONTROLLER_READY_POLLING_INTERVAL)
+    SystemHostSwactKeywords(ssh_connection).wait_for_services_settled(timeout=SERVICES_SETTLED_TIMEOUT, poll_interval=SERVICES_SETTLED_POLLING_INTERVAL)
+
+
+def cleanup_restore_active_controller(controller_name: str) -> None:
+    """Make the given controller active again once the system controller is reachable.
+
+    Waits for the platform API first, so a failover still in progress when the test ends
+    does not make the restore fail and leave the lab on the wrong controller.
+
+    Args:
+        controller_name (str): Controller that must be active after teardown (e.g. "controller-0").
+    """
+    get_logger().log_teardown_step(f"Restore '{controller_name}' as the active controller")
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    SystemHostListKeywords(ssh_connection).wait_for_active_controller(timeout=CONTROLLER_READY_TIMEOUT, polling_sleep_time=CONTROLLER_READY_POLLING_INTERVAL)
+    swact_kw = SystemHostSwactKeywords(ssh_connection)
+    if not SystemHostListKeywords(ssh_connection).is_active_controller(controller_name):
+        swact_kw.wait_for_standby_available()
+        swact_kw.ensure_controller_is_active(controller_name)
+    swact_kw.wait_for_services_settled(timeout=SERVICES_SETTLED_TIMEOUT, poll_interval=SERVICES_SETTLED_POLLING_INTERVAL)
 
 
 @mark.p0
@@ -724,3 +763,93 @@ def test_subcloud_install_timeout(request):
     get_logger().log_test_case_step(f"Execute phased deploy install for subcloud '{subcloud_name}' with shortened timeouts and validate it reaches install-failed")
     dcm_sc_deploy_kw.dcmanager_subcloud_deploy_install(subcloud_name, wait_for_status=False, install_file=short_timeout_install_file)
     dcm_sc_list_kw.validate_subcloud_status(subcloud_name, "install-failed")
+
+
+@mark.p3
+@mark.lab_has_subcloud
+@mark.lab_has_standby_controller
+def test_subcloud_deploy_abort_during_install_swact_resume(request):
+    """Abort the subcloud deployment during the install phase, swact the system controller, and resume it.
+
+    Aborts an in-progress install, swacts the system controller once the subcloud
+    reports install-aborted, confirms the aborted state survives the swact, then resumes
+    the deployment through to complete from the new active controller. Does not test
+    swact while a phase is running or abort during other phases.
+
+    Setup:
+        - Get active-controller SSH connection
+        - Wait for the system controller to report an active controller with settled
+          services
+        - Sync deployment assets to the standby controller
+        - Select an undeployed subcloud (removing a deployed one if needed)
+
+    Test Steps:
+        1. Execute phased deploy create
+        2. Execute phased deploy install without waiting for completion
+        3. Wait for the subcloud to report installing
+        4. Abort the deployment and validate the subcloud reaches install-aborted and its controllers are powered off
+        5. Swact the system controller and wait for services to settle
+        6. Validate the subcloud is still install-aborted on the new active controller
+        7. Resume the deployment and validate the subcloud reaches complete
+
+    Teardown:
+        - Wait for the system controller to be reachable, then restore the original
+          active controller
+    """
+    get_logger().log_setup_step("Get active controller SSH connection")
+    primary_ssh = LabConnectionKeywords().get_active_controller_ssh()
+
+    get_logger().log_setup_step("Wait for the system controller to be ready")
+    wait_for_system_controller_ready(primary_ssh)
+    original_active_controller = SystemHostListKeywords(primary_ssh).get_active_controller().get_host_name()
+
+    get_logger().log_setup_step("Sync deployment assets to the standby controller")
+    SyncDeploymentAssets(primary_ssh).sync_assets()
+
+    get_logger().log_setup_step("Select an undeployed subcloud")
+    subcloud_name = get_undeployed_subcloud_name()
+    get_logger().log_info(f"Selected subcloud: {subcloud_name}")
+
+    request.addfinalizer(lambda: cleanup_restore_active_controller(original_active_controller))
+
+    dcm_sc_deploy_kw = DCManagerSubcloudDeployKeywords(primary_ssh)
+    dcm_sc_list_kw = DcManagerSubcloudListKeywords(primary_ssh)
+
+    get_logger().log_test_case_step(f"Execute phased deploy create for subcloud '{subcloud_name}'")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_create(subcloud_name)
+
+    get_logger().log_test_case_step(f"Execute phased deploy install for subcloud '{subcloud_name}' without waiting for completion")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_install(subcloud_name, wait_for_status=False)
+
+    get_logger().log_test_case_step(f"Wait for subcloud '{subcloud_name}' to report 'installing'")
+    validate_equals_with_retry(
+        function_to_execute=lambda: dcm_sc_list_kw.get_dcmanager_subcloud_list().get_subcloud_by_name(subcloud_name).get_deploy_status(),
+        expected_value="installing",
+        validation_description=f"Subcloud {subcloud_name} deploy status is installing",
+        timeout=PHASE_START_TIMEOUT,
+        polling_sleep_time=PHASE_START_POLLING_INTERVAL,
+        failure_values=["install-failed", "install-complete"],
+    )
+
+    get_logger().log_test_case_step(f"Abort deployment for subcloud '{subcloud_name}'")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_abort(subcloud_name)
+    dcm_sc_list_kw.validate_subcloud_status(subcloud_name, "install-aborted")
+    validate_equals(PowerKeywords(primary_ssh).is_subcloud_powered_off(subcloud_name), True, f"Subcloud '{subcloud_name}' controllers are powered off")
+
+    get_logger().log_test_case_step("Swact the system controller and wait for services to settle")
+    SystemHostSwactKeywords(primary_ssh).host_swact()
+    wait_for_system_controller_ready(LabConnectionKeywords().get_active_controller_ssh())
+
+    get_logger().log_test_case_step(f"Validate subcloud '{subcloud_name}' is still install-aborted on the new active controller")
+    new_active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    dcm_sc_deploy_kw = DCManagerSubcloudDeployKeywords(new_active_ssh)
+    dcm_sc_list_kw = DcManagerSubcloudListKeywords(new_active_ssh)
+    deploy_status_after_swact = dcm_sc_list_kw.get_dcmanager_subcloud_list().get_subcloud_by_name(subcloud_name).get_deploy_status()
+    validate_equals(deploy_status_after_swact, "install-aborted", f"Subcloud {subcloud_name} deploy status after swact")
+
+    get_logger().log_test_case_step(f"Resume deployment for subcloud '{subcloud_name}'")
+    time_kpi_start_resume = TimeKPI(time.time())
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_resume(subcloud_name)
+    time_kpi_start_resume.log_elapsed_time(time.time(), "time taken subcloud deploy resume after swact")
+    deploy_status = dcm_sc_list_kw.get_dcmanager_subcloud_list().get_subcloud_by_name(subcloud_name).get_deploy_status()
+    validate_equals(deploy_status, "complete", "Subcloud deploy status after resume")
