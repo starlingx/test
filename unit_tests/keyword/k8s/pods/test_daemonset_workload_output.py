@@ -1,10 +1,12 @@
 """Scheduling and complete readiness checks without a live Kubernetes cluster."""
 
+import json
 from copy import deepcopy
 
 import pytest
 
 from keywords.k8s.pods.object.daemonset_workload_output import DaemonSetWorkloadOutput
+from keywords.k8s.pods.object.kubectl_get_pods_output import KubectlGetPodsOutput
 
 
 @pytest.fixture
@@ -18,7 +20,12 @@ def workload():
 @pytest.fixture
 def pod():
     """Provide one ready pod owned by the expected DaemonSet."""
-    return {"metadata": {"uid": "pod", "labels": {"controller-revision-hash": "revision-1"}, "ownerReferences": [{"uid": "ds", "controller": True}]}, "spec": {"nodeName": "worker-0", "containers": [{"name": "exporter"}]}, "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [{"name": "exporter", "ready": True, "state": {"running": {}}}]}}
+    return {"metadata": {"uid": "pod", "labels": {"controller-revision-hash": "revision-1"}, "ownerReferences": [{"uid": "ds", "controller": True}]}, "spec": {"nodeName": "worker-0", "containers": [{"name": "exporter"}]}, "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [{"name": "exporter", "ready": True, "restartCount": 0, "state": {"running": {}}}]}}
+
+
+def _pods_output(pods: list[dict]) -> KubectlGetPodsOutput:
+    """Build the JSON pods output that get_pods_json returns for these records."""
+    return KubectlGetPodsOutput(json.dumps({"items": pods}), source="json")
 
 
 def test_exact_coverage(workload, pod):
@@ -27,6 +34,14 @@ def test_exact_coverage(workload, pod):
     assert workload.get_ready_pods([pod]) == {"worker-0": pod}
     assert workload.get_ready_pods([]) == {}
     assert workload.get_ready_pods([pod, deepcopy(pod)]) == {}
+
+
+def test_ready_pod_names_follow_the_ready_pod_checks(workload, pod):
+    """get_ready_pod_names returns the names of exactly the pods get_ready_pods accepts."""
+    pod["metadata"]["name"] = "exporter-abc"
+    assert workload.get_ready_pod_names(_pods_output([pod])) == ["exporter-abc"]
+    assert workload.get_ready_pod_names(_pods_output([])) == []
+    assert workload.get_ready_pod_names(_pods_output([pod, deepcopy(pod)])) == []
 
 
 @pytest.mark.parametrize("change", ["terminating", "missing_status", "not_ready", "wrong_owner", "wrong_node"])
@@ -44,8 +59,11 @@ def test_unready_pods(workload, pod, change):
         pod["metadata"]["ownerReferences"] = []
         with pytest.raises(ValueError):
             workload.get_ready_pods([pod])
+        with pytest.raises(ValueError):
+            workload.get_ready_pod_names(_pods_output([pod]))
         return
     assert workload.get_ready_pods([pod]) == {}
+    assert workload.get_ready_pod_names(_pods_output([pod])) == []
 
 
 def test_no_eligible_nodes_and_unsupported_affinity(workload):

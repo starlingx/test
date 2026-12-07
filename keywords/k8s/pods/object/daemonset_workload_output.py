@@ -1,5 +1,7 @@
 """DaemonSet scheduling and readiness evidence independent of discovered pods."""
 
+from keywords.k8s.pods.object.kubectl_get_pods_output import KubectlGetPodsOutput
+
 
 class DaemonSetWorkloadOutput:
     """Resolve eligible nodes from the rendered DaemonSet and node inventory."""
@@ -119,3 +121,19 @@ class DaemonSetWorkloadOutput:
                 return {}
             ready_pods_by_node[node] = pod
         return ready_pods_by_node if set(ready_pods_by_node) == expected_node_names else {}
+
+    def get_ready_pod_names(self, pods_output: KubectlGetPodsOutput) -> list[str]:
+        """Return the names of the ready pods, with the same checks as get_ready_pods.
+
+        get_ready_pods accepts only when every selected pod is ready, one per eligible node,
+        so in that case the ready pods are all the pods in pods_output.
+
+        Args:
+            pods_output (KubectlGetPodsOutput): JSON output of the pods selected using the DaemonSet label selector.
+
+        Returns:
+            list[str]: Sorted names of the ready pods, one per eligible node, or empty during convergence.
+        """
+        if not self.get_ready_pods(pods_output.get_pod_records()):
+            return []
+        return sorted(pod.get_name() for pod in pods_output.get_pods())

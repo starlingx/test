@@ -4,9 +4,11 @@ from unittest.mock import NonCallableMagicMock, patch
 import pytest
 
 from framework.exceptions.keyword_exception import KeywordException
-from keywords.cloud_platform.applications.machine_operator.machine_operator_keywords import MachineOperatorKeywords
+from keywords.cloud_platform.applications.machine_operator.machine_operator_keywords import EXPECTED_CRDS, MachineOperatorKeywords
 from keywords.cloud_platform.helm.objects.helm_list_output import HelmListOutput
+from keywords.k8s.pods.object.kubectl_daemonset_ready_pods_output import KubectlDaemonSetReadyPodsOutput
 from keywords.k8s.pods.object.kubectl_pod_object import KubectlPodObject
+from keywords.k8s.webhook.object.kubectl_webhook_configuration_object import KubectlWebhookConfigurationObject
 
 MODULE = "keywords.cloud_platform.applications.machine_operator.machine_operator_keywords"
 RELEASE_JSON = '[{"name":"rel","namespace":"ns","revision":"1","status":"deployed","chart":"machine-operator-0.1.3","app_version":"0.1.0"}]'
@@ -78,13 +80,14 @@ def _helm(calls: list, releases: list[str]) -> NonCallableMagicMock:
     return helm
 
 
-def _pod(name: str, ready: str = "1/1", restarts: int = 0) -> KubectlPodObject:
+def _pod(name: str, ready: str = "1/1", restarts: int = 0, node: str = "controller-0") -> KubectlPodObject:
     """Build a pod object as KubectlGetPodsOutput builds it from JSON.
 
     Args:
         name (str): Pod name.
         ready (str): Ready containers, for example '1/1'.
         restarts (int): Restart count of the app containers.
+        node (str): Node the pod runs on.
 
     Returns:
         KubectlPodObject: The pod.
@@ -92,6 +95,7 @@ def _pod(name: str, ready: str = "1/1", restarts: int = 0) -> KubectlPodObject:
     pod = KubectlPodObject(name)
     pod.set_ready(ready)
     pod.set_restart_count(restarts)
+    pod.set_node(node)
     return pod
 
 
@@ -164,6 +168,20 @@ def test_uninstall_if_present_removes_only_an_installed_release():
     assert "helm.helm_uninstall" not in [name for name, _, _ in calls]
 
 
+@pytest.mark.parametrize("status, installs", [(None, True), ("failed", True), ("pending-upgrade", True), ("deployed", False)])
+def test_install_if_not_deployed(status: str | None, installs: bool):
+    """An absent or not-deployed release is installed or repaired; a deployed release is left as it is."""
+    keywords = _keywords()
+    release_json = "[]" if status is None else RELEASE_JSON.replace('"deployed"', f'"{status}"')
+    calls = []
+    keywords.helm_keywords = _helm(calls, [release_json])
+    installs_made = []
+    keywords.install = lambda *args, **kwargs: installs_made.append(1)
+    keywords.install_if_not_deployed()
+    assert len(installs_made) == (1 if installs else 0)
+    assert "helm.helm_uninstall" not in [name for name, _, _ in calls]
+
+
 def test_controller_pods_are_selected_by_the_chart_labels():
     """The controller pods are read as JSON with the release and component labels the chart sets."""
     keywords = _keywords()
@@ -223,3 +241,104 @@ def test_a_kubectl_failure_is_not_turned_into_a_retry():
     with patch(f"{MODULE}.KubectlRolloutStatusKeywords"):
         with pytest.raises(AssertionError, match="Return code was 1"):
             keywords.wait_for_controller_ready(timeout=30)
+
+
+def _wait_for_agent(keywords: MachineOperatorKeywords, ready_pods: list[KubectlPodObject]) -> NonCallableMagicMock:
+    """Run wait_for_agent_ready with a stand-in shared DaemonSet wait.
+
+    Args:
+        keywords (MachineOperatorKeywords): The keywords under test.
+        ready_pods (list[KubectlPodObject]): Pods the DaemonSet wait reports ready, one per node.
+
+    Returns:
+        NonCallableMagicMock: The DaemonSet wait keywords stand-in.
+    """
+    wait = NonCallableMagicMock()
+    wait.wait_for_daemonset_pods_ready.return_value = KubectlDaemonSetReadyPodsOutput(ready_pods)
+    with patch(f"{MODULE}.KubectlWaitPodKeywords", return_value=wait):
+        keywords.wait_for_agent_ready(timeout=30)
+    return wait
+
+
+def test_wait_for_agent_ready_uses_the_shared_daemonset_wait_and_passes_with_no_restarts():
+    """The shared DaemonSet wait is used for the release's DaemonSet, and ready pods with no restarts pass."""
+    wait = _wait_for_agent(_keywords(), [_pod("rel-daemon-a", node="controller-0"), _pod("rel-daemon-b", node="worker-0")])
+    wait.wait_for_daemonset_pods_ready.assert_called_once_with("ns", "rel-daemon", timeout=30)
+
+
+def test_wait_for_agent_ready_fails_on_restarts():
+    """A ready agent pod that has restarted fails the check instead of passing."""
+    with pytest.raises(Exception, match="Validation Failed"):
+        _wait_for_agent(_keywords(), [_pod("rel-daemon-a", node="controller-0"), _pod("rel-daemon-b", node="worker-0", restarts=1)])
+
+
+def test_daemonset_wait_failure_is_not_turned_into_a_pass():
+    """A timeout or error from the shared DaemonSet wait propagates."""
+    keywords = _keywords()
+    wait = NonCallableMagicMock()
+    wait.wait_for_daemonset_pods_ready.side_effect = TimeoutError("Timeout performing validation - DaemonSet pods ready on every eligible node")
+    with patch(f"{MODULE}.KubectlWaitPodKeywords", return_value=wait):
+        with pytest.raises(TimeoutError):
+            keywords.wait_for_agent_ready(timeout=30)
+
+
+def test_missing_crds_are_reported_and_fail_the_validation():
+    """CRDs that are not registered are listed, and the validation fails until all are present."""
+    keywords = _keywords()
+    crds = NonCallableMagicMock()
+    present = set(EXPECTED_CRDS) - {"tuningconfigs.starlingx.io"}
+    crds.get_crds.return_value.is_crd_present = lambda name: name in present
+    with patch(f"{MODULE}.KubectlGetCrdKeywords", return_value=crds):
+        assert keywords.get_missing_crds() == ["tuningconfigs.starlingx.io"]
+        with pytest.raises(Exception, match="Validation Failed"):
+            keywords.validate_crds_registered()
+        present.add("tuningconfigs.starlingx.io")
+        keywords.validate_crds_registered()
+
+
+def _wait_for_webhooks(keywords: MachineOperatorKeywords, validating: KubectlWebhookConfigurationObject | None, mutating: KubectlWebhookConfigurationObject | None) -> NonCallableMagicMock:
+    """Run wait_for_webhooks_ready with stand-in rollout and webhook configuration keywords.
+
+    Args:
+        keywords (MachineOperatorKeywords): The keywords under test.
+        validating (KubectlWebhookConfigurationObject | None): Validating configuration returned by name.
+        mutating (KubectlWebhookConfigurationObject | None): Mutating configuration returned by name.
+
+    Returns:
+        NonCallableMagicMock: The rollout keywords stand-in.
+    """
+    rollout = NonCallableMagicMock()
+    webhooks = NonCallableMagicMock()
+    webhooks.get_validating_webhook_configurations.return_value.get_webhook_configuration = lambda name: validating if name == "rel-validating" else None
+    webhooks.get_mutating_webhook_configurations.return_value.get_webhook_configuration = lambda name: mutating if name == "rel-mutating" else None
+    with patch(f"{MODULE}.KubectlRolloutStatusKeywords", return_value=rollout), patch(f"{MODULE}.KubectlGetWebhookConfigurationsKeywords", return_value=webhooks):
+        keywords.wait_for_webhooks_ready(timeout=30)
+    return rollout
+
+
+def _configuration(name: str, count: int) -> KubectlWebhookConfigurationObject:
+    """Build a webhook configuration with a number of entries.
+
+    Args:
+        name (str): Configuration name.
+        count (int): Number of webhook entries.
+
+    Returns:
+        KubectlWebhookConfigurationObject: The configuration.
+    """
+    return KubectlWebhookConfigurationObject(name, "", [f"entry-{index}" for index in range(count)])
+
+
+def test_wait_for_webhooks_ready_passes_with_both_configurations():
+    """The webhook server rollout is awaited, then 7 validating and 1 mutating entries pass."""
+    rollout = _wait_for_webhooks(_keywords(), _configuration("rel-validating", 7), _configuration("rel-mutating", 1))
+    rollout.wait_for_deployment_rollout.assert_called_once_with("ns", "rel-webhook", 30)
+
+
+@pytest.mark.parametrize("validating_count, mutating_count", [(None, 1), (7, None), (6, 1), (7, 2)])
+def test_wait_for_webhooks_ready_fails_on_a_missing_configuration_or_wrong_count(validating_count: int | None, mutating_count: int | None):
+    """A missing configuration or a wrong number of entries fails the check."""
+    validating = None if validating_count is None else _configuration("rel-validating", validating_count)
+    mutating = None if mutating_count is None else _configuration("rel-mutating", mutating_count)
+    with pytest.raises(Exception, match="Validation Failed"):
+        _wait_for_webhooks(_keywords(), validating, mutating)
