@@ -1,9 +1,12 @@
+import time
+
 from pytest import FixtureRequest, mark
 
 from framework.logging.automation_logger import get_logger
 from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains
 from keywords.cloud_platform.etcd.etcd_address_keywords import EtcdAddressKeywords
 from keywords.cloud_platform.etcd.etcd_keywords import ETCD_EXPECTED_MEMBER_COUNT, EtcdKeywords
+from keywords.cloud_platform.fault_management.alarms.alarm_list_keywords import AlarmListKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
@@ -14,6 +17,7 @@ from keywords.network.ip_address_keywords import IPAddressKeywords
 ETCD_RECOVERY_TIMEOUT = 120
 CONTROLLER_REBOOT_TIMEOUT = 1800
 API_RECOVERY_TIMEOUT = 300
+SWACT_CYCLES = 3
 
 
 def get_etcd_process_count(host_name: str) -> int:
@@ -58,6 +62,23 @@ def cleanup_swact_back_to_initial_controller(initial_active_name: str) -> None:
 
     host_list_keywords.wait_for_host_availability(initial_active_name, ["available"], timeout=CONTROLLER_REBOOT_TIMEOUT)
     SystemHostSwactKeywords(ssh_connection).host_swact()
+
+
+def cleanup_etcd_key(endpoints: list[str], key: str) -> None:
+    """
+    Deletes a test key from etcd and fails the teardown when the key was not deleted
+
+    The finalizer is only registered once the key was written, so exactly one key is expected to be deleted.
+    Any other count means the key was lost or left behind.
+
+    Args:
+        endpoints (list[str]): the client urls of every expected etcd member
+        key (str): the key to delete
+    """
+    get_logger().log_teardown_step(f"Delete test key {key} from etcd")
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    deleted_count = EtcdKeywords(ssh_connection, endpoints=endpoints).delete(key)
+    validate_equals(deleted_count, 1, f"Validate that the test key {key} was deleted from etcd")
 
 
 @mark.p2
@@ -177,3 +198,77 @@ def test_floating_etcd_member_migrates_across_swact(request: FixtureRequest):
         "Validate that the Kubernetes API is available after SWACT",
         timeout=API_RECOVERY_TIMEOUT,
     )
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_repeated_swact_committed_write_survival(request: FixtureRequest):
+    """
+    Verifies that committed etcd writes survive repeated SWACT cycles, with the cluster remaining healthy and no alarms raised.
+
+    Preconditions:
+        - Healthy AIO-DX system with a 3-member etcd cluster
+        - Both controllers unlocked, enabled and available
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Record the baseline alarms and build the etcd endpoints
+
+    Test Steps:
+        1. Writing test key into etcd
+        2. Performing SWACT, then validating the test key and the etcd member health, once per cycle (3 cycles)
+        3. Final validation: no new alarms and all members healthy
+
+    Teardown:
+        - Delete the test key written into etcd
+        - Swact back to the initial active controller if it is no longer the active one
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
+
+    # The alarms already raised before the test starts are recorded, so the final check asks for
+    # no new alarm rather than a completely alarm free system, which would fail on a lab that was
+    # already carrying an unrelated alarm (for example a minor NTP reachability alarm).
+    # An alarm is identified by its ID together with the entity it was raised on, because the same ID
+    # can be raised on a different entity and that must count as a new alarm.
+    baseline_alarms = {(alarm.get_alarm_id(), alarm.get_entity_id()) for alarm in AlarmListKeywords(active_ssh).alarm_list()}
+    get_logger().log_info(f"The alarms already raised before the test starts are {sorted(baseline_alarms)}")
+    initial_active_name = SystemHostListKeywords(active_ssh).get_active_controller().get_host_name()
+    test_key = "/ha-test/swact-survival"
+    test_value = f"swact-survival-{int(time.time())}"
+
+    # An odd number of SWACT cycles leaves the opposite controller active, so the lab is returned to the
+    # controller that was active when the test started. The key is deleted by its own finalizer, which is
+    # registered once the key is written.
+    request.addfinalizer(lambda: cleanup_swact_back_to_initial_controller(initial_active_name))
+
+    get_logger().log_test_case_step("Writing test key into etcd")
+    EtcdKeywords(active_ssh, endpoints=endpoints).put(test_key, test_value)
+    request.addfinalizer(lambda: cleanup_etcd_key(endpoints, test_key))
+    for cycle in range(SWACT_CYCLES):
+        get_logger().log_test_case_step(f"SWACT cycle {cycle + 1}/{SWACT_CYCLES}: performing SWACT")
+        current_ssh = LabConnectionKeywords().get_active_controller_ssh()
+        # This connection is used across the SWACT, when the floating address starts answering with the other controller's host key.
+        current_ssh.set_accept_changed_host_key(True)
+        SystemHostSwactKeywords(current_ssh).host_swact()
+        new_ssh = LabConnectionKeywords().get_active_controller_ssh()
+        observed_value = EtcdKeywords(new_ssh, endpoints=endpoints).get(test_key)
+        validate_equals(observed_value, test_value, f"Validate that test key is unchanged after SWACT cycle {cycle + 1}")
+        EtcdKeywords(new_ssh, endpoints=endpoints).wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+    get_logger().log_test_case_step("Final validation: no new alarms and all members healthy")
+    final_ssh = LabConnectionKeywords().get_active_controller_ssh()
+
+    def _new_alarms() -> list:
+        final_alarms = {(alarm.get_alarm_id(), alarm.get_entity_id()) for alarm in AlarmListKeywords(final_ssh).alarm_list()}
+        return sorted(final_alarms - baseline_alarms)
+
+    # Transient alarms raised by the last SWACT are given time to clear, so the check polls until no new alarm remains.
+    validate_equals_with_retry(
+        _new_alarms,
+        [],
+        f"Validate that no new alarm was raised by {SWACT_CYCLES} SWACT cycles, the alarms before the test were {sorted(baseline_alarms)}",
+        timeout=API_RECOVERY_TIMEOUT,
+        polling_sleep_time=15,
+    )
+    EtcdKeywords(final_ssh, endpoints=endpoints).wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
