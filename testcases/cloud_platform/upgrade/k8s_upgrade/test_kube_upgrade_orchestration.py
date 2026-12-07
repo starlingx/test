@@ -92,10 +92,15 @@ def test_kubernetes_upgrade(request: FixtureRequest) -> None:
     # Determine target version: use config value if set, otherwise pick the highest available
     target_version = kubernetes_upgrade_config.resolve_target_version(available_kube_version)
     get_logger().log_info(f"Resolved target Kubernetes version: {target_version}")
+    config_file = kubernetes_upgrade_config.get_config_file()
+    if kubernetes_upgrade_config.is_k8_target_version_set():
+        get_logger().log_info(f"Target Kubernetes version source: k8_target_version in {config_file}")
+    else:
+        get_logger().log_info(f"Target Kubernetes version source: highest available version, because k8_target_version is not set in {config_file}")
 
     # Step 4: Validate the target version is actually available for upgrade
     get_logger().log_test_case_step("Check target kubernetes version is in available kubernetes list")
-    validate_list_contains(target_version, available_kube_version, "Target Kubernetes version is in available kubernetes list")
+    validate_list_contains(target_version, available_kube_version, f"Target Kubernetes version {target_version} is in available kubernetes list {available_kube_version}")
 
     # Step 5: Resolve instance-action, guarding against 'migrate' on a simplex system.
     # 'migrate' is invalid on a single-controller system - sw-manager rejects it with
