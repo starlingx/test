@@ -17,7 +17,8 @@ from keywords.cloud_platform.system.application.system_application_upload_keywor
 from keywords.files.file_keywords import FileKeywords
 from keywords.linux.date.date_keywords import DateKeywords
 from testcases.cloud_platform.regression.k8s_operator_framework.helper_k8s_operator_framework import (
-    cleanup_app,
+    cleanup_apps_and_refresh,
+    cleanup_leftover_apps,
     download_docker_images_to_local_registry,
     refresh_ostree_and_sysinv,
     setup_input_object_and_upload,
@@ -61,8 +62,17 @@ def test_check_apply_dependency_between_apps(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name, dependent_app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[dependent_app_name, app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name}, {dependent_app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name, dependent_app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name} and {dependent_app_name} to active controller")
@@ -83,13 +93,6 @@ def test_check_apply_dependency_between_apps(request: FixtureRequest):
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        cleanup_app(dependent_app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check for logs in sysinv.log that the dependent application starts uploading
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
@@ -127,8 +130,17 @@ def test_check_ignore_dependency_between_apps(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name, dependent_app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[dependent_app_name, app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name}, {dependent_app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name, dependent_app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name} and {dependent_app_name} to active controller")
@@ -148,13 +160,6 @@ def test_check_ignore_dependency_between_apps(request: FixtureRequest):
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        cleanup_app(dependent_app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check for logs in sysinv.log that the application has a dependent app
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
@@ -188,8 +193,17 @@ def test_check_warn_dependency_between_apps(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name, dependent_app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[dependent_app_name, app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name}, {dependent_app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name, dependent_app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name} and {dependent_app_name} to active controller")
@@ -210,13 +224,6 @@ def test_check_warn_dependency_between_apps(request: FixtureRequest):
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        cleanup_app(dependent_app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check for logs in sysinv.log that the application has a dependent app
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
@@ -247,8 +254,17 @@ def test_check_default_dependency_between_apps(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy app {app_name} to active controller")
@@ -265,12 +281,6 @@ def test_check_default_dependency_between_apps(request: FixtureRequest):
     system_application_upload_input.set_tar_file_path(f"{base_path}{app_name}-{app_version}.tgz")
     with pytest.raises(AssertionError):
         SystemApplicationUploadKeywords(ssh_connection).system_application_upload(system_application_upload_input)
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check for logs in sysinv.log that the application failed to upload
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
@@ -300,8 +310,17 @@ def test_error_apply_dependency_between_apps(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name, dependent_app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[dependent_app_name, app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name}, {dependent_app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name, dependent_app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name} and {dependent_app_name} to active controller")
@@ -322,13 +341,6 @@ def test_error_apply_dependency_between_apps(request: FixtureRequest):
     system_applications = SystemApplicationListKeywords(ssh_connection).get_system_application_list()
     validate_str_contains(system_applications.get_application(app_name).get_progress(), f"This app depends on the following missing apps: {dependent_app_name} (compatible version(s): 1.0-\d+)", f"{app_name} progress validation. Please install them and try to apply again.")
     validate_equals(system_applications.get_application(app_name).get_status(), SystemApplicationStatusEnum.APPLY_FAILED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        cleanup_app(dependent_app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check for logs in sysinv.log that the application failed to apply
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
@@ -378,8 +390,17 @@ def test_check_multiple_app_apply_dependency_between_apps(request: FixtureReques
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name, dependent_app_name, other_dependent_app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[other_dependent_app_name, dependent_app_name, app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name}, {dependent_app_name}, {other_dependent_app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name, dependent_app_name, other_dependent_app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name}, {dependent_app_name} and {other_dependent_app_name} to active controller")
@@ -401,14 +422,6 @@ def test_check_multiple_app_apply_dependency_between_apps(request: FixtureReques
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        cleanup_app(dependent_app_name, ssh_connection)
-        cleanup_app(other_dependent_app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check for logs in sysinv.log that the dependent applications starts uploading
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
@@ -451,8 +464,17 @@ def test_check_multiple_app_error_dependency_between_apps(request: FixtureReques
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name, dependent_app_name, other_dependent_app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[other_dependent_app_name, dependent_app_name, app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name}, {dependent_app_name}, {other_dependent_app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name, dependent_app_name, other_dependent_app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name}, {dependent_app_name} and {other_dependent_app_name} to active controller")
@@ -473,14 +495,6 @@ def test_check_multiple_app_error_dependency_between_apps(request: FixtureReques
     system_applications = SystemApplicationListKeywords(ssh_connection).get_system_application_list()
     validate_str_contains(system_applications.get_application(app_name).get_progress(), f"This app depends on the following missing apps: {dependent_app_name} (compatible version(s): 1.0-\d+)", f"{app_name} progress validation. Please install them and try to apply again.")
     validate_equals(system_applications.get_application(app_name).get_status(), SystemApplicationStatusEnum.APPLY_FAILED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        cleanup_app(dependent_app_name, ssh_connection)
-        cleanup_app(other_dependent_app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
 
 def test_check_exact_version_apply_dependency_between_apps(request: FixtureRequest):
@@ -504,8 +518,17 @@ def test_check_exact_version_apply_dependency_between_apps(request: FixtureReque
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name, dependent_app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[dependent_app_name, app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name}, {dependent_app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name, dependent_app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name} and {dependent_app_name} to active controller")
@@ -526,13 +549,6 @@ def test_check_exact_version_apply_dependency_between_apps(request: FixtureReque
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        cleanup_app(dependent_app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check for logs in sysinv.log that the dependent application starts uploading
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
@@ -570,8 +586,17 @@ def test_check_exact_version_non_existent_apply_dependency_between_apps(request:
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name, dependent_app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[dependent_app_name, app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name}, {dependent_app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name, dependent_app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name} and {dependent_app_name} to active controller")
@@ -592,13 +617,6 @@ def test_check_exact_version_non_existent_apply_dependency_between_apps(request:
     system_applications = SystemApplicationListKeywords(ssh_connection).get_system_application_list()
     validate_str_contains(system_applications.get_application(app_name).get_progress(), "Failed to apply dependent apps. Check sysinv logs for details.", f"{app_name} progress validation. Please install them and try to apply again.")
     validate_equals(system_applications.get_application(app_name).get_status(), SystemApplicationStatusEnum.APPLY_FAILED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        cleanup_app(dependent_app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check for logs in sysinv.log that the dependent application was not found
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
@@ -631,8 +649,17 @@ def test_check_app_dependency_manual_app_update_scenario(request: FixtureRequest
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name_a, app_name_b], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_name_a, app_name_b])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name_a}, {app_name_b} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name_a, app_name_b], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name_a} versions ({app_version} and {app_version_update}) and {app_name_b} to active controller")
@@ -662,13 +689,6 @@ def test_check_app_dependency_manual_app_update_scenario(request: FixtureRequest
     system_application_update_input.set_app_name(app_name_a)
     system_application_update_input.set_tar_file_path(f"{base_path}{app_name_a}-{app_version_update}.tgz")
     SystemApplicationUpdateKeywords(ssh_connection).system_application_update(system_application_update_input)
-
-    def remove_apps():
-        cleanup_app(app_name_a, ssh_connection)
-        cleanup_app(app_name_b, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check for logs in sysinv.log that the dependent application starts uploading
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
@@ -714,8 +734,17 @@ def test_check_dependency_in_three_apps_scenario(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name_a, app_name_b, app_name_c], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_name_a, app_name_b, app_name_c])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name_a}, {app_name_b}, {app_name_c} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name_a, app_name_b, app_name_c], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name_a}, {app_name_b} and {app_name_c} to active controller")
@@ -741,14 +770,6 @@ def test_check_dependency_in_three_apps_scenario(request: FixtureRequest):
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name_c, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name_a, ssh_connection)
-        cleanup_app(app_name_b, ssh_connection)
-        cleanup_app(app_name_c, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check all apps were applied
     get_logger().log_test_case_step("Check all apps are applied")
@@ -791,8 +812,17 @@ def test_check_direct_circular_dependency_between_apps(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name_a, app_name_b], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_name_a, app_name_b])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name_a}, {app_name_b} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name_a, app_name_b], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name_a} and {app_name_b} to active controller")
@@ -817,13 +847,6 @@ def test_check_direct_circular_dependency_between_apps(request: FixtureRequest):
     # Verifies the app is not present in the system
     system_applications = SystemApplicationListKeywords(ssh_connection).get_system_application_list()
     validate_equals(system_applications.is_in_application_list(app_name_a), False, f"The {app_name_a} application should not be already uploaded/applied on the system")
-
-    def remove_apps():
-        cleanup_app(app_name_a, ssh_connection)
-        cleanup_app(app_name_b, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Check for logs in sysinv.log that the application failed to apply
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
@@ -856,8 +879,17 @@ def test_check_indirect_circular_dependency_between_apps(request: FixtureRequest
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name_a, app_name_b, app_name_c], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_name_a, app_name_b, app_name_c])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name_a}, {app_name_b}, {app_name_c} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name_a, app_name_b, app_name_c], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_name_a}, {app_name_b} and {app_name_c} to active controller")
@@ -885,14 +917,6 @@ def test_check_indirect_circular_dependency_between_apps(request: FixtureRequest
     validate_equals(system_applications.is_in_application_list(app_name_a), False, f"The {app_name_a} application should not be already uploaded/applied on the system")
     validate_equals(system_applications.is_in_application_list(app_name_b), False, f"The {app_name_b} application should not be already uploaded/applied on the system")
 
-    def remove_apps():
-        cleanup_app(app_name_a, ssh_connection)
-        cleanup_app(app_name_b, ssh_connection)
-        cleanup_app(app_name_c, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
-
     # Check for logs in sysinv.log that the application failed to apply
     end_date_time = DateKeywords(ssh_connection).get_current_datetime()
     file_keywords = FileKeywords(ssh_connection)
@@ -918,8 +942,17 @@ def test_apps_dependency_class_support_critical(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard file to the active controller
     get_logger().log_test_case_step(f"Copy app {app_name} to active controller")
@@ -937,12 +970,6 @@ def test_apps_dependency_class_support_critical(request: FixtureRequest):
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
 
 def test_apps_dependency_class_support_discovery(request: FixtureRequest):
@@ -963,8 +990,17 @@ def test_apps_dependency_class_support_discovery(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard file to the active controller
     get_logger().log_test_case_step(f"Copy app {app_name} to active controller")
@@ -982,12 +1018,6 @@ def test_apps_dependency_class_support_discovery(request: FixtureRequest):
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
 
 def test_apps_dependency_class_support_optional(request: FixtureRequest):
@@ -1008,8 +1038,17 @@ def test_apps_dependency_class_support_optional(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard file to the active controller
     get_logger().log_test_case_step(f"Copy app {app_name} to active controller")
@@ -1027,12 +1066,6 @@ def test_apps_dependency_class_support_optional(request: FixtureRequest):
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
 
 def test_apps_dependency_class_support_reporting(request: FixtureRequest):
@@ -1053,8 +1086,17 @@ def test_apps_dependency_class_support_reporting(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard file to the active controller
     get_logger().log_test_case_step(f"Copy app {app_name} to active controller")
@@ -1072,12 +1114,6 @@ def test_apps_dependency_class_support_reporting(request: FixtureRequest):
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
 
 def test_apps_dependency_class_support_storage(request: FixtureRequest):
@@ -1098,8 +1134,17 @@ def test_apps_dependency_class_support_storage(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_name])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the dashboard file to the active controller
     get_logger().log_test_case_step(f"Copy app {app_name} to active controller")
@@ -1117,9 +1162,3 @@ def test_apps_dependency_class_support_storage(request: FixtureRequest):
     validate_not_equals(system_application_object, None, "System application object should not be None")
     validate_equals(system_application_object.get_name(), app_name, "Application name validation")
     validate_equals(system_application_object.get_status(), SystemApplicationStatusEnum.APPLIED.value, "Application status validation")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
