@@ -4,10 +4,14 @@ As of the 27.03 release only the cgroup v2 unified hierarchy is supported.
 These keywords validate that a system is correctly configured for cgroup v2.
 """
 
+import shlex
+
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import validate_equals, validate_str_contains
+from framework.validation.validation import validate_equals, validate_list_contains, validate_str_contains
 from keywords.base_keyword import BaseKeyword
+from keywords.cloud_platform.cgroup.object.cgroup_directory_listing_output import CgroupDirectoryListingOutput
+from keywords.cloud_platform.cgroup.object.cgroup_subtree_control_output import CgroupSubtreeControlOutput
 
 # Cgroup version constants. As of 27.03 only v2 is supported, but detection can
 # still report v1 so callers can detect it and fail with a clear message.
@@ -145,3 +149,66 @@ class CgroupKeywords(BaseKeyword):
         output = self.ssh_connection.send_as_sudo("systemctl is-active kubelet")
         status = output.strip() if isinstance(output, str) else output[0].strip()
         validate_equals(status, "active", "kubelet service is active")
+
+    def get_subtree_control(self, cgroup_directory: str) -> CgroupSubtreeControlOutput:
+        """Get the controllers enabled for the children of a cgroup directory.
+
+        Runs: sudo cat <cgroup_directory>/cgroup.subtree_control
+
+        Args:
+            cgroup_directory (str): Absolute path of the cgroup directory.
+
+        Returns:
+            CgroupSubtreeControlOutput: The parsed cgroup.subtree_control content.
+        """
+        output = self.ssh_connection.send_as_sudo(f"cat {shlex.quote(cgroup_directory)}/cgroup.subtree_control")
+        self.validate_success_return_code(self.ssh_connection)
+        return CgroupSubtreeControlOutput(output)
+
+    def validate_subtree_controllers(self, cgroup_directories: list[str], expected_controllers: list[str]) -> None:
+        """Validate that each cgroup directory enables the expected controllers in cgroup.subtree_control.
+
+        Runs: sudo cat <cgroup_directory>/cgroup.subtree_control for each directory.
+
+        Args:
+            cgroup_directories (list[str]): Absolute paths of the cgroup directories to check.
+            expected_controllers (list[str]): Controller names that must be enabled in each directory.
+        """
+        for cgroup_directory in cgroup_directories:
+            enabled_controllers = self.get_subtree_control(cgroup_directory).get_controllers()
+            get_logger().log_info(f"{cgroup_directory} subtree_control: {enabled_controllers}")
+            for controller in expected_controllers:
+                # Whole controller names are compared: "cpu" is a substring of "cpuset".
+                validate_list_contains(controller, enabled_controllers, f"{cgroup_directory} enables the '{controller}' controller")
+
+    def list_directory(self, directory_path: str) -> CgroupDirectoryListingOutput:
+        """List the entries of a cgroup directory, one name per entry.
+
+        Runs: sudo ls -1 <directory_path>
+
+        Args:
+            directory_path (str): Absolute path of the directory to list.
+
+        Returns:
+            CgroupDirectoryListingOutput: The parsed directory listing.
+        """
+        output = self.ssh_connection.send_as_sudo(f"ls -1 {shlex.quote(directory_path)}")
+        self.validate_success_return_code(self.ssh_connection)
+        return CgroupDirectoryListingOutput(output)
+
+    def get_pod_slices(self, kubepods_slice_path: str) -> CgroupDirectoryListingOutput:
+        """Get the entries of a kubepods slice and of each of its QoS (burstable, besteffort) slices.
+
+        Runs: sudo ls -1 <directory> for the kubepods slice and for each of its QoS slices.
+
+        Args:
+            kubepods_slice_path (str): Absolute path of the kubepods slice directory.
+
+        Returns:
+            CgroupDirectoryListingOutput: The combined listing, from which the pod slices can be read.
+        """
+        kubepods_listing = self.list_directory(kubepods_slice_path)
+        names = kubepods_listing.get_names()
+        for qos_slice in kubepods_listing.get_qos_slice_names():
+            names.extend(self.list_directory(f"{kubepods_slice_path}/{qos_slice}").get_names())
+        return CgroupDirectoryListingOutput(names)
