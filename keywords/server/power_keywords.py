@@ -190,6 +190,17 @@ class PowerKeywords(BaseKeyword):
         """
         return self.implementation.is_powered_off(host_name)
 
+    def is_subcloud_powered_off(self, subcloud_name: str) -> bool:
+        """Wait for all controllers of a subcloud to be powered off.
+
+        Args:
+            subcloud_name (str): The name of the subcloud to check.
+
+        Returns:
+            bool: True if every controller of the subcloud is powered off; False otherwise.
+        """
+        return self.implementation.is_subcloud_powered_off(subcloud_name)
+
     def power_cycle(self, host_name: str) -> None:
         """Power cycle the host.
 

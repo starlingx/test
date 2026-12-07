@@ -7,7 +7,7 @@ from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.base_keyword import BaseKeyword
-from keywords.bmc.ipmitool.bmc_credentials import resolve_bmc_credentials
+from keywords.bmc.ipmitool.bmc_credentials import BmcCredentials, resolve_bmc_credentials
 
 # Retry configuration for transient IPMI session failures
 _IPMI_POWER_CMD_MAX_RETRIES = 3
@@ -250,6 +250,25 @@ class IPMIToolChassisPowerKeywords(BaseKeyword):
         """
         return self._read_chassis_power_state_from_localhost(host_name) == "on"
 
+    def is_subcloud_chassis_power_off_from_localhost(self, subcloud_name: str) -> bool:
+        """Check, with ``ipmitool chassis power status`` run locally, that every controller of a subcloud is off.
+
+        Companion to :meth:`power_off_subcloud`. Each controller's BMC details are
+        resolved from the subcloud's own lab config, with the subcloud-level
+        bm_password as fallback. All controllers are queried, so the log shows the
+        state of each one. When a BMC cannot be queried its controller is not
+        confirmed off, so this returns False; callers that poll it simply try again.
+
+        Args:
+            subcloud_name (str): The name of the subcloud whose controllers to check.
+
+        Returns:
+            bool: True only if every controller's BMC reports "Chassis Power is off".
+        """
+        sc_config = ConfigurationManager.get_lab_config().get_subcloud(subcloud_name)
+        states = [self._read_chassis_power_state(controller.get_name(), resolve_bmc_credentials(controller, password_fallback_config=sc_config)) for controller in sc_config.get_controllers()]
+        return bool(states) and all(state == "off" for state in states)
+
     def _read_chassis_power_state_from_localhost(self, host_name: str) -> Optional[str]:
         """Read a host's chassis power state with ``ipmitool chassis power status`` run locally.
 
@@ -262,21 +281,29 @@ class IPMIToolChassisPowerKeywords(BaseKeyword):
         """
         lab_config = ConfigurationManager.get_lab_config()
         node = lab_config.get_node(host_name)
-        bmc = resolve_bmc_credentials(node, password_fallback_config=lab_config)
-        bm_ip = bmc.get_bm_ip()
+        return self._read_chassis_power_state(host_name, resolve_bmc_credentials(node, password_fallback_config=lab_config))
 
+    def _read_chassis_power_state(self, host_name: str, bmc: BmcCredentials) -> Optional[str]:
+        """Run ``ipmitool chassis power status`` locally against the given BMC.
+
+        Args:
+            host_name (str): The host name, used in log messages.
+            bmc (BmcCredentials): Resolved BMC credentials for the host (from ``resolve_bmc_credentials``).
+
+        Returns:
+            Optional[str]: "on" or "off" as reported by the BMC, or None if the
+            command failed, timed out or printed something unrecognised.
+        """
+        bm_ip = bmc.get_bm_ip()
         cmd = ["ipmitool", "-I", "lanplus", "-H", bm_ip, "-U", bmc.get_bm_username(), "-P", bmc.get_bm_password(), "chassis", "power", "status"]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=_IPMI_STATUS_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             get_logger().log_info(f"ipmitool chassis power status for {host_name} ({bm_ip}) timed out after {_IPMI_STATUS_TIMEOUT_SECONDS}s")
             return None
-
         get_logger().log_info(f"ipmitool chassis power status for {host_name} ({bm_ip}) " f"rc={result.returncode} out={result.stdout.strip()} err={result.stderr.strip()}")
-
         if result.returncode != 0:
             return None
-
         output = result.stdout.lower()
         if "chassis power is off" in output:
             return "off"

@@ -308,6 +308,23 @@ class PowerKeywordsImplementation:
 
         return False
 
+    def is_subcloud_powered_off(self, subcloud_name: str) -> bool:
+        """Wait for all controllers of a subcloud to be powered off, as reported by their BMCs.
+
+        Args:
+            subcloud_name (str): The name of the subcloud to check.
+
+        Returns:
+            bool: True if every controller's chassis power is off within the timeout; False otherwise.
+        """
+        ipmi_keywords = IPMIToolChassisPowerKeywords(self.ssh_connection, None)
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            if ipmi_keywords.is_subcloud_chassis_power_off_from_localhost(subcloud_name):
+                return True
+            time.sleep(5)
+        return False
+
     def power_cycle(self, host_name: str) -> None:
         """Power cycle the host.
 
