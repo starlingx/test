@@ -16,6 +16,7 @@ from keywords.cloud_platform.dcmanager.subcloud_deployment_assets_keywords impor
 from keywords.cloud_platform.dcmanager.subcloud_picker_keywords import SubcloudPickerKeywords
 from keywords.cloud_platform.health.health_keywords import HealthKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
+from keywords.cloud_platform.system.show.system_show_keywords import SystemShowKeywords
 from keywords.cloud_platform.yaml.deployment_assets_yaml import DeploymentAssetsHandler
 from keywords.files.file_keywords import FileKeywords
 from keywords.server.power_keywords import PowerKeywords
@@ -557,3 +558,169 @@ def test_bootstrap_replay_after_successful_bootstrap(request):
     get_logger().log_test_case_step(f"Validate subcloud '{subcloud_name}' health")
     subcloud_ssh = LabConnectionKeywords().get_subcloud_ssh(subcloud_name)
     HealthKeywords(subcloud_ssh).validate_healty_cluster()
+
+
+@mark.p3
+@mark.lab_has_subcloud
+def test_install_failure_resume(request):
+    """Resume the subcloud deployment after the install phase fails.
+
+    Overrides the miniboot.cfg kickstart on the system controller with a faulty copy so
+    the subcloud install fails, validates the subcloud reports install-failed, removes
+    the override, then resumes the deployment through to complete. Does not test
+    failures in other phases.
+
+    Setup:
+        - Get active-controller SSH connection
+        - Select an undeployed subcloud (removing a deployed one if needed)
+        - Determine the system controller software version
+        - Create an install-values file with shortened install wait timeouts
+
+    Test Steps:
+        1. Inject a fault into the miniboot.cfg kickstart override
+        2. Execute phased deploy create
+        3. Execute phased deploy install and validate the subcloud reaches install-
+           failed
+        4. Remove the miniboot.cfg kickstart override
+        5. Resume the deployment and validate the subcloud reaches complete
+        6. Manage the subcloud
+        7. Validate the subcloud sync status is in-sync
+        8. Validate the subcloud cluster health
+
+    Teardown:
+        - Delete the install-values file with shortened wait timeouts
+        - Delete the miniboot.cfg kickstart override
+    """
+    primary_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    file_kw = FileKeywords(primary_ssh)
+    subcloud_name = get_undeployed_subcloud_name()
+    dcm_sc_deploy_kw = DCManagerSubcloudDeployKeywords(primary_ssh)
+    dcm_sc_manager_kw = DcManagerSubcloudManagerKeywords(primary_ssh)
+    dcm_sc_list_kw = DcManagerSubcloudListKeywords(primary_ssh)
+
+    get_logger().log_setup_step("Determine the system controller software version")
+    sw_version = SystemShowKeywords(primary_ssh).system_show().get_system_show_object().get_software_version()
+    get_logger().log_info(f"System controller software version: {sw_version}")
+
+    miniboot_cfg = "miniboot.cfg"
+    miniboot_file = f"/var/www/pages/feed/rel-{sw_version}/kickstart/{miniboot_cfg}"
+    override_dir = "/var/miniboot/kickstart-override"
+    faulty_miniboot_file = f"{override_dir}/{miniboot_cfg}"
+
+    def clean_up_miniboot_override():
+        if file_kw.file_exists(faulty_miniboot_file):
+            file_kw.delete_file(faulty_miniboot_file)
+
+    request.addfinalizer(clean_up_miniboot_override)
+
+    get_logger().log_setup_step("Create install-values file with shortened install wait timeouts")
+    # Install-values overrides read by the install.yml playbook. The injected miniboot fault means the subcloud
+    # never opens port 22, so the playbook would otherwise wait boot_wait_time=600s + wait_for_timeout=3600s.
+    # Used only for the install that is expected to fail; the resume uses the original install-values file.
+    fast_fail_boot_wait_time_seconds = 60
+    fast_fail_wait_for_timeout_seconds = 900
+    install_file = ConfigurationManager.get_deployment_assets_config().get_subcloud_deployment_assets(subcloud_name).get_install_file()
+    fast_fail_install_file = f"/tmp/{subcloud_name}_install_values_fast_fail.yaml"
+
+    def clean_up_fast_fail_install_file():
+        get_logger().log_teardown_step(f"Delete install-values file '{fast_fail_install_file}'")
+        if file_kw.file_exists(fast_fail_install_file):
+            file_kw.delete_file(fast_fail_install_file)
+
+    request.addfinalizer(clean_up_fast_fail_install_file)
+    file_kw.copy_file(install_file, fast_fail_install_file)
+    # Leading newline guards against a source file with no trailing newline
+    file_kw.append_to_file(fast_fail_install_file, f"\nboot_wait_time: {fast_fail_boot_wait_time_seconds}\nwait_for_timeout: {fast_fail_wait_for_timeout_seconds}")
+
+    temp_miniboot_file = f"/tmp/{miniboot_cfg}"
+    file_kw.copy_file(miniboot_file, temp_miniboot_file)
+    get_logger().log_test_case_step(f"Inject fault into the {miniboot_cfg} override")
+    file_kw.replace_line_matching(temp_miniboot_file, r"^\. /tmp/lat/ks_functions\.sh.*", '&\\nreport_failure_with_msg "Injected Fault"')
+    file_kw.create_directory_with_sudo(override_dir)
+    file_kw.move_file(temp_miniboot_file, faulty_miniboot_file, sudo=True)
+
+    get_logger().log_info(f"dcmanager subcloud deploy create {subcloud_name}.")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_create(subcloud_name)
+
+    get_logger().log_info(f"dcmanager subcloud deploy install {subcloud_name}.")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_install(subcloud_name, wait_for_status=False, install_file=fast_fail_install_file)
+    dcm_sc_list_kw.validate_subcloud_status(subcloud_name, "install-failed")
+
+    clean_up_miniboot_override()
+
+    get_logger().log_info(f"dcmanager subcloud deploy resume {subcloud_name}.")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_resume(subcloud_name, install_file=install_file)
+
+    get_logger().log_info(f"dcmanager subcloud manage {subcloud_name}.")
+    dcmanager_subcloud_manage_output = dcm_sc_manager_kw.get_dcmanager_subcloud_manage(subcloud_name, timeout=60)
+    manage_status = dcmanager_subcloud_manage_output.get_dcmanager_subcloud_manage_object().get_management()
+    get_logger().log_info(f"The management state of the subcloud {subcloud_name} is {manage_status}")
+
+    get_logger().log_test_case_step(f"Validate subcloud '{subcloud_name}' sync status is in-sync")
+    dcm_sc_list_kw.validate_subcloud_sync_status(subcloud_name, "in-sync")
+
+    get_logger().log_test_case_step(f"Validate subcloud '{subcloud_name}' health")
+    subcloud_ssh = LabConnectionKeywords().get_subcloud_ssh(subcloud_name)
+    HealthKeywords(subcloud_ssh).validate_healty_cluster()
+
+
+@mark.p3
+@mark.lab_has_subcloud
+def test_subcloud_install_timeout(request):
+    """Verify the subcloud install fails when the install wait timeouts expire.
+
+    Runs the install phase with install-values overrides that shorten the wait for the
+    subcloud to boot and open SSH, so the wait expires before the install can finish,
+    and validates the subcloud reports install-failed. Does not inject an install fault
+    and does not test resume after the failure.
+
+    Setup:
+        - Get active-controller SSH connection
+        - Select an undeployed subcloud (removing a deployed one if needed)
+        - Create an install-values file with shortened wait timeouts
+
+    Test Steps:
+        1. Execute phased deploy create
+        2. Execute phased deploy install with the shortened timeouts and validate the
+           subcloud reaches install-failed
+
+    Teardown:
+        - Delete the install-values file with shortened timeouts
+    """
+    get_logger().log_setup_step("Get active controller SSH connection")
+    primary_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    file_kw = FileKeywords(primary_ssh)
+
+    get_logger().log_setup_step("Select an undeployed subcloud")
+    subcloud_name = get_undeployed_subcloud_name()
+    get_logger().log_info(f"Selected subcloud: {subcloud_name}")
+
+    dcm_sc_deploy_kw = DCManagerSubcloudDeployKeywords(primary_ssh)
+    dcm_sc_list_kw = DcManagerSubcloudListKeywords(primary_ssh)
+
+    # Install-values overrides read by the install.yml playbook. A real install takes far longer than these
+    # waits, so the playbook times out waiting for the subcloud to come up on SSH.
+    short_boot_wait_time_seconds = 60
+    short_wait_for_timeout_seconds = 300
+    install_file = ConfigurationManager.get_deployment_assets_config().get_subcloud_deployment_assets(subcloud_name).get_install_file()
+    short_timeout_install_file = f"/tmp/{subcloud_name}_install_values_short_timeout.yaml"
+
+    def clean_up_short_timeout_install_file():
+        get_logger().log_teardown_step(f"Delete install-values file '{short_timeout_install_file}'")
+        if file_kw.file_exists(short_timeout_install_file):
+            file_kw.delete_file(short_timeout_install_file)
+
+    request.addfinalizer(clean_up_short_timeout_install_file)
+
+    get_logger().log_setup_step("Create install-values file with shortened wait timeouts")
+    file_kw.copy_file(install_file, short_timeout_install_file)
+    # Leading newline guards against a source file with no trailing newline
+    file_kw.append_to_file(short_timeout_install_file, f"\nboot_wait_time: {short_boot_wait_time_seconds}\nwait_for_timeout: {short_wait_for_timeout_seconds}")
+    get_logger().log_info(f"boot_wait_time={short_boot_wait_time_seconds}s, wait_for_timeout={short_wait_for_timeout_seconds}s")
+
+    get_logger().log_test_case_step(f"Execute phased deploy create for subcloud '{subcloud_name}'")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_create(subcloud_name)
+
+    get_logger().log_test_case_step(f"Execute phased deploy install for subcloud '{subcloud_name}' with shortened timeouts and validate it reaches install-failed")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_install(subcloud_name, wait_for_status=False, install_file=short_timeout_install_file)
+    dcm_sc_list_kw.validate_subcloud_status(subcloud_name, "install-failed")
