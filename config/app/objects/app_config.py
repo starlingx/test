@@ -112,6 +112,24 @@ class AppConfig:
         self.nginx_ingress_controller_name = "nginx-ingress-controller"
         if "nginx_ingress_controller_name" in app_dict:
             self.nginx_ingress_controller_name = app_dict["nginx_ingress_controller_name"]
+        self.machine_operator_namespace = "machine-operator-system"
+        if "machine_operator_namespace" in app_dict:
+            self.machine_operator_namespace = app_dict["machine_operator_namespace"]
+        self.machine_operator_release_name = "machine-operator"
+        if "machine_operator_release_name" in app_dict:
+            self.machine_operator_release_name = app_dict["machine_operator_release_name"]
+        self.machine_operator_chart_ref = ""
+        if "machine_operator_chart_ref" in app_dict:
+            self.machine_operator_chart_ref = app_dict["machine_operator_chart_ref"]
+        self.machine_operator_chart_version = ""
+        if "machine_operator_chart_version" in app_dict:
+            self.machine_operator_chart_version = app_dict["machine_operator_chart_version"]
+        self.machine_operator_image_registry = ""
+        if "machine_operator_image_registry" in app_dict:
+            self.machine_operator_image_registry = app_dict["machine_operator_image_registry"]
+        self.machine_operator_image_tag = ""
+        if "machine_operator_image_tag" in app_dict:
+            self.machine_operator_image_tag = app_dict["machine_operator_image_tag"]
 
     def get_base_application_path(self) -> str:
         """
@@ -382,3 +400,57 @@ class AppConfig:
             dict: Copy of the audit test options; empty for existing configurations.
         """
         return self.auditd_test_options.copy()
+
+    def get_machine_operator_namespace(self) -> str:
+        """
+        Getter for the Machine Operator namespace
+
+        Returns:
+            str: the Machine Operator namespace
+        """
+        return self.machine_operator_namespace
+
+    def get_machine_operator_release_name(self) -> str:
+        """
+        Getter for the Machine Operator Helm release name
+
+        Returns:
+            str: the Machine Operator Helm release name
+        """
+        return self.machine_operator_release_name
+
+    def get_machine_operator_chart_ref(self) -> str:
+        """
+        Getter for the Machine Operator OCI chart reference (no default, set it in the lab's app config)
+
+        Returns:
+            str: the Machine Operator OCI chart reference, or "" if not set
+        """
+        return self.machine_operator_chart_ref
+
+    def get_machine_operator_chart_version(self) -> str:
+        """
+        Getter for the Machine Operator chart version (no default, set it in the lab's app config)
+
+        Returns:
+            str: the Machine Operator chart version, or "" if not set
+        """
+        return self.machine_operator_chart_version
+
+    def get_machine_operator_image_registry(self) -> str:
+        """
+        Getter for the registry path holding the Machine Operator images (no default, set it in the lab's app config)
+
+        Returns:
+            str: the registry path holding the Machine Operator images, or "" if not set
+        """
+        return self.machine_operator_image_registry
+
+    def get_machine_operator_image_tag(self) -> str:
+        """
+        Getter for the Machine Operator image tag (no default, set it in the lab's app config)
+
+        Returns:
+            str: the Machine Operator image tag, or "" if not set
+        """
+        return self.machine_operator_image_tag
