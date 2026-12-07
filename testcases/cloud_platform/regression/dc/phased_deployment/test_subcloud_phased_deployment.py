@@ -33,6 +33,14 @@ CONTROLLER_READY_TIMEOUT = 900
 CONTROLLER_READY_POLLING_INTERVAL = 30
 SERVICES_SETTLED_TIMEOUT = 600
 SERVICES_SETTLED_POLLING_INTERVAL = 15
+MINIBOOT_CFG = "miniboot.cfg"
+MINIBOOT_OVERRIDE_DIR = "/var/miniboot/kickstart-override"
+FAULTY_MINIBOOT_FILE = f"{MINIBOOT_OVERRIDE_DIR}/{MINIBOOT_CFG}"
+# Install wait timeouts for an install that is expected to fail. When the subcloud never opens SSH (for example
+# with the miniboot fault), the install.yml playbook would otherwise wait boot_wait_time=600s +
+# wait_for_timeout=3600s before reporting install-failed.
+FAST_FAIL_BOOT_WAIT_TIME_SECONDS = 60
+FAST_FAIL_WAIT_FOR_TIMEOUT_SECONDS = 900
 
 
 def _remove_subcloud(ssh_connection: SSHConnection, subcloud_name: str) -> None:
@@ -111,6 +119,75 @@ def cleanup_restore_active_controller(controller_name: str) -> None:
         swact_kw.wait_for_standby_available()
         swact_kw.ensure_controller_is_active(controller_name)
     swact_kw.wait_for_services_settled(timeout=SERVICES_SETTLED_TIMEOUT, poll_interval=SERVICES_SETTLED_POLLING_INTERVAL)
+
+
+def inject_install_fault(ssh_connection: SSHConnection) -> None:
+    """Override the miniboot kickstart so the next subcloud install fails.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to the active system controller.
+    """
+    file_kw = FileKeywords(ssh_connection)
+    sw_version = SystemShowKeywords(ssh_connection).system_show().get_system_show_object().get_software_version()
+    miniboot_file = f"/var/www/pages/feed/rel-{sw_version}/kickstart/{MINIBOOT_CFG}"
+    temp_miniboot_file = f"/tmp/{MINIBOOT_CFG}"
+
+    file_kw.copy_file(miniboot_file, temp_miniboot_file)
+    file_kw.replace_line_matching(temp_miniboot_file, r"^\. /tmp/lat/ks_functions\.sh.*", '&\\nreport_failure_with_msg "Injected Fault"')
+    file_kw.create_directory_with_sudo(MINIBOOT_OVERRIDE_DIR)
+    file_kw.move_file(temp_miniboot_file, FAULTY_MINIBOOT_FILE, sudo=True)
+
+
+def cleanup_install_fault(ssh_connection: SSHConnection) -> None:
+    """Remove the miniboot kickstart override if it exists.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to the active system controller.
+    """
+    get_logger().log_teardown_step("Remove miniboot kickstart override")
+    file_kw = FileKeywords(ssh_connection)
+    if file_kw.file_exists(FAULTY_MINIBOOT_FILE):
+        file_kw.delete_file(FAULTY_MINIBOOT_FILE)
+
+
+def create_fast_fail_install_file(
+    ssh_connection: SSHConnection,
+    subcloud_name: str,
+    fast_fail_install_file: str,
+    boot_wait_time_seconds: int = FAST_FAIL_BOOT_WAIT_TIME_SECONDS,
+    wait_for_timeout_seconds: int = FAST_FAIL_WAIT_FOR_TIMEOUT_SECONDS,
+) -> None:
+    """Create a copy of the subcloud install-values file with shortened install wait timeouts.
+
+    The copy is meant for an install that is expected to fail, so the failure is reported
+    in minutes instead of over an hour. Later phases should use the original file.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to the active system controller.
+        subcloud_name (str): Subcloud whose deployment asset install-values file is copied.
+        fast_fail_install_file (str): Remote path of the copy to create.
+        boot_wait_time_seconds (int): Value for boot_wait_time. Defaults to FAST_FAIL_BOOT_WAIT_TIME_SECONDS.
+        wait_for_timeout_seconds (int): Value for wait_for_timeout. Defaults to FAST_FAIL_WAIT_FOR_TIMEOUT_SECONDS.
+    """
+    file_kw = FileKeywords(ssh_connection)
+    install_file = ConfigurationManager.get_deployment_assets_config().get_subcloud_deployment_assets(subcloud_name).get_install_file()
+    file_kw.copy_file(install_file, fast_fail_install_file)
+    # Leading newline guards against a source file with no trailing newline
+    file_kw.append_to_file(fast_fail_install_file, f"\nboot_wait_time: {boot_wait_time_seconds}\nwait_for_timeout: {wait_for_timeout_seconds}")
+    get_logger().log_info(f"Created '{fast_fail_install_file}' with boot_wait_time={boot_wait_time_seconds}s, wait_for_timeout={wait_for_timeout_seconds}s")
+
+
+def cleanup_fast_fail_install_file(ssh_connection: SSHConnection, fast_fail_install_file: str) -> None:
+    """Delete the shortened-timeout install-values file if it exists.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to the active system controller.
+        fast_fail_install_file (str): Remote path of the file to delete.
+    """
+    get_logger().log_teardown_step(f"Delete install-values file '{fast_fail_install_file}'")
+    file_kw = FileKeywords(ssh_connection)
+    if file_kw.file_exists(fast_fail_install_file):
+        file_kw.delete_file(fast_fail_install_file)
 
 
 @mark.p0
@@ -653,23 +730,12 @@ def test_install_failure_resume(request):
     request.addfinalizer(clean_up_miniboot_override)
 
     get_logger().log_setup_step("Create install-values file with shortened install wait timeouts")
-    # Install-values overrides read by the install.yml playbook. The injected miniboot fault means the subcloud
-    # never opens port 22, so the playbook would otherwise wait boot_wait_time=600s + wait_for_timeout=3600s.
-    # Used only for the install that is expected to fail; the resume uses the original install-values file.
-    fast_fail_boot_wait_time_seconds = 60
-    fast_fail_wait_for_timeout_seconds = 900
+    # The shortened install-values file is used only for the install that is expected to fail;
+    # the resume uses the original install-values file.
     install_file = ConfigurationManager.get_deployment_assets_config().get_subcloud_deployment_assets(subcloud_name).get_install_file()
     fast_fail_install_file = f"/tmp/{subcloud_name}_install_values_fast_fail.yaml"
-
-    def clean_up_fast_fail_install_file():
-        get_logger().log_teardown_step(f"Delete install-values file '{fast_fail_install_file}'")
-        if file_kw.file_exists(fast_fail_install_file):
-            file_kw.delete_file(fast_fail_install_file)
-
-    request.addfinalizer(clean_up_fast_fail_install_file)
-    file_kw.copy_file(install_file, fast_fail_install_file)
-    # Leading newline guards against a source file with no trailing newline
-    file_kw.append_to_file(fast_fail_install_file, f"\nboot_wait_time: {fast_fail_boot_wait_time_seconds}\nwait_for_timeout: {fast_fail_wait_for_timeout_seconds}")
+    request.addfinalizer(lambda: cleanup_fast_fail_install_file(primary_ssh, fast_fail_install_file))
+    create_fast_fail_install_file(primary_ssh, subcloud_name, fast_fail_install_file)
 
     temp_miniboot_file = f"/tmp/{miniboot_cfg}"
     file_kw.copy_file(miniboot_file, temp_miniboot_file)
@@ -728,7 +794,6 @@ def test_subcloud_install_timeout(request):
     """
     get_logger().log_setup_step("Get active controller SSH connection")
     primary_ssh = LabConnectionKeywords().get_active_controller_ssh()
-    file_kw = FileKeywords(primary_ssh)
 
     get_logger().log_setup_step("Select an undeployed subcloud")
     subcloud_name = get_undeployed_subcloud_name()
@@ -737,25 +802,14 @@ def test_subcloud_install_timeout(request):
     dcm_sc_deploy_kw = DCManagerSubcloudDeployKeywords(primary_ssh)
     dcm_sc_list_kw = DcManagerSubcloudListKeywords(primary_ssh)
 
-    # Install-values overrides read by the install.yml playbook. A real install takes far longer than these
-    # waits, so the playbook times out waiting for the subcloud to come up on SSH.
-    short_boot_wait_time_seconds = 60
+    # A real install takes far longer than this wait, so the playbook times out waiting for the subcloud
+    # to come up on SSH. The shorter wait_for_timeout keeps the test faster than the helper default.
     short_wait_for_timeout_seconds = 300
-    install_file = ConfigurationManager.get_deployment_assets_config().get_subcloud_deployment_assets(subcloud_name).get_install_file()
     short_timeout_install_file = f"/tmp/{subcloud_name}_install_values_short_timeout.yaml"
-
-    def clean_up_short_timeout_install_file():
-        get_logger().log_teardown_step(f"Delete install-values file '{short_timeout_install_file}'")
-        if file_kw.file_exists(short_timeout_install_file):
-            file_kw.delete_file(short_timeout_install_file)
-
-    request.addfinalizer(clean_up_short_timeout_install_file)
+    request.addfinalizer(lambda: cleanup_fast_fail_install_file(primary_ssh, short_timeout_install_file))
 
     get_logger().log_setup_step("Create install-values file with shortened wait timeouts")
-    file_kw.copy_file(install_file, short_timeout_install_file)
-    # Leading newline guards against a source file with no trailing newline
-    file_kw.append_to_file(short_timeout_install_file, f"\nboot_wait_time: {short_boot_wait_time_seconds}\nwait_for_timeout: {short_wait_for_timeout_seconds}")
-    get_logger().log_info(f"boot_wait_time={short_boot_wait_time_seconds}s, wait_for_timeout={short_wait_for_timeout_seconds}s")
+    create_fast_fail_install_file(primary_ssh, subcloud_name, short_timeout_install_file, wait_for_timeout_seconds=short_wait_for_timeout_seconds)
 
     get_logger().log_test_case_step(f"Execute phased deploy create for subcloud '{subcloud_name}'")
     dcm_sc_deploy_kw.dcmanager_subcloud_deploy_create(subcloud_name)
@@ -1043,3 +1097,62 @@ def test_subcloud_deploy_abort_during_config_swact_resume(request):
     time_kpi_start_resume.log_elapsed_time(time.time(), "time taken subcloud deploy resume after swact")
     deploy_status = dcm_sc_list_kw.get_dcmanager_subcloud_list().get_subcloud_by_name(subcloud_name).get_deploy_status()
     validate_equals(deploy_status, "complete", "Subcloud deploy status after resume")
+
+
+@mark.p3
+@mark.lab_has_subcloud
+def test_subcloud_redeploy_after_install_failure(request):
+    """Redeploy a subcloud whose install failed.
+
+    Forces the subcloud install to fail, removes the fault, and redeploys the subcloud
+    with 'dcmanager subcloud redeploy'. Validates that the redeploy completes. Does not
+    test redeploy from other deploy states or with a different release.
+
+    Setup:
+        - Get active-controller SSH connection
+        - Select an undeployed subcloud (removing a deployed one if needed)
+        - Create an install-values file with shortened install wait timeouts
+        - Inject an install fault through the miniboot kickstart override
+
+    Test Steps:
+        1. Execute phased deploy create
+        2. Execute phased deploy install with the shortened install-values file without
+           waiting for completion and validate the subcloud reaches install-failed
+        3. Remove the injected install fault
+        4. Redeploy the subcloud and validate the subcloud reaches complete
+
+    Teardown:
+        - Remove the miniboot kickstart override
+        - Delete the install-values file with shortened wait timeouts
+    """
+    get_logger().log_setup_step("Get active controller SSH connection")
+    primary_ssh = LabConnectionKeywords().get_active_controller_ssh()
+
+    get_logger().log_setup_step("Select an undeployed subcloud")
+    subcloud_name = get_undeployed_subcloud_name()
+    get_logger().log_info(f"Selected subcloud: {subcloud_name}")
+
+    dcm_sc_deploy_kw = DCManagerSubcloudDeployKeywords(primary_ssh)
+    dcm_sc_list_kw = DcManagerSubcloudListKeywords(primary_ssh)
+
+    fast_fail_install_file = f"/tmp/{subcloud_name}_install_values_fast_fail.yaml"
+    request.addfinalizer(lambda: cleanup_fast_fail_install_file(primary_ssh, fast_fail_install_file))
+    get_logger().log_setup_step("Create install-values file with shortened install wait timeouts")
+    create_fast_fail_install_file(primary_ssh, subcloud_name, fast_fail_install_file)
+
+    request.addfinalizer(lambda: cleanup_install_fault(primary_ssh))
+    get_logger().log_setup_step("Inject an install fault through the miniboot kickstart override")
+    inject_install_fault(primary_ssh)
+
+    get_logger().log_test_case_step(f"Execute phased deploy create for subcloud '{subcloud_name}'")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_create(subcloud_name)
+
+    get_logger().log_test_case_step(f"Execute phased deploy install for subcloud '{subcloud_name}' with shortened timeouts and validate it fails")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_install(subcloud_name, wait_for_status=False, install_file=fast_fail_install_file)
+    dcm_sc_list_kw.validate_subcloud_status(subcloud_name, "install-failed")
+
+    get_logger().log_test_case_step("Remove the injected install fault")
+    cleanup_install_fault(primary_ssh)
+
+    get_logger().log_test_case_step(f"Redeploy subcloud '{subcloud_name}' and validate it reaches complete")
+    dcm_sc_deploy_kw.dcmanager_subcloud_redeploy(subcloud_name, wait_for_status=True)

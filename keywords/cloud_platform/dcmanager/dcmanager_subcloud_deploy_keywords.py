@@ -370,25 +370,28 @@ class DCManagerSubcloudDeployKeywords(BaseKeyword):
             return "\n".join(line.strip() for line in output)
         return output.strip() if isinstance(output, str) else str(output)
 
-    def dcmanager_subcloud_redeploy(self, subcloud_name: str, install_values: str, wait_for_status: bool):
-        """
-        Redeploy the subcloud using 'dcmanager subcloud redeploy' command.
+    def dcmanager_subcloud_redeploy(self, subcloud_name: str, install_values: Optional[str] = None, wait_for_status: bool = True, release_id: Optional[str] = None) -> None:
+        """Redeploys the subcloud using 'dcmanager subcloud redeploy'.
 
         Args:
             subcloud_name (str): subcloud name.
-            install_values (str): install-values.yml file path. Default to use install values file from deployment assets.
-            wait_for_status (bool): If true waits for a 'complete' status.
+            install_values (Optional[str]): install-values.yml file path. Defaults to the install values file from deployment assets.
+            wait_for_status (bool): If true, waits for a 'complete' status. Defaults to True.
+            release_id (Optional[str]): Optional release ID to redeploy the subcloud with.
         """
-
         # Get the subcloud config
         deployment_assets_config = ConfigurationManager.get_deployment_assets_config()
         sc_config = ConfigurationManager.get_lab_config().get_subcloud(subcloud_name)
         sc_assets = deployment_assets_config.get_subcloud_deployment_assets(subcloud_name)
-
         if not install_values:
             install_values = sc_assets.get_install_file()
-
         admin_creds = sc_config.get_admin_credentials()
-
-        cmd = f"dcmanager subcloud redeploy {subcloud_name} --install-values {install_values} --sysadmin-password {admin_creds} --bmc-password {admin_creds}"
-        print(cmd)
+        # The redeploy reimages controller-0, so the controllers must be powered off first (same as deploy install).
+        PowerKeywords(self.ssh_connection).power_off_subcloud(subcloud_name)
+        cmd = f"dcmanager subcloud redeploy {subcloud_name} --install-values {install_values} --sysadmin-password {admin_creds.get_password()} --bmc-password {sc_config.get_bm_password()}"
+        if release_id:
+            cmd += f" --release {release_id}"
+        self.ssh_connection.send(source_openrc(cmd))
+        self.validate_success_return_code(self.ssh_connection)
+        if wait_for_status:
+            DcManagerSubcloudListKeywords(self.ssh_connection).validate_subcloud_status(subcloud_name, "complete")
