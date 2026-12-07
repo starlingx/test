@@ -23,6 +23,7 @@ class KubernetesUpgradeConfig:
             raise
 
         kubernetes_upgrade_dict = json5.load(json_data)
+        self.config_file = config
         self.k8_target_version = kubernetes_upgrade_dict["k8_target_version"]
         self.subcloud_group = kubernetes_upgrade_dict.get("subcloud_group", "None")
         self.subcloud_name = kubernetes_upgrade_dict.get("subcloud_name", "None")
@@ -43,6 +44,24 @@ class KubernetesUpgradeConfig:
             str: The target Kubernetes version.
         """
         return self.k8_target_version
+
+    def is_k8_target_version_set(self) -> bool:
+        """
+        Check whether the config sets an explicit Kubernetes target version.
+
+        Returns:
+            bool: True if k8_target_version holds a version, False if it is empty or "None".
+        """
+        return bool(self.k8_target_version) and self.k8_target_version != "None"
+
+    def get_config_file(self) -> str:
+        """
+        Getter for the path of the config file the values were loaded from.
+
+        Returns:
+            str: The Kubernetes upgrade config file path.
+        """
+        return self.config_file
 
     def get_subcloud_group(self) -> str:
         """
@@ -129,7 +148,6 @@ class KubernetesUpgradeConfig:
         Returns:
             str: The resolved target Kubernetes version.
         """
-        target = self.k8_target_version
-        if target and target != "None":
-            return target
+        if self.is_k8_target_version_set():
+            return self.k8_target_version
         return sorted(available_versions, key=lambda v: list(map(int, v.lstrip("v").split("."))))[-1]
