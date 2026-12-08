@@ -1,4 +1,4 @@
-from typing import Union
+from typing import Optional, Union
 
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
@@ -69,6 +69,48 @@ class SystemServiceParameterListOutput:
         Returns: A list of SystemServiceParameterObject instances
         """
         return self.parameters
+
+    def get_parameter_by_name(self, name: str) -> SystemServiceParameterObject:
+        """Get a listed service parameter by its name.
+
+        Args:
+            name (str): The parameter name to find.
+
+        Returns:
+            SystemServiceParameterObject: The matching parameter.
+
+        Raises:
+            ValueError: If no parameter with the given name is listed.
+        """
+        for param in self.parameters:
+            if param.get_name() == name:
+                return param
+        raise ValueError(f"Service parameter '{name}' not found")
+
+    def has_parameter(self, name: str) -> bool:
+        """Check if a service parameter with the given name is listed.
+
+        Args:
+            name (str): The parameter name to check.
+
+        Returns:
+            bool: True if the parameter is listed.
+        """
+        return any(param.get_name() == name for param in self.parameters)
+
+    def get_parameter_value(self, name: str) -> Optional[str]:
+        """Get the value of a listed service parameter.
+
+        Args:
+            name (str): The parameter name.
+
+        Returns:
+            Optional[str]: The parameter value, or None if no parameter with that name is listed.
+        """
+        for param in self.parameters:
+            if param.get_name() == name:
+                return param.get_value()
+        return None
 
     @staticmethod
     def is_valid_output(output: str) -> bool:
