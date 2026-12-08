@@ -981,8 +981,8 @@ def get_lab_type(lab_config: LabConfig) -> str:
     Returns:
         str: the lab type
     """
-    # if lab has subclouds, then it's a DC
-    if len(lab_config.get_subclouds()) > 0:
+    # use the system's role (not scanned subclouds, which skip offline ones) to determine whether the lab is a DC
+    if GetSystemKeywords().get_system().get_system_object().get_distributed_cloud_role() == "systemcontroller":
         return "DC"
 
     nodes = lab_config.get_nodes()
