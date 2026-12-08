@@ -1,0 +1,51 @@
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  labels:
+    kubevirt.io/vm: vm-jammy-dv-migratable
+  name: vm-jammy-dv-migratable
+  namespace: default
+spec:
+  running: true
+  template:
+    metadata:
+      labels:
+        kubevirt.io/vm: vm-jammy-dv-migratable
+    spec:
+      # LiveMigrate lets the VM move to another host (before host lock/cordon during
+      # a platform/K8s upgrade) instead of being shut down. Requires ReadWriteMany
+      # backing storage (the cephfs DataVolume jammy-vm-dv-disk-migratable provides it).
+      evictionStrategy: LiveMigrate
+      domain:
+        devices:
+          disks:
+          - disk:
+              bus: virtio
+            name: myrootdisk
+          - disk:
+              bus: virtio
+            name: cloudinitdisk
+          interfaces:
+          - name: default
+            masquerade: {}
+        machine:
+          type: ""
+        resources:
+          requests:
+            memory: 1G
+      networks:
+      - name: default
+        pod: {}
+      terminationGracePeriodSeconds: 0
+      volumes:
+      - name: myrootdisk
+        dataVolume:
+          name: jammy-vm-dv-disk-migratable
+      - cloudInitNoCloud:
+          userData: |-
+            #cloud-config
+            user: ubuntu
+            password: ubuntu
+            chpasswd: { expire: False }
+            ssh_pwauth: True
+        name: cloudinitdisk

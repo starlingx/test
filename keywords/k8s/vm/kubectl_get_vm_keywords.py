@@ -1,6 +1,7 @@
 from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals_with_retry
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
+from keywords.k8s.vm.kubectl_get_vmi_keywords import KubectlGetVmiKeywords
 
 
 class KubectlGetVmKeywords(K8sBaseKeyword):
@@ -94,3 +95,21 @@ class KubectlGetVmKeywords(K8sBaseKeyword):
             timeout=timeout,
             polling_sleep_time=poll_interval,
         )
+
+    def wait_for_vm_and_vmi_running(self, vm_name: str, namespace: str = "default", vm_timeout: int = 600, vmi_timeout: int = 300, ready_timeout: int = 300) -> None:
+        """Wait for a VM and its VMI to reach Running, and the VMI to become ready.
+
+        The VMI is looked up by the VM's name (KubeVirt names a VM's VMI after the VM),
+        using the same kubeconfig as this keyword.
+
+        Args:
+            vm_name (str): VirtualMachine (and VMI) name.
+            namespace (str): Namespace of the VM. Defaults to 'default'.
+            vm_timeout (int): Seconds to wait for the VM to reach Running. Defaults to 600.
+            vmi_timeout (int): Seconds to wait for the VMI to reach Running. Defaults to 300.
+            ready_timeout (int): Seconds to wait for the VMI to become ready. Defaults to 300.
+        """
+        self.wait_for_vm_status(vm_name, "Running", namespace=namespace, timeout=vm_timeout)
+        kubectl_vmi = KubectlGetVmiKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path())
+        kubectl_vmi.wait_for_vmi_status(vm_name, "Running", namespace=namespace, timeout=vmi_timeout)
+        kubectl_vmi.wait_for_vmi_ready(vm_name, namespace=namespace, timeout=ready_timeout)

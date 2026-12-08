@@ -1,6 +1,7 @@
 """Keywords for virtctl client operations."""
 
 import re
+from typing import Optional
 
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
@@ -9,6 +10,9 @@ from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals, validate_equals_with_retry
 from keywords.base_keyword import BaseKeyword
 from keywords.k8s.k8s_command_wrapper import export_k8s_config
+
+# Default content of the test file created in, and checked in, a VM's guest.
+DEFAULT_TEST_FILE_CONTENT = "backup restore test file"
 
 
 class VirtctlKeywords(BaseKeyword):
@@ -246,7 +250,7 @@ class VirtctlKeywords(BaseKeyword):
             get_logger().log_error(f"Could not parse free -m output: {free_output}")
             validate_equals(0, expected_memory_mb, f"VM {vm_name} free -m output could not be parsed")
 
-    def create_file_in_vm(self, vm_name: str, file_name: str = "abc.yaml", content: str = "backup restore test file", username: str = "ubuntu", password: str = "ubuntu", namespace: str = "default", best_effort: bool = False) -> bool:
+    def create_file_in_vm(self, vm_name: str, file_name: str = "abc.yaml", content: Optional[str] = None, username: str = "ubuntu", password: str = "ubuntu", namespace: str = "default", best_effort: bool = False) -> bool:
         """
         Verify a VM is functional by logging in via console and creating a file with known content.
 
@@ -258,7 +262,8 @@ class VirtctlKeywords(BaseKeyword):
         Args:
             vm_name (str): Name of the VM to log into.
             file_name (str): Name of the file to create in the guest. Defaults to 'abc.yaml'.
-            content (str): Content to write into the file. Defaults to 'backup restore test file'.
+            content (Optional[str]): Content to write into the file. None (the default) uses
+                DEFAULT_TEST_FILE_CONTENT ('backup restore test file').
             username (str): VM login username. Defaults to 'ubuntu'.
             password (str): VM login password. Defaults to 'ubuntu'.
             namespace (str): Namespace of the VM. Defaults to 'default'.
@@ -275,6 +280,7 @@ class VirtctlKeywords(BaseKeyword):
             KeywordException: If the console does not attach (unless best_effort) or,
                 once attached, the content is not read back correctly.
         """
+        content = DEFAULT_TEST_FILE_CONTENT if content is None else content
         get_logger().log_info(f"Creating file '{file_name}' in VM {vm_name} via console (content marker: '{content}')")
 
         self._free_console_slot(vm_name)
@@ -374,7 +380,7 @@ class VirtctlKeywords(BaseKeyword):
         if guest_prompt not in output:
             raise KeywordException(f"virtctl console to VM {vm_name} did not reach the guest login shell (expected prompt '{guest_prompt}'); commands may have run on the controller instead of the guest.")
 
-    def verify_file_in_vm(self, vm_name: str, file_name: str = "abc.yaml", content: str = "backup restore test file", username: str = "ubuntu", password: str = "ubuntu", namespace: str = "default", best_effort: bool = False) -> bool:
+    def verify_file_in_vm(self, vm_name: str, file_name: str = "abc.yaml", content: Optional[str] = None, username: str = "ubuntu", password: str = "ubuntu", namespace: str = "default", best_effort: bool = False) -> bool:
         """
         Verify a previously created file still exists in the VM with the expected content.
 
@@ -386,7 +392,8 @@ class VirtctlKeywords(BaseKeyword):
         Args:
             vm_name (str): Name of the VM to log into.
             file_name (str): Name of the file to verify. Defaults to 'abc.yaml'.
-            content (str): Expected file content. Defaults to 'backup restore test file'.
+            content (Optional[str]): Expected file content. None (the default) uses
+                DEFAULT_TEST_FILE_CONTENT ('backup restore test file').
             username (str): VM login username. Defaults to 'ubuntu'.
             password (str): VM login password. Defaults to 'ubuntu'.
             namespace (str): Namespace of the VM. Defaults to 'default'.
@@ -405,6 +412,7 @@ class VirtctlKeywords(BaseKeyword):
             KeywordException: If the console does not attach (unless best_effort) or,
                 once attached, the content is missing.
         """
+        content = DEFAULT_TEST_FILE_CONTENT if content is None else content
         get_logger().log_info(f"Verifying file '{file_name}' still exists in VM {vm_name} with content '{content}' via console")
 
         self._free_console_slot(vm_name)
