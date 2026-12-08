@@ -12,6 +12,7 @@ from keywords.cloud_platform.etcd.objects.etcd_certificate_san_output import Etc
 from keywords.cloud_platform.etcd.objects.etcd_delete_output import EtcdDeleteOutput
 from keywords.cloud_platform.etcd.objects.etcd_endpoint_health_object import EtcdEndpointHealthObject
 from keywords.cloud_platform.etcd.objects.etcd_get_output import EtcdGetOutput
+from keywords.cloud_platform.etcd.objects.etcd_member_list_output import EtcdMemberListOutput
 
 ETCD_CA_CERT_PATH = "/etc/etcd/ca.crt"
 ETCD_CLIENT_CERT_PATH = "/etc/etcd/etcd-client.crt"
@@ -80,6 +81,20 @@ class EtcdKeywords(BaseKeyword):
         if not allow_failure:
             self.validate_success_return_code(self.ssh_connection)
         return output if isinstance(output, str) else "".join(output)
+
+    def get_member_list(self) -> EtcdMemberListOutput:
+        """
+        Gets the members of the etcd cluster
+
+        Returns:
+            EtcdMemberListOutput: the parsed output of 'etcdctl member list'
+        """
+        output = self._run_etcdctl("member list -w json")
+        member_list_output = EtcdMemberListOutput(output)
+        for member in member_list_output.get_members():
+            get_logger().log_info(f"etcd member - {member.to_log_string()}")
+
+        return member_list_output
 
     def get_endpoint_health(self, endpoints: list[str] = None) -> list[EtcdEndpointHealthObject]:
         """

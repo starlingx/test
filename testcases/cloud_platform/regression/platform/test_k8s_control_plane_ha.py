@@ -5,6 +5,8 @@ from pytest import FixtureRequest, mark
 from framework.logging.automation_logger import get_logger
 from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains
 from keywords.cloud_platform.etcd.etcd_address_keywords import EtcdAddressKeywords
+from keywords.cloud_platform.etcd.etcd_destructive_test_keywords import EtcdDestructiveTestKeywords
+from keywords.cloud_platform.etcd.etcd_fixed_member_keywords import EtcdFixedMemberKeywords
 from keywords.cloud_platform.etcd.etcd_keywords import ETCD_EXPECTED_MEMBER_COUNT, EtcdKeywords
 from keywords.cloud_platform.fault_management.alarms.alarm_list_keywords import AlarmListKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
@@ -53,8 +55,6 @@ def cleanup_swact_back_to_initial_controller(initial_active_name: str) -> None:
     """
     get_logger().log_teardown_step(f"Swact back to the initial active controller {initial_active_name}")
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
-    # This connection is used across the SWACT, when the floating address starts answering with the other controller's host key.
-    ssh_connection.set_accept_changed_host_key(True)
     host_list_keywords = SystemHostListKeywords(ssh_connection)
     if host_list_keywords.get_active_controller().get_host_name() == initial_active_name:
         get_logger().log_info(f"{initial_active_name} is already the active controller, so no swact is needed")
@@ -158,8 +158,6 @@ def test_floating_etcd_member_migrates_across_swact(request: FixtureRequest):
         - Swact back to the original active controller to restore the starting state
     """
     active_ssh = LabConnectionKeywords().get_active_controller_ssh()
-    # This connection is used across the SWACT, when the floating address starts answering with the other controller's host key.
-    active_ssh.set_accept_changed_host_key(True)
     original_active_name = SystemHostListKeywords(active_ssh).get_active_controller().get_host_name()
     original_standby_name = SystemHostListKeywords(active_ssh).get_standby_controller().get_host_name()
     endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
@@ -248,8 +246,6 @@ def test_repeated_swact_committed_write_survival(request: FixtureRequest):
     for cycle in range(SWACT_CYCLES):
         get_logger().log_test_case_step(f"SWACT cycle {cycle + 1}/{SWACT_CYCLES}: performing SWACT")
         current_ssh = LabConnectionKeywords().get_active_controller_ssh()
-        # This connection is used across the SWACT, when the floating address starts answering with the other controller's host key.
-        current_ssh.set_accept_changed_host_key(True)
         SystemHostSwactKeywords(current_ssh).host_swact()
         new_ssh = LabConnectionKeywords().get_active_controller_ssh()
         observed_value = EtcdKeywords(new_ssh, endpoints=endpoints).get(test_key)
@@ -272,3 +268,64 @@ def test_repeated_swact_committed_write_survival(request: FixtureRequest):
         polling_sleep_time=15,
     )
     EtcdKeywords(final_ssh, endpoints=endpoints).wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_etcd_cluster_health_reflects_member_state(request: FixtureRequest) -> None:
+    """
+    Verifies that the etcd cluster health reflects member state: healthy when all 3 members are operational and not-healthy when a member is degraded.
+
+    Preconditions:
+        - Healthy system with two controllers and a 3-member etcd cluster
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Build the etcd endpoints for the system
+        - Validate destructive-test preconditions
+
+    Test Steps:
+        1. Verify all etcd members are healthy
+        2. Stop etcd member fixed-1 to degrade the cluster
+        3. Verify exactly one etcd member is reported not healthy while fixed-1 is down
+        4. Start etcd member fixed-1 again
+        5. Verify all etcd members are healthy after the recovery
+
+    Teardown:
+        - Restart the stopped etcd member so the cluster is left healthy
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
+    EtcdDestructiveTestKeywords(active_ssh, endpoints).validate_preconditions()
+    etcd_keywords = EtcdKeywords(active_ssh, endpoints=endpoints)
+    fixed_member_keywords = EtcdFixedMemberKeywords(active_ssh, endpoints=endpoints)
+
+    # Safety net: if the test fails before its explicit recovery step runs, make sure fixed-1 is
+    # started again so the cluster is not left degraded on the lab.
+    def _ensure_fixed_member_started() -> None:
+        get_logger().log_teardown_step("Ensure etcd member fixed-1 is started")
+        fixed_member_keywords.start_fixed_member(1)
+        etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+    request.addfinalizer(_ensure_fixed_member_started)
+
+    get_logger().log_test_case_step("Confirming the etcd cluster is healthy")
+    validate_equals(etcd_keywords.get_healthy_endpoint_count(), ETCD_EXPECTED_MEMBER_COUNT, "Validate that all etcd members are healthy")
+
+    get_logger().log_test_case_step("Stopping etcd member fixed-1 to degrade the cluster")
+    fixed_member_keywords.stop_fixed_member(1)
+
+    get_logger().log_test_case_step("Confirming the etcd cluster reports exactly one member not healthy while the member is down")
+    validate_equals_with_retry(
+        etcd_keywords.get_healthy_endpoint_count,
+        ETCD_EXPECTED_MEMBER_COUNT - 1,
+        f"Validate that {ETCD_EXPECTED_MEMBER_COUNT - 1} etcd members are healthy when one member is degraded",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+    )
+
+    get_logger().log_test_case_step("Recovering etcd member fixed-1")
+    fixed_member_keywords.start_fixed_member(1)
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+    get_logger().log_test_case_step("Confirming the etcd cluster is healthy again after recovery")
+    validate_equals(etcd_keywords.get_healthy_endpoint_count(), ETCD_EXPECTED_MEMBER_COUNT, "Validate that all etcd members are healthy again after recovery")
