@@ -1,6 +1,7 @@
 """Keywords for inspecting and controlling the kube-apiserver static pod."""
 
 import re
+import shlex
 from typing import Optional
 
 from framework.logging.automation_logger import get_logger
@@ -14,6 +15,7 @@ from keywords.linux.ss.ss_keywords import SsKeywords
 from keywords.network.ip_address_keywords import IPAddressKeywords
 
 KUBE_APISERVER_MANIFEST_PATH = "/etc/kubernetes/manifests/kube-apiserver.yaml"
+KUBE_APISERVER_DISABLED_MANIFEST_PATH = f"{KUBE_APISERVER_MANIFEST_PATH}.disabled"
 KUBE_APISERVER_DIRECT_PORT = 16443
 KUBE_APISERVER_PROCESS_NAME = "kube-apiserver"
 
@@ -108,6 +110,39 @@ class KubeApiserverKeywords(BaseKeyword):
         endpoints = [ep.strip() for ep in etcd_servers_value.split(",") if ep.strip()]
         get_logger().log_info(f"{host_name} - kube-apiserver --etcd-servers: {endpoints}")
         return endpoints
+
+    def disable_manifest(self) -> None:
+        """
+        Disables the kube-apiserver static pod by moving its manifest out of the manifests directory.
+
+        kubelet stops the static pod once its manifest is removed from the manifests directory, so
+        renaming the manifest to a '.disabled' sibling takes the kube-apiserver of that host down while
+        leaving the manifest available to be restored later.
+        """
+        FileKeywords(self.ssh_connection).move_file(KUBE_APISERVER_MANIFEST_PATH, KUBE_APISERVER_DISABLED_MANIFEST_PATH, sudo=True)
+
+    def is_manifest_disabled(self) -> bool:
+        """
+        Returns whether the kube-apiserver manifest is currently moved out of the manifests directory.
+
+        Returns:
+            bool: True when the '.disabled' sibling of the manifest exists, False otherwise.
+        """
+        self.ssh_connection.send_as_sudo(f"test -e {shlex.quote(KUBE_APISERVER_DISABLED_MANIFEST_PATH)}")
+        return self.ssh_connection.get_return_code() == 0
+
+    def restore_manifest(self) -> None:
+        """
+        Restores the kube-apiserver static pod by moving its manifest back into the manifests directory.
+
+        kubelet starts the static pod again once its manifest is back in the manifests directory, which
+        undoes a previous disable_manifest call.
+        """
+        if not self.is_manifest_disabled():
+            get_logger().log_info(f"{KUBE_APISERVER_DISABLED_MANIFEST_PATH} does not exist, so there is no manifest to restore")
+            return
+
+        FileKeywords(self.ssh_connection).move_file(KUBE_APISERVER_DISABLED_MANIFEST_PATH, KUBE_APISERVER_MANIFEST_PATH, sudo=True)
 
     def is_listening(self, host_name: str) -> bool:
         """
