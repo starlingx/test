@@ -19,6 +19,7 @@ from keywords.linux.pgrep.pgrep_keywords import PgrepKeywords
 from keywords.network.ip_address_keywords import IPAddressKeywords
 
 ETCD_RECOVERY_TIMEOUT = 120
+ETCD_QUORUM_MEMBER_COUNT = 2
 CONTROLLER_REBOOT_TIMEOUT = 1800
 API_RECOVERY_TIMEOUT = 300
 SWACT_CYCLES = 3
@@ -403,3 +404,93 @@ def test_etcd_alarm_850003_raised_on_degraded_cluster(request: FixtureRequest):
 
     get_logger().log_test_case_step("Verifying alarm 850.003 clears after recovery")
     alarm_keywords.wait_for_alarms_cleared([expected_alarm])
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_three_member_etcd_cluster_is_healthy_and_fault_tolerant(request: FixtureRequest) -> None:
+    """
+    Validates that the etcd cluster is formed with 3 members and that all members are healthy,
+    consistent, and fault-tolerant against the loss of a single member.
+
+    Preconditions:
+        - Healthy system with two controllers and a 3-member etcd cluster
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Build the etcd endpoints for the system
+        - Validate destructive-test preconditions
+
+    Test Steps:
+        1. Verify all 3 etcd endpoints are healthy before the test
+        2. Verify the cluster has 3 started members
+        3. Verify all 3 endpoints still report healthy
+        4. Write a key through one endpoint and verify every endpoint returns the same value
+        5. Stop fixed-1, verify 2 endpoints stay healthy, etcd serves reads and writes and the Kubernetes API is functional
+        6. Start fixed-1 and verify all 3 endpoints are healthy again
+
+    Teardown:
+        - Restart the stopped fixed member and remove the test key
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    endpoints = EtcdAddressKeywords(ssh_connection).get_all_etcd_endpoints()
+    EtcdDestructiveTestKeywords(ssh_connection, endpoints).validate_preconditions()
+    etcd_keywords = EtcdKeywords(ssh_connection, endpoints=endpoints)
+    fixed_member_keywords = EtcdFixedMemberKeywords(ssh_connection, endpoints=endpoints)
+    test_key = "/ha-test/three-member-cluster"
+    test_value = f"three-member-{int(time.time())}"
+    fault_key = "/ha-test/fault-tolerance"
+    fault_value = f"fault-{int(time.time())}"
+
+    def _ensure_fixed_member_started() -> None:
+        get_logger().log_teardown_step("Ensure fixed-1 is started")
+        fixed_member_keywords.start_fixed_member(1)
+        etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
+
+    request.addfinalizer(_ensure_fixed_member_started)
+
+    get_logger().log_test_case_step("Confirming existing etcd cluster state and health")
+    validate_equals(etcd_keywords.get_healthy_endpoint_count(), ETCD_EXPECTED_MEMBER_COUNT, f"Validate that all {ETCD_EXPECTED_MEMBER_COUNT} etcd endpoints are healthy before the test")
+
+    get_logger().log_test_case_step("Verifying the cluster has 3 members")
+    members = etcd_keywords.get_member_list()
+    started_members = members.get_started_members()
+    validate_equals(
+        len(started_members),
+        ETCD_EXPECTED_MEMBER_COUNT,
+        f"Validate that etcd cluster has {ETCD_EXPECTED_MEMBER_COUNT} started members, found {len(started_members)}",
+    )
+
+    get_logger().log_test_case_step("Validating cluster health across all 3 members")
+    validate_equals(etcd_keywords.get_healthy_endpoint_count(), ETCD_EXPECTED_MEMBER_COUNT, f"Validate that all {ETCD_EXPECTED_MEMBER_COUNT} endpoints are healthy")
+
+    get_logger().log_test_case_step("Confirming consistent data across all members")
+    etcd_first = EtcdKeywords(ssh_connection, endpoints=[endpoints[0]])
+    etcd_first.put(test_key, test_value)
+    request.addfinalizer(lambda: cleanup_etcd_key(endpoints, test_key))
+    for i, endpoint in enumerate(endpoints):
+        validate_equals_with_retry(
+            lambda endpoint=endpoint: EtcdKeywords(ssh_connection, endpoints=[endpoint]).get(test_key),
+            test_value,
+            f"Validate that endpoint {i} ({endpoint}) returns the value written via endpoint 0",
+            timeout=ETCD_RECOVERY_TIMEOUT,
+        )
+
+    get_logger().log_test_case_step("Stopping fixed-1 and verifying fault tolerance")
+    fixed_member_keywords.stop_fixed_member(1)
+    validate_equals_with_retry(
+        etcd_keywords.get_healthy_endpoint_count,
+        ETCD_QUORUM_MEMBER_COUNT,
+        f"Validate that exactly {ETCD_QUORUM_MEMBER_COUNT} etcd endpoints stay healthy after stopping fixed-1",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+    )
+    etcd_keywords.put(fault_key, fault_value)
+    request.addfinalizer(lambda: cleanup_etcd_key(endpoints, fault_key))
+    read_back = etcd_keywords.get(fault_key)
+    validate_equals(read_back, fault_value, "Validate that etcd serves read/write with one member down")
+    api_ok = KubeApiHealthKeywords(ssh_connection).is_api_functional()
+    validate_equals(api_ok, True, "Validate that Kubernetes API is functional with one etcd member stopped")
+
+    get_logger().log_test_case_step("Restarting fixed-1 and verifying full recovery")
+    fixed_member_keywords.start_fixed_member(1)
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
