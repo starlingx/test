@@ -11,7 +11,8 @@ from framework.validation.validation import validate_equals, validate_equals_wit
 from keywords.cloud_platform.etcd.etcd_address_keywords import EtcdAddressKeywords
 from keywords.cloud_platform.etcd.etcd_destructive_test_keywords import EtcdDestructiveTestKeywords
 from keywords.cloud_platform.etcd.etcd_fixed_member_keywords import EtcdFixedMemberKeywords
-from keywords.cloud_platform.etcd.etcd_keywords import ETCD_EXPECTED_MEMBER_COUNT, EtcdKeywords
+from keywords.cloud_platform.etcd.etcd_keywords import ETCD_CA_CERT_PATH, ETCD_CLIENT_CERT_PATH, ETCD_CLIENT_KEY_PATH, ETCD_CLIENT_PORT, ETCD_EXPECTED_MEMBER_COUNT, EtcdKeywords
+from keywords.cloud_platform.etcd.etcd_mtls_probe_keywords import EtcdMtlsProbeKeywords
 from keywords.cloud_platform.fault_management.alarms.alarm_list_keywords import AlarmListKeywords
 from keywords.cloud_platform.fault_management.alarms.objects.alarm_list_object import AlarmListObject
 from keywords.cloud_platform.haproxy.haproxy_config_keywords import HaproxyConfigKeywords
@@ -1733,3 +1734,89 @@ def test_api_available_during_single_backend_outage(request: FixtureRequest) -> 
     validate_equals(api_functional, True, "Validate that the API works through HAProxy after the standby backend recovered")
     active_apiserver_listening = KubeApiserverKeywords(active_ssh).is_listening(active_name)
     validate_equals(active_apiserver_listening, True, f"Validate that kube-apiserver is still listening on {active_name}")
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_etcd_mtls_enforcement(request: FixtureRequest):
+    """
+    Verifies that etcd enforces mutual TLS authentication on all endpoints, rejecting plain HTTP
+    connections, HTTPS without client certificates, and connections with invalid client certificates.
+
+    Preconditions:
+        - Healthy AIO-DX system with a 3-member etcd cluster
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Build the etcd endpoints and resolve the per-member addresses
+
+    Test Steps:
+        1. Verify each etcd endpoint accepts HTTPS with the correct mTLS certificates, which also shows that it is reachable
+        2. Verify each etcd endpoint does not serve a plain HTTP connection
+        3. Verify each etcd endpoint rejects HTTPS without a client certificate
+        4. Verify each etcd endpoint rejects HTTPS with an untrusted client certificate
+        5. Verify etcdctl with the proper credentials can write and read a key
+
+    Teardown:
+        - Remove the temporary fake client certificate files
+        - Delete the test key written into etcd
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
+    endpoint_addresses = extract_addresses_from_etcd_endpoints(endpoints)
+    mtls_probe_keywords = EtcdMtlsProbeKeywords(active_ssh)
+    fake_client_key = "/tmp/fake-etcd.key"
+    fake_client_cert = "/tmp/fake-etcd.crt"
+    test_key = "/ha-test/mtls"
+    test_value = "mtls-validation"
+
+    def _remove_fake_certs() -> None:
+        get_logger().log_teardown_step("Remove temporary fake client certificate files")
+        mtls_probe_keywords.remove_files([fake_client_key, fake_client_cert])
+
+    request.addfinalizer(_remove_fake_certs)
+
+    # One untrusted client certificate is enough for every endpoint.
+    mtls_probe_keywords.generate_self_signed_client_cert(fake_client_key, fake_client_cert)
+    for address in endpoint_addresses:
+        endpoint_url = f"[{address}]:{ETCD_CLIENT_PORT}" if ":" in address else f"{address}:{ETCD_CLIENT_PORT}"
+
+        get_logger().log_test_case_step(f"Attempting HTTPS with correct mTLS certs to {endpoint_url}")
+        # The etcd client key (/etc/etcd/etcd-client.key) is readable only by root, so the successful
+        # mTLS request must run with sudo. Without sudo, curl cannot read the key and reports http_code
+        # 000, which would make a correctly enforced, working mTLS endpoint look like a failure.
+        # This runs first, because it shows that the endpoint is reachable, which the rejections below rely on.
+        result = mtls_probe_keywords.probe_health_endpoint(
+            f"https://{endpoint_url}",
+            ca_cert_path=ETCD_CA_CERT_PATH,
+            client_cert_path=ETCD_CLIENT_CERT_PATH,
+            client_key_path=ETCD_CLIENT_KEY_PATH,
+            use_sudo=True,
+        )
+        validate_equals(result.get_http_code(), "200", f"Validate that correct mTLS connection to {endpoint_url} succeeds with HTTP 200, the probe returned {result}")
+
+        get_logger().log_test_case_step(f"Attempting plain HTTP connection to {endpoint_url}")
+        # etcd only speaks TLS on its client port, so the connection is closed without an HTTP status code. The
+        # curl exit status is checked, so an endpoint that is not reachable cannot pass as a refusal.
+        result = mtls_probe_keywords.probe_health_endpoint(f"http://{endpoint_url}")
+        validate_equals(result.is_plain_http_refused(), True, f"Validate that plain HTTP connection to {endpoint_url} is refused, the probe returned {result}")
+
+        get_logger().log_test_case_step(f"Attempting HTTPS without client cert to {endpoint_url}")
+        result = mtls_probe_keywords.probe_health_endpoint(f"https://{endpoint_url}", ca_cert_path=ETCD_CA_CERT_PATH)
+        validate_equals(result.is_rejected_by_server(), True, f"Validate that HTTPS without client cert to {endpoint_url} is rejected by the server, the probe returned {result}")
+
+        get_logger().log_test_case_step(f"Attempting HTTPS with wrong client cert to {endpoint_url}")
+        result = mtls_probe_keywords.probe_health_endpoint(
+            f"https://{endpoint_url}",
+            ca_cert_path=ETCD_CA_CERT_PATH,
+            client_cert_path=fake_client_cert,
+            client_key_path=fake_client_key,
+        )
+        validate_equals(result.is_rejected_by_server(), True, f"Validate that wrong client cert to {endpoint_url} is rejected by the server, the probe returned {result}")
+
+    get_logger().log_test_case_step("Verifying etcdctl with proper credentials succeeds")
+    etcd_keywords = EtcdKeywords(active_ssh, endpoints=endpoints)
+    etcd_keywords.put(test_key, test_value)
+    request.addfinalizer(lambda: cleanup_etcd_key(endpoints, test_key))
+    observed_value = etcd_keywords.get(test_key)
+    validate_equals(observed_value, test_value, "Validate that etcdctl with proper mTLS credentials can read the value back")
