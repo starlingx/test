@@ -6,7 +6,7 @@ from config.configuration_manager import ConfigurationManager
 from framework.logging.automation_logger import get_logger
 from framework.resources.resource_finder import get_stx_resource_path
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_list_contains, validate_none
+from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_list_contains, validate_none, validate_not_equals, validate_str_contains
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.application.system_application_apply_keywords import SystemApplicationApplyKeywords
 from keywords.cloud_platform.system.application.system_application_list_keywords import SystemApplicationListKeywords
@@ -2235,3 +2235,144 @@ def test_launch_vmi_with_serviceaccount_virtiofs(request: FixtureRequest) -> Non
 
     get_logger().log_test_case_step(f"Verifying serviceAccount is shared into VMI {vmi_name} via virtiofs")
     VirtctlKeywords(ssh_connection).verify_virtiofs_serviceaccount_mount(vmi_name)
+
+
+def launch_ubuntu_jammy_vm(ssh_connection: SSHConnection, create_file: bool = True) -> None:
+    """Launch the Ubuntu jammy DataVolume VM and verify it is functional.
+
+    Uploads the jammy DataVolume + VM manifests, ensures the registry pull secret is
+    on the 'default' service account, copies the jammy cloud image from the configured
+    image server, uploads it into the 'jammy-vm-dv-disk' DataVolume via the CDI Upload
+    Proxy, waits for the DataVolume to reach the Succeeded phase (image upload complete),
+    applies the VM, waits for it to reach Running,
+    and (optionally) logs into the guest console to create a file (functional check).
+
+    Preconditions:
+        A reachable image server hosting the jammy cloud image must be configured
+        in the app config via kubevirt_image_server, kubevirt_image_server_username,
+        kubevirt_image_server_password and kubevirt_jammy_image_path. The image is
+        pulled from that server (rsync over SSH); the test fails fast if any of these
+        are unset.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to the active controller.
+        create_file (bool): If True, log into the guest and create a test file to
+            verify the VM is functional. Defaults to True.
+    """
+    vm_name = "vm-jammy-dv"
+    vm_disk_name = "jammy-vm-dv-disk"
+    namespace = "default"
+    pvc_size = "100Gi"
+    vm_manifest = "vm-jammy-dv.yaml"
+    remote_vm_yaml = f"{KUBEVIRT_VM_DIR}/{vm_manifest}"
+    image_file = f"{KUBEVIRT_VM_DIR}/jammy-server-cloudimg-amd64.img"
+
+    get_logger().log_test_case_step("Uploading jammy VM manifest and rendering the DataVolume manifest to controller")
+    FileKeywords(ssh_connection).create_directory(KUBEVIRT_VM_DIR)
+    remote_dv_yaml = YamlKeywords(ssh_connection).generate_yaml_file_from_template(
+        get_stx_resource_path("resources/cloud_platform/containers/kubevirt/datavolume-template.yaml.j2"),
+        {"dv_name": vm_disk_name, "size": pvc_size, "access_mode": "ReadWriteOnce", "storage_class": None},
+        f"dv-{vm_disk_name}.yaml",
+        KUBEVIRT_VM_DIR,
+    )
+    FileKeywords(ssh_connection).upload_file(
+        get_stx_resource_path(f"resources/cloud_platform/containers/kubevirt/{vm_manifest}"),
+        remote_vm_yaml,
+    )
+
+    get_logger().log_test_case_step(f"Ensuring registry pull secret is available in namespace {namespace}")
+    setup_registry_secret(ssh_connection, namespace=namespace)
+
+    get_logger().log_test_case_step(f"Creating DataVolume {vm_disk_name}")
+    KubectlDatavolumeKeywords(ssh_connection).create_datavolume(remote_dv_yaml, vm_disk_name, namespace=namespace, timeout=300)
+
+    get_logger().log_test_case_step("Copying the jammy image from the configured image server")
+    app_config = ConfigurationManager.get_app_config()
+    image_server = app_config.get_kubevirt_image_server()
+    image_server_user = app_config.get_kubevirt_image_server_username()
+    image_server_password = app_config.get_kubevirt_image_server_password()
+    image_server_path = app_config.get_kubevirt_jammy_image_path()
+    # Check each option separately so a failure names the one that is unset (the
+    # committed defaults are empty strings, hence 'value or ""' also covers None).
+    for option, value in (
+        ("kubevirt_image_server", image_server),
+        ("kubevirt_image_server_username", image_server_user),
+        ("kubevirt_image_server_password", image_server_password),
+        ("kubevirt_jammy_image_path", image_server_path),
+    ):
+        validate_not_equals(value or "", "", f"{option} should be set in the app config")
+    FileKeywords(ssh_connection).rsync_from_remote_server(
+        remote_server=image_server,
+        remote_user=image_server_user,
+        remote_password=image_server_password,
+        remote_path=image_server_path,
+        local_dest_path=image_file,
+        command_timeout=1200,
+    )
+
+    get_logger().log_test_case_step(f"Uploading jammy image to DataVolume {vm_disk_name} via CDI")
+    endpoint = KubectlGetServiceKeywords(ssh_connection).get_service_endpoint("cdi-uploadproxy", namespace=CDI_NAMESPACE)
+    upload_output = VirtctlKeywords(ssh_connection).image_upload(
+        image_path=image_file,
+        pvc_name=vm_disk_name,
+        pvc_size=pvc_size,
+        uploadproxy_url=f"https://{endpoint}",
+        insecure=True,
+        access_mode="ReadWriteOnce",
+        namespace=namespace,
+        no_create=True,
+        command_timeout=1200,
+    )
+    validate_str_contains(upload_output, "completed successfully", f"CDI image upload to {vm_disk_name} should complete successfully")
+
+    # The image has been uploaded into the DataVolume via CDI and is no longer needed on
+    # the controller; delete it to free disk space (large images otherwise fill the fs).
+    get_logger().log_test_case_step(f"Deleting the jammy image {image_file} to free disk space")
+    FileKeywords(ssh_connection).delete_file(image_file)
+
+    get_logger().log_test_case_step(f"Verifying DataVolume {vm_disk_name} reached phase Succeeded (image upload complete)")
+    KubectlDatavolumeKeywords(ssh_connection).wait_for_datavolume_phase(vm_disk_name, "Succeeded", namespace, 600)
+
+    get_logger().log_test_case_step(f"Deploying jammy VM {vm_name}")
+    KubectlFileApplyKeywords(ssh_connection).apply_resource_from_yaml(remote_vm_yaml)
+
+    get_logger().log_test_case_step(f"Verifying jammy VM {vm_name} reaches Running state")
+    kubectl_vm = KubectlGetVmKeywords(ssh_connection)
+    kubectl_vmi = KubectlGetVmiKeywords(ssh_connection)
+    kubectl_vm.wait_for_vm_status(vm_name, "Running", namespace=namespace, timeout=600)
+    kubectl_vmi.wait_for_vmi_status(vm_name, "Running", namespace=namespace, timeout=300)
+    kubectl_vmi.wait_for_vmi_ready(vm_name, namespace=namespace, timeout=300)
+
+    if create_file:
+        # Log into the guest and create a test file to
+        # prove the VM is functional. Created imperatively via the console every run
+        # (NOT via cloud-init, which only runs on first boot of a fresh DataVolume and
+        # is skipped when the disk is reused). The keyword retries the console attach and
+        # fails the test if it never reaches the guest.
+        get_logger().log_test_case_step(f"Logging into jammy VM {vm_name} and creating a test file (functional check)")
+        VirtctlKeywords(ssh_connection).create_file_in_vm(vm_name, username="ubuntu", password="ubuntu", namespace=namespace)
+
+
+def verify_jammy_vm_running(ssh_connection: SSHConnection, verify_file: bool = True) -> None:
+    """Verify the Ubuntu jammy VM recovers to Running and (optionally) its file persisted.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to the active controller.
+        verify_file (bool): If True, log into the guest and verify the test file
+            created before backup still exists (data persistence check). Defaults to True.
+    """
+    vm_name = "vm-jammy-dv"
+    vm_disk_name = "jammy-vm-dv-disk"
+    namespace = "default"
+    kubectl_vm = KubectlGetVmKeywords(ssh_connection)
+    kubectl_vmi = KubectlGetVmiKeywords(ssh_connection)
+    # DataVolume (uploaded image) must still be in the Succeeded phase after restore
+    # (its state from the pre-backup create steps must be unchanged).
+    KubectlDatavolumeKeywords(ssh_connection).wait_for_datavolume_phase(vm_disk_name, "Succeeded", namespace, 600)
+    kubectl_vm.wait_for_vm_status(vm_name, "Running", namespace=namespace, timeout=600)
+    kubectl_vmi.wait_for_vmi_status(vm_name, "Running", namespace=namespace, timeout=300)
+    kubectl_vmi.wait_for_vmi_ready(vm_name, namespace=namespace, timeout=300)
+    if verify_file:
+        # The keyword retries the console attach and fails the test if it never reaches
+        # the guest, so the in-guest file check always runs.
+        VirtctlKeywords(ssh_connection).verify_file_in_vm(vm_name, username="ubuntu", password="ubuntu", namespace=namespace)
