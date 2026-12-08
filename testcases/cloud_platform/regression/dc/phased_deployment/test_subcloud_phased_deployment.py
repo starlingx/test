@@ -254,6 +254,70 @@ def test_phased_deployment(request):
 
 @mark.p3
 @mark.lab_has_subcloud
+def test_subcloud_deploy_resume_from_bootstrap_complete(request):
+    """Resume the subcloud deployment from the bootstrap-complete state.
+
+    Runs the phased deployment through bootstrap, confirms the subcloud reports
+    bootstrap-complete, then resumes the deployment through to complete. Does not test
+    resume from other states.
+
+    Preconditions:
+        - System controller accessible
+        - Lab has at least one subcloud with deployment assets configured
+
+    Setup:
+        - Get active-controller SSH connection
+        - Select an undeployed subcloud (removing a deployed one if needed)
+
+    Test Steps:
+        1. Execute phased deploy create
+        2. Execute phased deploy install
+        3. Execute phased deploy bootstrap and wait for the subcloud to reach bootstrap-
+           complete
+        4. Resume the deployment and wait for the subcloud to reach complete
+        5. Manage the subcloud and wait for it to be managed
+        6. Validate the subcloud sync status is in-sync
+        7. Validate the subcloud cluster health
+
+    Teardown:
+        None
+    """
+    get_logger().log_setup_step("Get active controller SSH connection")
+    primary_ssh = LabConnectionKeywords().get_active_controller_ssh()
+
+    get_logger().log_setup_step("Select an undeployed subcloud")
+    subcloud_name = get_undeployed_subcloud_name()
+    get_logger().log_info(f"Selected subcloud: {subcloud_name}")
+
+    dcm_sc_deploy_kw = DCManagerSubcloudDeployKeywords(primary_ssh)
+    dcm_sc_manager_kw = DcManagerSubcloudManagerKeywords(primary_ssh)
+    dcm_sc_list_kw = DcManagerSubcloudListKeywords(primary_ssh)
+
+    get_logger().log_test_case_step(f"Execute phased deploy create for subcloud '{subcloud_name}'")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_create(subcloud_name)
+
+    get_logger().log_test_case_step(f"Execute phased deploy install for subcloud '{subcloud_name}'")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_install(subcloud_name)
+
+    get_logger().log_test_case_step(f"Execute phased deploy bootstrap for subcloud '{subcloud_name}' and wait for it to reach bootstrap-complete")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_bootstrap(subcloud_name)
+
+    get_logger().log_test_case_step(f"Resume deployment for subcloud '{subcloud_name}'")
+    dcm_sc_deploy_kw.dcmanager_subcloud_deploy_resume(subcloud_name)
+
+    get_logger().log_test_case_step(f"Manage subcloud '{subcloud_name}'")
+    dcm_sc_manager_kw.get_dcmanager_subcloud_manage(subcloud_name, timeout=60)
+
+    get_logger().log_test_case_step(f"Validate subcloud '{subcloud_name}' sync status is in-sync")
+    dcm_sc_list_kw.validate_subcloud_sync_status(subcloud_name, "in-sync")
+
+    get_logger().log_test_case_step(f"Validate subcloud '{subcloud_name}' health")
+    subcloud_ssh = LabConnectionKeywords().get_subcloud_ssh(subcloud_name)
+    HealthKeywords(subcloud_ssh).validate_healty_cluster()
+
+
+@mark.p3
+@mark.lab_has_subcloud
 def test_subcloud_deploy_abort_resume_during_install(request):
     """Abort the subcloud deployment during the install phase and resume it.
 
@@ -261,7 +325,7 @@ def test_subcloud_deploy_abort_resume_during_install(request):
 
     Preconditions:
         - System controller accessible
-        - An undeployed subcloud available for phased deployment
+        - Lab has at least one subcloud with deployment assets configured
 
     Setup:
         - Get active-controller SSH connection
@@ -409,7 +473,7 @@ def test_subcloud_deploy_abort_resume_during_config(request):
 
     Preconditions:
         - System controller accessible
-        - An undeployed subcloud available for phased deployment
+        - Lab has at least one subcloud with deployment assets configured
 
     Setup:
         - Get active-controller SSH connection
@@ -552,8 +616,6 @@ def test_bootstrap_failure_replay():
     # dcmanager subcloud deploy config
     get_logger().log_info(f"dcmanager subcloud deploy config {subcloud_name}.")
     dcm_sc_deploy_kw.dcmanager_subcloud_deploy_config(subcloud_name)
-    sc_status = dc_manager_sc_list_kw.get_dcmanager_subcloud_list().get_subcloud_by_name(subcloud_name).get_deploy_status()
-    validate_equals(sc_status, "complete", "Validate that subcloud is now deployed")
 
     # dcmanager subcloud manage
     get_logger().log_info(f"dcmanager subcloud manage {subcloud_name}.")
@@ -585,8 +647,8 @@ def test_bootstrap_replay_after_successful_bootstrap(request):
 
     Preconditions:
         - System controller accessible
-        - An undeployed subcloud available for phased deployment
-        - IPv6 bootstrap-values file available for the target subcloud
+        - Lab has at least one subcloud with deployment assets configured
+        - Subcloud bootstrap-values file has an IPv6 management_end_address
 
     Setup:
         - Get active-controller SSH connection
@@ -596,14 +658,13 @@ def test_bootstrap_replay_after_successful_bootstrap(request):
     Test Steps:
         1. Execute phased deploy create
         2. Execute phased deploy install
-        3. Execute phased deploy bootstrap and wait for it to complete successfully
-        4. Confirm the subcloud remains at bootstrap-complete (not unlocked)
-        5. Modify management_end_address in bootstrap-values.yaml and upload it
-        6. Re-run bootstrap (replay) and validate it completes successfully
-        7. Execute phased deploy config and validate the subcloud reaches complete
-        8. Manage the subcloud and validate it is managed
-        9. Validate the subcloud sync status is in-sync
-        10. Validate the subcloud cluster health
+        3. Execute phased deploy bootstrap and wait for it to reach bootstrap-complete (not unlocked)
+        4. Modify management_end_address in bootstrap-values.yaml and upload it
+        5. Re-run bootstrap (replay) and wait for it to reach bootstrap-complete
+        6. Execute phased deploy config and wait for the subcloud to reach complete
+        7. Manage the subcloud and wait for it to be managed
+        8. Validate the subcloud sync status is in-sync
+        9. Validate the subcloud cluster health
 
     Teardown:
         - Restore the original bootstrap-values.yaml
@@ -639,10 +700,6 @@ def test_bootstrap_replay_after_successful_bootstrap(request):
     get_logger().log_test_case_step(f"Execute phased deploy bootstrap for subcloud '{subcloud_name}' and wait for success")
     dcm_sc_deploy_kw.dcmanager_subcloud_deploy_bootstrap(subcloud_name)
 
-    get_logger().log_test_case_step(f"Confirm subcloud '{subcloud_name}' remains at bootstrap-complete (not unlocked)")
-    deploy_status = dc_manager_sc_list_kw.get_dcmanager_subcloud_list().get_subcloud_by_name(subcloud_name).get_deploy_status()
-    validate_equals(deploy_status, "bootstrap-complete", "Subcloud deploy status after successful initial bootstrap")
-
     get_logger().log_test_case_step(f"Modify management_end_address in bootstrap-values file for subcloud '{subcloud_name}'")
     FileKeywords(primary_ssh).download_file(bootstrap_file, local_bootstrap_file)
     bootstrap_yaml_obj = DeploymentAssetsHandler(local_bootstrap_file)
@@ -654,19 +711,12 @@ def test_bootstrap_replay_after_successful_bootstrap(request):
     dcm_sc_deploy_kw.dcmanager_subcloud_deploy_bootstrap(subcloud_name)
     time_kpi_start_replay.log_elapsed_time(time.time(), "time taken subcloud deploy bootstrap replay")
 
-    replay_status = dc_manager_sc_list_kw.get_dcmanager_subcloud_list().get_subcloud_by_name(subcloud_name).get_deploy_status()
-    validate_equals(replay_status, "bootstrap-complete", "Subcloud deploy status after bootstrap replay")
-
     get_logger().log_test_case_step(f"Execute phased deploy config for subcloud '{subcloud_name}'")
     dcm_sc_deploy_kw.dcmanager_subcloud_deploy_config(subcloud_name)
-    deploy_complete_status = dc_manager_sc_list_kw.get_dcmanager_subcloud_list().get_subcloud_by_name(subcloud_name).get_deploy_status()
-    validate_equals(deploy_complete_status, "complete", "Subcloud deploy status after config")
 
     get_logger().log_test_case_step(f"Manage subcloud '{subcloud_name}'")
     dcm_sc_manager_kw = DcManagerSubcloudManagerKeywords(primary_ssh)
-    dcmanager_subcloud_manage_output = dcm_sc_manager_kw.get_dcmanager_subcloud_manage(subcloud_name, timeout=60)
-    manage_status = dcmanager_subcloud_manage_output.get_dcmanager_subcloud_manage_object().get_management()
-    validate_equals(manage_status, "managed", "Subcloud management state after manage")
+    dcm_sc_manager_kw.get_dcmanager_subcloud_manage(subcloud_name, timeout=60)
 
     get_logger().log_test_case_step(f"Validate subcloud '{subcloud_name}' sync status is in-sync")
     dc_manager_sc_list_kw.validate_subcloud_sync_status(subcloud_name, "in-sync")

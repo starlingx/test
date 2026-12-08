@@ -52,7 +52,7 @@ class DCManagerSubcloudDeployKeywords(BaseKeyword):
         Args:
             subcloud_name (str): a str name for the subcloud.
             wait_for_status (bool): wheteher to check for status or not default is True
-            release_id (str): Optional release ID for N-1/N-2 deployments.
+            release_id (Optional[str]): Optional release ID for N-1/N-2 deployments.
         """
         # Get the subcloud config
         sc_config = ConfigurationManager.get_lab_config().get_subcloud(subcloud_name)
@@ -84,7 +84,7 @@ class DCManagerSubcloudDeployKeywords(BaseKeyword):
         Args:
             subcloud_name (str): a str name for the subcloud.
             wait_for_status (bool): wheteher to check for status or not default is True
-            release_id (str): Optional release ID for N-1/N-2 deployments.
+            release_id (Optional[str]): Optional release ID for N-1/N-2 deployments.
             install_file (Optional[str]): Remote install-values file to use instead of the deployment asset one.
         """
         # Get the subcloud config
@@ -245,7 +245,7 @@ class DCManagerSubcloudDeployKeywords(BaseKeyword):
             bootstrap_address (Optional[str]): Bootstrap address of the subcloud.
 
         Returns:
-            tuple: (output_str, return_code_int).
+            Tuple[str, int]: (output_str, return_code_int).
         """
         cmd = f"dcmanager subcloud deploy enroll {subcloud_name}"
         if sysadmin_password:
@@ -263,7 +263,6 @@ class DCManagerSubcloudDeployKeywords(BaseKeyword):
         if isinstance(output, list):
             output = "\n".join(str(line).strip() for line in output)
         return output, rc
-
 
     def dcmanager_subcloud_deploy_resume(self, subcloud_name: str, wait_for_status: bool = True, install_file: Optional[str] = None):
         """Resumes the subcloud deployment using 'dcmanager subcloud deploy resume'.
