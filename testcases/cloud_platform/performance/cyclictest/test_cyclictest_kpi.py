@@ -4,6 +4,7 @@ from pytest import FixtureRequest, mark
 
 from config.configuration_manager import ConfigurationManager
 from framework.logging.automation_logger import get_logger
+from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals
 from keywords.cloud_platform.cyclictest.cyclictest_cpu_monitor import CyclictestCpuMonitor
 from keywords.cloud_platform.cyclictest.cyclictest_keywords import CyclictestKeywords
@@ -403,6 +404,20 @@ def test_modify_controllers_to_standard(request: FixtureRequest):
 # ---------------------------------------------------------------------------
 
 
+def _controllers_standby_first(ssh: SSHConnection) -> list:
+    """Return the controller hostnames with the active controller last.
+
+    Args:
+        ssh (SSHConnection): SSH connection to the active controller.
+
+    Returns:
+        list: Controller hostnames, standby controller first.
+    """
+    active = SystemHostListKeywords(ssh).get_active_controller().get_host_name()
+    names = [ctrl.get_host_name() for ctrl in SystemHostListKeywords(ssh).get_controllers()]
+    return sorted(names, key=lambda name: name == active)
+
+
 @mark.p2
 def test_kubernetes_power_manager_setup():
     """Upload, apply and configure kubernetes-power-manager for C-state management.
@@ -418,15 +433,14 @@ def test_kubernetes_power_manager_setup():
     Test Steps:
         1. Upload and apply node-feature-discovery.
         2. Upload and apply kubernetes-power-manager.
-        3. Assign power-management=enabled label to all controllers (lock/assign/unlock).
-        4. Get Application-isolated CPU cores on controller-0.
+        3. Assign power-management=enabled label to all controllers (lock/assign/unlock),
+           standby controller first, swacting away from the active controller on Duplex.
+        4. Get Application-isolated CPU cores on the active controller.
         5. Create cstate-c1-enabled.yaml for isolated cores.
         6. Update helm override with C-state config.
         7. Remove node-feature-discovery and re-apply kubernetes-power-manager.
     """
     ssh = LabConnectionKeywords().get_active_controller_ssh()
-    active_controller = SystemHostListKeywords(ssh).get_active_controller().get_host_name()
-    controllers = SystemHostListKeywords(ssh).get_controllers()
 
     get_logger().log_test_case_step(f"Upload and apply {NODE_FEATURE_DISCOVERY_APP}")
     SystemApplicationUploadKeywords(ssh).system_application_upload_and_apply_app(
@@ -440,9 +454,13 @@ def test_kubernetes_power_manager_setup():
     )
 
     get_logger().log_test_case_step("Assign power-management=enabled label to controllers")
-    for ctrl in controllers:
-        hostname = ctrl.get_host_name()
+    for hostname in _controllers_standby_first(ssh):
+        if SystemHostSwactKeywords(ssh).swact_if_active(hostname):
+            ssh = LabConnectionKeywords().get_active_controller_ssh()
         SystemHostLabelKeywords(ssh).lock_host_assign_labels_and_unlock(hostname, [POWER_MANAGEMENT_LABEL])
+
+    # A swact changes the active controller; the C-state config targets the current one.
+    active_controller = SystemHostListKeywords(ssh).get_active_controller().get_host_name()
 
     get_logger().log_test_case_step(f"Get application-isolated CPU cores on {active_controller}")
     cpu_output = SystemHostCPUKeywords(ssh).get_system_host_cpu_list(active_controller)
@@ -491,15 +509,14 @@ def test_kubernetes_power_manager_revert() -> None:
 
     Test Steps:
         1. Delete the kubernetes-power-manager helm override (intel-power namespace).
-        2. Remove power-management=enabled label from every controller
-           (lock -> label-remove -> unlock, waiting for healthy state after unlock).
+        2. Remove power-management=enabled label from every controller that has it
+           (lock -> label-remove -> unlock, waiting for healthy state after unlock),
+           standby controller first, swacting away from the active controller on Duplex.
         3. Remove and delete kubernetes-power-manager (if present).
         4. Remove and delete node-feature-discovery (if present).
         5. Delete the C-state YAML file (if present).
     """
     ssh = LabConnectionKeywords().get_active_controller_ssh()
-    controllers = SystemHostListKeywords(ssh).get_controllers()
-    remove_kw = SystemApplicationRemoveKeywords(ssh)
 
     get_logger().log_test_case_step("Delete kubernetes-power-manager helm override")
     SystemHelmOverrideKeywords(ssh).delete_system_helm_override(
@@ -509,14 +526,20 @@ def test_kubernetes_power_manager_revert() -> None:
     )
 
     get_logger().log_test_case_step("Remove power-management label from all controllers")
-    for ctrl in controllers:
-        hostname = ctrl.get_host_name()
+    for hostname in _controllers_standby_first(ssh):
+        if not SystemHostLabelKeywords(ssh).get_system_host_label_list(hostname).is_label_present(POWER_MANAGEMENT_LABEL_KEY):
+            get_logger().log_info(f"{hostname} has no power-management label, skipping lock/unlock")
+            continue
+        if SystemHostSwactKeywords(ssh).swact_if_active(hostname):
+            ssh = LabConnectionKeywords().get_active_controller_ssh()
         get_logger().log_info(f"Removing power-management label from {hostname}")
         SystemHostLabelKeywords(ssh).lock_host_remove_labels_and_unlock(
             hostname,
             [POWER_MANAGEMENT_LABEL_KEY],
         )
         SystemHostLockKeywords(ssh).wait_for_host_unlocked(hostname)
+
+    remove_kw = SystemApplicationRemoveKeywords(ssh)
 
     get_logger().log_test_case_step(f"Remove and delete {NODE_FEATURE_DISCOVERY_APP}")
     remove_kw.cleanup_app_if_present(NODE_FEATURE_DISCOVERY_APP, force_removal=True, force_deletion=True, timeout_in_seconds=600, check_interval_in_seconds=10)
