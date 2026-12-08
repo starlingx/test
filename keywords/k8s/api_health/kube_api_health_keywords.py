@@ -3,6 +3,7 @@ from typing import Optional
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
+from framework.validation.validation import validate_equals_with_retry
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
 
 
@@ -43,3 +44,25 @@ class KubeApiHealthKeywords(K8sBaseKeyword):
         except KeywordException as exception:
             get_logger().log_error(f"API check failed: {exception}")
             return False
+
+    def wait_for_api_functional(self, timeout: int = 60, polling_interval: int = 5) -> bool:
+        """
+        Waits until the Kubernetes API becomes functional, raising if the timeout is reached.
+
+        Args:
+            timeout (int): the maximum time in seconds to wait for the API to become functional.
+            polling_interval (int): the number of seconds to wait between API functionality checks.
+
+        Returns:
+            bool: True once the API is functional.
+
+        Raises:
+            TimeoutError: if the API does not become functional within the timeout.
+        """
+        return validate_equals_with_retry(
+            self.is_api_functional,
+            True,
+            "Validate that the Kubernetes API becomes functional",
+            timeout=timeout,
+            polling_sleep_time=polling_interval,
+        )
