@@ -123,3 +123,24 @@ def test_etcdctl_runs_through_the_non_interactive_sudo_path_with_stderr_kept(moc
     command = ssh_connection.send_as_sudo_non_interactive.call_args.args[0]
     assert command.startswith("sh -c ")
     assert command.endswith(" 2>&1'")
+
+
+@pytest.mark.parametrize("error", ["Error: context deadline exceeded", "Error: etcdserver: no leader", "Error: etcdserver: request timed out"])
+@patch("framework.validation.validation.get_logger")
+@patch("keywords.cloud_platform.etcd.etcd_keywords.get_logger")
+@patch("keywords.base_keyword.get_logger")
+def test_put_expecting_quorum_loss_accepts_the_quorum_errors(mock_base_logger, mock_logger, mock_validation_logger, error):
+    """A write that etcdctl rejects with a timeout or a lost leader is accepted as a quorum loss, and the error is returned."""
+    keywords = EtcdKeywords(build_mock_ssh_connection(error + "\n", return_code=1))
+    assert keywords.put_expecting_quorum_loss("/key", "value") == error
+
+
+@pytest.mark.parametrize("output", ["OK", "Error: etcdserver: permission denied", "Error: connection refused"])
+@patch("framework.validation.validation.get_logger")
+@patch("keywords.cloud_platform.etcd.etcd_keywords.get_logger")
+@patch("keywords.base_keyword.get_logger")
+def test_put_expecting_quorum_loss_fails_for_a_committed_or_unrelated_failed_write(mock_base_logger, mock_logger, mock_validation_logger, output):
+    """A committed write, or a write that failed for another reason, does not pass as a quorum loss."""
+    keywords = EtcdKeywords(build_mock_ssh_connection(output + "\n", return_code=0 if output == "OK" else 1))
+    with pytest.raises(Exception):
+        keywords.put_expecting_quorum_loss("/key", "value")
