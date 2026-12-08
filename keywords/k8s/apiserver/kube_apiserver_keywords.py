@@ -1,11 +1,19 @@
 """Keywords for inspecting and controlling the kube-apiserver static pod."""
 
+import re
+from typing import Optional
+
+from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
+from framework.validation.validation import validate_equals
 from keywords.base_keyword import BaseKeyword
+from keywords.files.file_keywords import FileKeywords
 from keywords.linux.pgrep.pgrep_keywords import PgrepKeywords
 from keywords.linux.pkill.pkill_keywords import PkillKeywords
 from keywords.linux.ss.ss_keywords import SsKeywords
+from keywords.network.ip_address_keywords import IPAddressKeywords
 
+KUBE_APISERVER_MANIFEST_PATH = "/etc/kubernetes/manifests/kube-apiserver.yaml"
 KUBE_APISERVER_DIRECT_PORT = 16443
 KUBE_APISERVER_PROCESS_NAME = "kube-apiserver"
 
@@ -21,6 +29,60 @@ class KubeApiserverKeywords(BaseKeyword):
             ssh_connection (SSHConnection): the ssh connection to the host.
         """
         self.ssh_connection = ssh_connection
+
+    def get_bind_address(self, host_name: str) -> Optional[str]:
+        """
+        Gets the address of the '--bind-address' flag of the kube-apiserver manifest of the host.
+
+        Args:
+            host_name (str): the name of the host, used for logging purposes.
+
+        Returns:
+            Optional[str]: the normalized address of the flag, or None when the manifest does not declare it.
+        """
+        return self._get_flag_address(host_name, "--bind-address")
+
+    def get_advertise_address(self, host_name: str) -> Optional[str]:
+        """
+        Gets the address of the '--advertise-address' flag of the kube-apiserver manifest of the host.
+
+        Some StarlingX builds only set this flag to pin the apiserver to the cluster-host address of the
+        controller, so that it does not conflict with the HAProxy frontend that load balances across both
+        controllers.
+
+        Args:
+            host_name (str): the name of the host, used for logging purposes.
+
+        Returns:
+            Optional[str]: the normalized address of the flag, or None when the manifest does not declare it.
+        """
+        return self._get_flag_address(host_name, "--advertise-address")
+
+    def _get_flag_address(self, host_name: str, flag: str) -> Optional[str]:
+        """
+        Gets the address of one flag of the kube-apiserver manifest.
+
+        Only a manifest line that is the flag itself is read, written as a list item such as
+        '- --bind-address=192.168.206.2', so a comment or another argument that mentions the flag is ignored.
+
+        Args:
+            host_name (str): the name of the host, used for logging purposes.
+            flag (str): the flag to read, for example '--bind-address'.
+
+        Returns:
+            Optional[str]: the normalized address of the flag, or None when the manifest does not declare it.
+        """
+        manifest_content = FileKeywords(self.ssh_connection).read_file_with_sudo(KUBE_APISERVER_MANIFEST_PATH)
+        flag_pattern = re.compile(rf"^(?:-\s+)?[\"']?{re.escape(flag)}=(?P<address>[^\"']*)[\"']?\s*$")
+        matches = [flag_pattern.match(line.strip()) for line in manifest_content]
+        addresses = [match.group("address").strip() for match in matches if match]
+        if not addresses:
+            get_logger().log_info(f"{host_name} - {KUBE_APISERVER_MANIFEST_PATH} does not declare {flag}")
+            return None
+
+        validate_equals(len(addresses), 1, f"Validate that a single {flag} flag was found in {KUBE_APISERVER_MANIFEST_PATH} on {host_name}")
+        get_logger().log_info(f"{host_name} - kube-apiserver {flag} is {addresses[0]}")
+        return IPAddressKeywords.normalize_ip_address(addresses[0])
 
     def is_listening(self, host_name: str) -> bool:
         """

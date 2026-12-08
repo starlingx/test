@@ -6,7 +6,7 @@ from pytest import FixtureRequest, mark
 
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_not_equals, validate_str_contains
+from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_not_equals, validate_not_none, validate_str_contains
 from keywords.cloud_platform.etcd.etcd_address_keywords import EtcdAddressKeywords
 from keywords.cloud_platform.etcd.etcd_destructive_test_keywords import EtcdDestructiveTestKeywords
 from keywords.cloud_platform.etcd.etcd_fixed_member_keywords import EtcdFixedMemberKeywords
@@ -14,14 +14,17 @@ from keywords.cloud_platform.etcd.etcd_keywords import ETCD_EXPECTED_MEMBER_COUN
 from keywords.cloud_platform.fault_management.alarms.alarm_list_keywords import AlarmListKeywords
 from keywords.cloud_platform.fault_management.alarms.objects.alarm_list_object import AlarmListObject
 from keywords.cloud_platform.haproxy.haproxy_config_keywords import HaproxyConfigKeywords
+from keywords.cloud_platform.sm.sm_keywords import SMKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
 from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.api_health.kube_api_health_keywords import KubeApiHealthKeywords
-from keywords.k8s.apiserver.kube_apiserver_keywords import KubeApiserverKeywords
+from keywords.k8s.apiserver.kube_apiserver_keywords import KUBE_APISERVER_DIRECT_PORT, KubeApiserverKeywords
 from keywords.k8s.node.kubectl_nodes_keywords import KubectlNodesKeywords
+from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 from keywords.linux.pgrep.pgrep_keywords import PgrepKeywords
+from keywords.linux.ss.ss_keywords import SsKeywords
 from keywords.network.ip_address_keywords import IPAddressKeywords
 
 ADMIN_CONF_PATH = "/etc/kubernetes/admin.conf"
@@ -32,6 +35,9 @@ ETCD_QUORUM_MEMBER_COUNT = 2
 CONTROLLER_REBOOT_TIMEOUT = 1800
 API_RECOVERY_TIMEOUT = 300
 HAPROXY_LOAD_BALANCER_PORT = 6443
+HAPROXY_SERVICE_NAME = "haproxy"
+KUBE_APISERVER_POD_LABEL = "component=kube-apiserver"
+WILDCARD_LISTEN_ADDRESSES = ("0.0.0.0", "::", "*")
 HAPROXY_HEALTH_CHECK_INTERVAL = 15
 HAPROXY_FAILOVER_TIMEOUT = 30
 SWACT_CYCLES = 3
@@ -771,3 +777,112 @@ def test_compute_kubelet_uses_cluster_host_floating_address() -> None:
         server_url = urlparse(get_kubeconfig_server_url(compute_ssh, host_name, KUBELET_CONF_PATH))
         validate_equals(server_url.scheme, "https", f"Validate that the {KUBELET_CONF_PATH} server URL of {host_name} uses https")
         validate_list_contains(IPAddressKeywords.normalize_ip_address(server_url.hostname), expected_addresses, f"Validate that the {KUBELET_CONF_PATH} server URL of {host_name} uses the cluster-host floating address")
+
+
+@mark.p1
+@mark.lab_has_standby_controller
+@mark.lab_is_aio
+def test_haproxy_and_kube_apiserver_have_no_bind_conflict():
+    """
+    Test case to validate that HAProxy and the kube-apiserver instances coexist without competing for a port
+
+    HAProxy owns the load balancer port on the cluster-host floating address, while each kube-apiserver
+    binds its own controller unit address on a different port. Both can therefore be listening at the same
+    time, which is what makes the active/active control plane possible. A regression that made either one
+    bind the address of the other would show up as a bind conflict and take the API down.
+
+    Preconditions:
+        - Healthy AIO-DX system with HAProxy and both kube-apiservers running
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Collect the cluster-host floating and unit addresses
+
+    Test Steps:
+        1. Verify HAProxy owns the load balancer port on the active controller
+        2. Verify each kube-apiserver is pinned to its own cluster-host unit address
+        3. Verify each kube-apiserver listens on its direct port without duplicated bindings
+        4. Verify HAProxy and both kube-apiserver pods are running
+
+    Teardown:
+        - None
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    cluster_host_addresses = EtcdAddressKeywords(ssh_connection).get_cluster_host_addresses()
+    floating_addresses = cluster_host_addresses.get_floating_addresses()
+    active_controller_name = SystemHostListKeywords(ssh_connection).get_active_controller().get_host_name()
+    get_logger().log_info(f"The active controller of this lab is {active_controller_name}")
+
+    # HAProxy follows the floating address, so it is only expected to be listening on the active controller.
+    get_logger().log_test_case_step(f"Validating that HAProxy owns port {HAPROXY_LOAD_BALANCER_PORT} on {active_controller_name}")
+    active_controller_sockets = SsKeywords(ssh_connection).get_listening_sockets(active_controller_name)
+    load_balancer_sockets = list(filter(lambda listening_socket: listening_socket.get_port() == HAPROXY_LOAD_BALANCER_PORT, active_controller_sockets))
+    validate_greater_than(len(load_balancer_sockets), 0, f"Validate that a socket is listening on port {HAPROXY_LOAD_BALANCER_PORT} on {active_controller_name}")
+
+    # The platform binds the load balancer port on several addresses, one per platform network,
+    # so the cluster-host floating address is expected to be among them rather than the only one.
+    floating_load_balancer_sockets = list(filter(lambda listening_socket: listening_socket.get_address() in floating_addresses, load_balancer_sockets))
+    bound_addresses = [listening_socket.get_address() for listening_socket in load_balancer_sockets]
+    validate_greater_than(
+        len(floating_load_balancer_sockets),
+        0,
+        f"Validate that {active_controller_name} listens on port {HAPROXY_LOAD_BALANCER_PORT} on a cluster-host floating address {floating_addresses}, bound addresses are {bound_addresses}",
+    )
+    for listening_socket in floating_load_balancer_sockets:
+        socket_address = listening_socket.get_address()
+        process_name = listening_socket.get_process_name()
+        validate_equals(process_name, HAPROXY_SERVICE_NAME, f"Validate that the port {HAPROXY_LOAD_BALANCER_PORT} listener of {active_controller_name} on {socket_address} is owned by HAProxy")
+
+    controllers = SystemHostListKeywords(ssh_connection).get_system_host_list().get_controllers()
+    for controller in controllers:
+        host_name = controller.get_host_name()
+        unit_addresses = cluster_host_addresses.get_unit_addresses(host_name)
+        get_logger().log_test_case_step(f"Validating the kube-apiserver bind address of {host_name}")
+
+        controller_ssh = LabConnectionKeywords().get_ssh_for_hostname(host_name)
+        apiserver_keywords = KubeApiserverKeywords(controller_ssh)
+        bind_address = apiserver_keywords.get_bind_address(host_name)
+        advertise_address = apiserver_keywords.get_advertise_address(host_name)
+
+        # A manifest with neither flag is reported on its own, because it means the kube-apiserver binds
+        # every interface rather than the unit address the test case expects, which is a different
+        # finding from binding one specific but incorrect address.
+        pinned_address = bind_address if bind_address is not None else advertise_address
+        validate_not_none(pinned_address, f"Validate that the kube-apiserver manifest of {host_name} declares a --bind-address or an --advertise-address instead of binding every interface")
+        # Pinning the unit address of the controller also rules out the floating address owned by HAProxy.
+        validate_list_contains(pinned_address, unit_addresses, f"Validate that the kube-apiserver of {host_name} is pinned to its own cluster-host unit address")
+
+        get_logger().log_test_case_step(f"Validating the port bindings of {host_name}")
+        controller_sockets = SsKeywords(controller_ssh).get_listening_sockets(host_name)
+        direct_port_addresses = [listening_socket.get_address() for listening_socket in controller_sockets if listening_socket.get_port() == KUBE_APISERVER_DIRECT_PORT]
+        validate_greater_than(len(direct_port_addresses), 0, f"Validate that the kube-apiserver of {host_name} listens on port {KUBE_APISERVER_DIRECT_PORT}, listening addresses are {direct_port_addresses}")
+        if bind_address is not None:
+            validate_list_contains(bind_address, direct_port_addresses, f"Validate that the kube-apiserver of {host_name} listens on port {KUBE_APISERVER_DIRECT_PORT} on its --bind-address")
+        else:
+            # A build that only sets --advertise-address leaves the socket on a wildcard address, which also
+            # accepts connections on the advertised address. A wildcard listener is therefore only accepted
+            # in this case, and never when the manifest has an explicit --bind-address.
+            accepted_addresses = [advertise_address, *WILDCARD_LISTEN_ADDRESSES]
+            matching_addresses = [address for address in direct_port_addresses if address in accepted_addresses]
+            validate_greater_than(
+                len(matching_addresses),
+                0,
+                f"Validate that the kube-apiserver of {host_name} listens on port {KUBE_APISERVER_DIRECT_PORT} on its --advertise-address or a wildcard address {accepted_addresses}, listening addresses are {direct_port_addresses}",
+            )
+
+        # A bind conflict would either prevent one of the services from starting or show up as the
+        # same address and port pair being claimed twice, so the pairs are expected to be unique.
+        endpoints = [(listening_socket.get_address(), listening_socket.get_port()) for listening_socket in controller_sockets]
+        duplicated_endpoints = [endpoint for endpoint in set(endpoints) if endpoints.count(endpoint) > 1]
+        validate_equals(duplicated_endpoints, [], f"Validate that no address and port pair is claimed more than once on {host_name}")
+
+    get_logger().log_test_case_step(f"Validating that HAProxy and the kube-apiserver instances are both running on {active_controller_name}")
+
+    # HAProxy is owned by the service manager rather than by systemd, so 'systemctl is-active haproxy'
+    # reports it as inactive even while it is running and serving the load balancer port.
+    haproxy_is_enabled = SMKeywords(ssh_connection).is_service_enabled(HAPROXY_SERVICE_NAME)
+    validate_equals(haproxy_is_enabled, True, f"Validate that the service manager reports {HAPROXY_SERVICE_NAME} as enabled-active on {active_controller_name}")
+    apiserver_pods = KubectlGetPodsKeywords(ssh_connection).get_pods(namespace="kube-system", label=KUBE_APISERVER_POD_LABEL).get_pods()
+    validate_equals(len(apiserver_pods), len(controllers), f"Validate that one kube-apiserver pod is running per controller, found {[pod.get_name() for pod in apiserver_pods]}")
+    for pod in apiserver_pods:
+        validate_equals(pod.get_status(), "Running", f"Validate that the kube-apiserver pod {pod.get_name()} is Running")
