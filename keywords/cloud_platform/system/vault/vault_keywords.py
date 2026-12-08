@@ -6,18 +6,34 @@ import time
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.base_keyword import BaseKeyword
+from keywords.cloud_platform.system.application.object.system_application_delete_input import SystemApplicationDeleteInput
+from keywords.cloud_platform.system.application.object.system_application_remove_input import SystemApplicationRemoveInput
+from keywords.cloud_platform.system.application.system_application_apply_keywords import SystemApplicationApplyKeywords
+from keywords.cloud_platform.system.application.system_application_delete_keywords import SystemApplicationDeleteKeywords
+from keywords.cloud_platform.system.application.system_application_list_keywords import SystemApplicationListKeywords
+from keywords.cloud_platform.system.application.system_application_remove_keywords import SystemApplicationRemoveKeywords
+from keywords.cloud_platform.system.application.system_application_upload_keywords import SystemApplicationUploadKeywords
 from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.delete_resource.kubectl_delete_resource_keywords import KubectlDeleteResourceKeywords
+from keywords.k8s.get_resource.kubectl_get_resource_keywords import KubectlGetResourceKeywords
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
+from keywords.k8s.namespace.kubectl_delete_namespace_keywords import KubectlDeleteNamespaceKeywords
+from keywords.k8s.namespace.kubectl_get_namespaces_keywords import KubectlGetNamespacesKeywords
 from keywords.k8s.pods.kubectl_exec_in_pods_keywords import KubectlExecInPodsKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
+from keywords.k8s.pv.kubectl_get_pv_keywords import KubectlGetPvKeywords
 from keywords.k8s.secret.kubectl_get_secret_keywords import KubectlGetSecretsKeywords
+from keywords.k8s.statefulset.kubectl_scale_statefulset_keywords import KubectlScaleStatefulsetKeywords
+from keywords.linux.ls.ls_keywords import LsKeywords
 
 
 class VaultKeywords(BaseKeyword):
     """Keywords for HashiCorp Vault application operations."""
 
+    APP_NAME = "vault"
     NAMESPACE = "vault"
+    CHART_PATH = "/usr/local/share/applications/helm/vault-[0-9]*"
+    SERVER_STATEFULSET = "sva-vault"
     VAULT_API = "https://sva-vault.vault.svc.cluster.local:8200"
 
     def __init__(self, ssh_connection: SSHConnection, ssh_user_home: str = "/home/sysadmin"):
@@ -36,6 +52,98 @@ class VaultKeywords(BaseKeyword):
         self.kubectl_secrets = KubectlGetSecretsKeywords(ssh_connection)
         self.kubectl_exec = KubectlExecInPodsKeywords(ssh_connection)
         self.kubectl_delete = KubectlDeleteResourceKeywords(ssh_connection)
+        self.kubectl_resource = KubectlGetResourceKeywords(ssh_connection)
+        self.kubectl_scale = KubectlScaleStatefulsetKeywords(ssh_connection)
+        self.kubectl_namespaces = KubectlGetNamespacesKeywords(ssh_connection)
+        self.kubectl_pv = KubectlGetPvKeywords(ssh_connection)
+
+    def deploy_app(self, timeout: int = 600) -> None:
+        """Upload the Vault application from the staged application bundle, unless it is already uploaded, and apply it.
+
+        Args:
+            timeout (int): Maximum seconds to wait for the application to reach applied.
+        """
+        chart = LsKeywords(self.ssh_connection).get_first_matching_file(self.CHART_PATH)
+        SystemApplicationUploadKeywords(self.ssh_connection).upload_app_if_needed(self.APP_NAME, chart)
+        SystemApplicationApplyKeywords(self.ssh_connection).system_application_apply(self.APP_NAME, timeout=timeout)
+
+    def remove_app_and_namespace(self, namespace_timeout: int = 420) -> bool:
+        """Remove and delete the Vault application, then delete its namespace and volumes.
+
+        Removing the application leaves the namespace, the PVCs and the unseal key
+        secrets behind, so the namespace is deleted explicitly. Safe to call when
+        nothing is deployed.
+
+        Args:
+            namespace_timeout (int): Maximum seconds to wait for the namespace to be deleted.
+
+        Returns:
+            bool: True if the Vault namespace no longer exists.
+        """
+        app_list = SystemApplicationListKeywords(self.ssh_connection)
+        if app_list.is_app_present(self.APP_NAME):
+            if SystemApplicationApplyKeywords(self.ssh_connection).is_applied_or_failed(self.APP_NAME):
+                remove_input = SystemApplicationRemoveInput()
+                remove_input.set_app_name(self.APP_NAME)
+                remove_input.set_force_removal(True)
+                SystemApplicationRemoveKeywords(self.ssh_connection).system_application_remove(remove_input)
+            delete_input = SystemApplicationDeleteInput()
+            delete_input.set_app_name(self.APP_NAME)
+            delete_input.set_force_deletion(True)
+            SystemApplicationDeleteKeywords(self.ssh_connection).get_system_application_delete(delete_input)
+        if self.is_namespace_present():
+            KubectlDeleteNamespaceKeywords(self.ssh_connection).delete_namespace(self.NAMESPACE, wait=False)
+        return self.kubectl_namespaces.wait_for_namespace_deleted(self.NAMESPACE, timeout=namespace_timeout, interval=6)
+
+    def is_namespace_present(self) -> bool:
+        """Check whether the Vault namespace exists.
+
+        Returns:
+            bool: True if the Vault namespace exists.
+        """
+        return self.NAMESPACE in [namespace.get_name() for namespace in self.kubectl_namespaces.get_namespaces().get_namespaces()]
+
+    def get_pv_count(self) -> int:
+        """Get the number of persistent volumes claimed from the Vault namespace.
+
+        Returns:
+            int: The number of persistent volumes.
+        """
+        return len(self.kubectl_pv.get_pvs().get_pvs_by_claim_namespace(self.NAMESPACE))
+
+    def get_server_replicas(self) -> int:
+        """Get the replica count of the Vault server StatefulSet.
+
+        Returns:
+            int: The configured number of server replicas.
+        """
+        return int(self.kubectl_resource.get_resource_field("statefulset", self.SERVER_STATEFULSET, "{.spec.replicas}", namespace=self.NAMESPACE))
+
+    def scale_servers(self, replicas: int) -> None:
+        """Scale the Vault server StatefulSet.
+
+        Args:
+            replicas (int): The number of server replicas.
+        """
+        self.kubectl_scale.scale_statefulset(self.SERVER_STATEFULSET, replicas, namespace=self.NAMESPACE)
+
+    def get_server_pod_count(self) -> int:
+        """Get the number of Vault server pods, in any state.
+
+        Returns:
+            int: The number of server pods.
+        """
+        pods = self.kubectl_pods.get_pods(self.NAMESPACE).get_pods()
+        return len([pod for pod in pods if self._is_vault_server_pod(pod.get_name())])
+
+    def get_ready_server_pod_count(self) -> int:
+        """Get the number of Vault server pods that are Running and ready (unsealed).
+
+        Returns:
+            int: The number of ready server pods.
+        """
+        pods = self.kubectl_pods.get_pods(self.NAMESPACE).get_pods_with_status("Running")
+        return len([pod for pod in pods if self._is_vault_server_pod(pod.get_name()) and pod.is_ready()])
 
     def get_root_token(self) -> str:
         """Retrieve the vault root token from kubernetes secret.
