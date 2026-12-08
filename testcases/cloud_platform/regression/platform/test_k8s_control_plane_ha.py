@@ -27,6 +27,7 @@ from keywords.k8s.configmap.kubectl_get_configmap_keywords import KubectlGetConf
 from keywords.k8s.deployments.kubectl_create_deployments_keywords import KubectlCreateDeploymentsKeywords
 from keywords.k8s.deployments.kubectl_delete_deployments_keywords import KubectlDeleteDeploymentsKeywords
 from keywords.k8s.deployments.kubectl_get_deployments_keywords import KubectlGetDeploymentsKeywords
+from keywords.k8s.deployments.kubectl_patch_deployments_keywords import KubectlPatchDeploymentsKeywords
 from keywords.k8s.node.kubectl_nodes_keywords import KubectlNodesKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 from keywords.linux.containerd.containerd_config_keywords import ContainerdConfigKeywords
@@ -44,6 +45,7 @@ ETCD_RECOVERY_TIMEOUT = 120
 ETCD_QUORUM_MEMBER_COUNT = 2
 CONTROLLER_REBOOT_TIMEOUT = 1800
 SWACT_TIMEOUT = 300
+WORKLOAD_TEST_REPLICAS = 3
 API_RECOVERY_TIMEOUT = 300
 HAPROXY_LOAD_BALANCER_PORT = 6443
 HAPROXY_SERVICE_NAME = "haproxy"
@@ -1421,3 +1423,128 @@ def test_system_unaffected_by_loss_of_standby_controller(request: FixtureRequest
         timeout=API_RECOVERY_TIMEOUT,
         polling_sleep_time=15,
     )
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+@mark.lab_is_aio
+def test_workloads_unaffected_during_active_controller_loss(request: FixtureRequest) -> None:
+    """
+    Verifies that running workloads survive the uncontrolled loss of the active controller.
+
+    The workload replicas are spread across both controllers, so the pods on the surviving controller
+    must keep running untouched while the active controller is lost, and every replica must be Running
+    again once the lost controller has recovered.
+
+    Preconditions:
+        - Healthy AIO-DX system with a 3-member etcd cluster
+        - Both controllers unlocked, enabled and available
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Validate destructive-test preconditions
+        - Read the sandbox image of both controllers, which the workload runs
+
+    Test Steps:
+        1. Deploy a test workload with pods spread across both controllers
+        2. Record the nodes the test pods are scheduled on
+        3. Force reboot the active controller
+        4. Reconnect through the floating address and verify the standby controller is now active
+        5. Verify the test workload keeps running on the surviving controller
+        6. Wait for the rebooted controller to recover
+        7. Verify all workloads are healthy after the recovery
+
+    Teardown:
+        - Delete the test deployment
+        - Swact back to the initial active controller if it is no longer active
+    """
+    test_deployment_name = "ha-workload-test"
+    # The pods of a deployment are named '<deployment>-<replica set hash>-<suffix>', so matching this prefix does not pick up
+    # an unrelated pod whose name only contains the deployment name.
+    test_pod_name_prefix = f"{test_deployment_name}-"
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
+    EtcdDestructiveTestKeywords(active_ssh, endpoints).validate_preconditions()
+    host_list_keywords = SystemHostListKeywords(active_ssh)
+    active_name = host_list_keywords.get_active_controller().get_host_name()
+    standby_name = host_list_keywords.get_standby_controller().get_host_name()
+
+    # The workload runs the sandbox image, which containerd keeps on every host that runs pods, so the pods start
+    # without pulling an image and the test does not need a registry. The replicas are spread across both
+    # controllers, so both have to use the same sandbox image.
+    workload_image = ContainerdConfigKeywords(active_ssh).get_sandbox_image()
+    standby_sandbox_image = ContainerdConfigKeywords(LabConnectionKeywords().get_ssh_for_hostname(standby_name)).get_sandbox_image()
+    validate_equals(standby_sandbox_image, workload_image, f"Validate that {standby_name} uses the same sandbox image as {active_name}, so the workload starts on both controllers without pulling an image")
+
+    # The lab is returned to its initial active controller and the deployment is removed, each by its own finalizer,
+    # so a failure in one cleanup does not skip the other.
+    request.addfinalizer(lambda: cleanup_swact_back_to_initial_controller(active_name))
+    request.addfinalizer(lambda: cleanup_deployment_by_name(test_deployment_name))
+
+    get_logger().log_test_case_step(f"Deploying the test workload spread across both controllers ({workload_image}, {WORKLOAD_TEST_REPLICAS} replicas)")
+    # The deployment is created without replicas and the spread constraint is set together with the replica count,
+    # so the scheduler places every replica with the constraint in effect and each controller runs at least one.
+    KubectlCreateDeploymentsKeywords(active_ssh).create_deployment(test_deployment_name, workload_image, replicas=0)
+    KubectlPatchDeploymentsKeywords(active_ssh).spread_replicas_across_hosts(test_deployment_name, WORKLOAD_TEST_REPLICAS)
+    KubectlGetPodsKeywords(active_ssh).wait_for_pods_to_reach_status("Running", pod_names=[test_deployment_name], timeout=API_RECOVERY_TIMEOUT)
+    KubectlGetDeploymentsKeywords(active_ssh).validate_deployment_exists(test_deployment_name)
+
+    get_logger().log_test_case_step("Recording which nodes the test pods are scheduled on")
+    pods = KubectlGetPodsKeywords(active_ssh).get_pods().get_pods()
+    test_pods = [pod for pod in pods if pod.get_name().startswith(test_pod_name_prefix)]
+    get_logger().log_info(f"Test pods and their nodes: {[(pod.get_name(), pod.get_node()) for pod in test_pods]}")
+    validate_equals(len(test_pods), WORKLOAD_TEST_REPLICAS, f"Validate that all {WORKLOAD_TEST_REPLICAS} test workload pods are scheduled")
+    # The pods on the standby controller are the ones expected to keep running untouched when the active controller is lost.
+    survivor_pod_names = sorted(pod.get_name() for pod in test_pods if pod.get_node() == standby_name)
+    validate_greater_than(len(survivor_pod_names), 0, f"Validate that the spread constraint placed at least one test pod on the standby controller {standby_name}, pods are on {[pod.get_node() for pod in test_pods]}")
+
+    get_logger().log_test_case_step(f"Force rebooting the active controller {active_name}")
+    previous_uptime = force_reboot_controller(active_name)
+
+    get_logger().log_test_case_step(f"Reconnecting through the floating address and validating that {standby_name} is now the active controller")
+    # The connection is opened while the reboot of the active controller is still pending and is then used across the
+    # failover. SSHConnection clears its cached host keys on every connect, so the key that the floating address
+    # presents after the failover is accepted when the connection is reopened.
+    standby_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    validate_equals_with_retry(
+        lambda: get_active_controller_name_or_none(standby_ssh),
+        standby_name,
+        f"Validate that {standby_name} is now the active controller after failover",
+        timeout=SWACT_TIMEOUT,
+        polling_sleep_time=10,
+    )
+
+    get_logger().log_test_case_step(f"Checking that the test workload keeps running on the surviving controller {standby_name}")
+    validate_equals_with_retry(
+        lambda: KubeApiHealthKeywords(standby_ssh).is_api_functional(),
+        True,
+        f"Validate that the Kubernetes API is reachable through the surviving controller {standby_name}",
+        timeout=API_RECOVERY_TIMEOUT,
+        polling_sleep_time=5,
+    )
+
+    # Pods on the controller that was lost keep showing Running until Kubernetes marks that node NotReady and
+    # evicts them, so only the pods on the surviving controller show that the workload is still served.
+    def _running_test_pods_on_survivor() -> list[str]:
+        survivor_pods = KubectlGetPodsKeywords(standby_ssh).get_pods().get_pods()
+        return sorted(pod.get_name() for pod in survivor_pods if pod.get_name().startswith(test_pod_name_prefix) and pod.get_node() == standby_name and pod.get_status() == "Running")
+
+    # The same pods, with the same names, must still be Running, which shows they were not disturbed by the failover.
+    validate_equals_with_retry(
+        lambda: [pod_name for pod_name in survivor_pod_names if pod_name in _running_test_pods_on_survivor()],
+        survivor_pod_names,
+        f"Validate that the test pods on {standby_name} kept running through the failover",
+        timeout=API_RECOVERY_TIMEOUT,
+        polling_sleep_time=10,
+    )
+
+    get_logger().log_test_case_step(f"Waiting for {active_name} to recover")
+    host_recovered = SystemHostRebootKeywords(standby_ssh).wait_for_force_reboot(active_name, previous_uptime, reboot_timeout=CONTROLLER_REBOOT_TIMEOUT)
+    validate_equals(host_recovered, True, f"Validate that {active_name} came back online after force reboot")
+
+    get_logger().log_test_case_step("Verifying all workloads healthy post-recovery")
+    KubectlGetPodsKeywords(standby_ssh).wait_for_pods_to_reach_status("Running", pod_names=[test_deployment_name], timeout=CONTROLLER_REBOOT_TIMEOUT)
+    pods = KubectlGetPodsKeywords(standby_ssh).get_pods().get_pods()
+    test_pods = [pod for pod in pods if pod.get_name().startswith(test_pod_name_prefix)]
+    running_pods = [pod for pod in test_pods if pod.get_status() == "Running"]
+    validate_equals(len(running_pods), WORKLOAD_TEST_REPLICAS, f"Validate that all {WORKLOAD_TEST_REPLICAS} replicas are Running after recovery")
