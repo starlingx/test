@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 import yaml
 from pytest import FixtureRequest, mark
 
+from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_not_equals, validate_not_none, validate_str_contains
@@ -17,6 +18,7 @@ from keywords.cloud_platform.haproxy.haproxy_config_keywords import HaproxyConfi
 from keywords.cloud_platform.sm.sm_keywords import SMKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
+from keywords.cloud_platform.system.host.system_host_reboot_keywords import SystemHostRebootKeywords
 from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
 from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.api_health.kube_api_health_keywords import KubeApiHealthKeywords
@@ -37,6 +39,7 @@ KUBEADM_CONFIG_DATA_KEY = "ClusterConfiguration"
 ETCD_RECOVERY_TIMEOUT = 120
 ETCD_QUORUM_MEMBER_COUNT = 2
 CONTROLLER_REBOOT_TIMEOUT = 1800
+SWACT_TIMEOUT = 300
 API_RECOVERY_TIMEOUT = 300
 HAPROXY_LOAD_BALANCER_PORT = 6443
 HAPROXY_SERVICE_NAME = "haproxy"
@@ -198,6 +201,56 @@ def extract_addresses_from_etcd_endpoints(endpoints: list[str]) -> list[str]:
         if parsed.hostname:
             addresses.append(IPAddressKeywords.normalize_ip_address(parsed.hostname))
     return addresses
+
+
+def force_reboot_controller(host_name: str) -> int:
+    """
+    Force reboots the given controller to simulate an uncontrolled loss of the host
+
+    'reboot -f' does not shut the services down cleanly, which is what makes it stand in
+    for a power failure or a crash.
+
+    The reboot is started by a transient systemd timer 2 seconds later, so the command returns
+    before the host goes down. Running 'reboot -f' directly drops the connection in the middle of
+    the command, and the SSH layer then reconnects and sends it again. That reboots the host a
+    second time and only returns once the host is back, so the checks that are meant to run
+    during the outage would run after it.
+
+    Args:
+        host_name (str): the name of the controller to force reboot
+
+    Returns:
+        int: the uptime of the host before the reboot, used later to confirm that it did reboot
+    """
+    active_controller_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    previous_uptime = SystemHostListKeywords(active_controller_ssh).get_uptime(host_name)
+    get_logger().log_info(f"Force rebooting {host_name}, its uptime before the reboot is {previous_uptime}")
+    host_ssh = LabConnectionKeywords().get_ssh_for_hostname(host_name)
+    host_ssh.send_as_sudo("systemd-run --on-active=2 --collect --unit=ha-test-force-reboot /usr/sbin/reboot -f")
+    SystemHostRebootKeywords(host_ssh).validate_success_return_code(host_ssh)
+    return previous_uptime
+
+
+def get_active_controller_name_or_none(ssh_connection: SSHConnection) -> str | None:
+    """
+    Reads the host name of the active controller, or None while the system cannot answer yet
+
+    During and shortly after a controller outage the service manager can be transitioning, so 'system host-list'
+    can fail for a short time. The failure is reported as None, so that the caller polls with validate_equals_with_retry.
+    A non zero return code of 'system host-list' is raised by validate_success_return_code as an AssertionError, so that
+    error is treated the same way as a lost connection.
+
+    Args:
+        ssh_connection (SSHConnection): the ssh connection to a reachable controller
+
+    Returns:
+        str | None: the host name of the active controller, or None when it cannot be read yet
+    """
+    try:
+        return SystemHostListKeywords(ssh_connection).get_active_controller().get_host_name()
+    except (AssertionError, KeywordException, OSError) as exception:
+        get_logger().log_info(f"The active controller cannot be read yet: {exception}")
+        return None
 
 
 @mark.p2
@@ -1108,3 +1161,101 @@ def test_kube_api_survives_loss_of_one_etcd_process(request: FixtureRequest) -> 
 
     get_logger().log_test_case_step("Verifying all etcd members are healthy again")
     etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=API_RECOVERY_TIMEOUT)
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+@mark.lab_is_aio
+def test_system_recovers_on_uncontrolled_loss_of_active_controller(request: FixtureRequest):
+    """
+    Test case to validate that the system recovers on its own when the active controller is lost
+
+    The active controller is force rebooted to stand in for a power failure or a crash. The
+    standby controller must take over, the etcd cluster must keep quorum with its two remaining
+    members, the Kubernetes API must stay available through the surviving controller, and no
+    committed write may be lost. Once the rebooted controller comes back, the 3 member cluster
+    must re-form without any manual step.
+
+    This test case is destructive. It force reboots a controller and it only runs when the etcd
+    cluster is fully healthy beforehand, because taking a member down from an already degraded
+    cluster would drop it below quorum.
+
+    Preconditions:
+        - Healthy AIO-DX system with a 3-member etcd cluster
+        - Both controllers unlocked, enabled and available
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Validate destructive-test preconditions before any reboot
+
+    Test Steps:
+        1. Writing the test key into etcd
+        2. Force rebooting the active controller
+        3. Waiting for the standby controller to become the active controller
+        4. Validating that etcd keeps quorum while one controller is down
+        5. Validating that the Kubernetes API answers through the surviving controller
+        6. Reading the test key back to confirm that no committed data was lost
+        7. Waiting for the rebooted controller to come back up
+        8. Validating that the 3 member etcd cluster re-forms
+
+    Teardown:
+        - Delete the test key written into etcd
+        - Swact back to the initial active controller, which rejoined as the standby controller
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    endpoints = EtcdAddressKeywords(ssh_connection).get_all_etcd_endpoints()
+
+    # The precondition is checked before anything is rebooted, so an already degraded cluster
+    # stops the test instead of being pushed below quorum by it.
+    EtcdDestructiveTestKeywords(ssh_connection, endpoints).validate_preconditions()
+    host_list_keywords = SystemHostListKeywords(ssh_connection)
+    original_active_name = host_list_keywords.get_active_controller().get_host_name()
+    original_standby_name = host_list_keywords.get_standby_controller().get_host_name()
+    get_logger().log_info(f"The active controller is {original_active_name} and the standby controller is {original_standby_name}")
+    test_key = "/failover/active-loss"
+    test_value = f"active-loss-{int(time.time())}"
+
+    # The rebooted controller rejoins as the standby, so the lab is returned to the controller that was
+    # active when the test started. The key is deleted by its own finalizer.
+    request.addfinalizer(lambda: cleanup_swact_back_to_initial_controller(original_active_name))
+
+    get_logger().log_test_case_step(f"Writing {test_key} into etcd")
+    EtcdKeywords(ssh_connection, endpoints=endpoints).put(test_key, test_value)
+    request.addfinalizer(lambda: cleanup_etcd_key(endpoints, test_key))
+
+    get_logger().log_test_case_step(f"Force rebooting the active controller {original_active_name}")
+    previous_uptime = force_reboot_controller(original_active_name)
+
+    # Every command from here on has to go through the surviving controller, because the one that
+    # was rebooted is down and the floating address has moved.
+    surviving_ssh = LabConnectionKeywords().get_ssh_for_hostname(original_standby_name)
+    etcd_keywords = EtcdKeywords(surviving_ssh, endpoints=endpoints)
+
+    get_logger().log_test_case_step(f"Waiting for {original_standby_name} to become the active controller")
+    # get_active_controller_name_or_none returns None while the service manager is mid-failover, so
+    # validate_equals_with_retry keeps polling until the surviving controller reports itself active.
+    validate_equals_with_retry(
+        lambda: get_active_controller_name_or_none(surviving_ssh),
+        original_standby_name,
+        f"Validate that {original_standby_name} took over as the active controller",
+        timeout=SWACT_TIMEOUT,
+        polling_sleep_time=10,
+    )
+
+    get_logger().log_test_case_step("Validating that etcd keeps quorum while one controller is down")
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_QUORUM_MEMBER_COUNT, timeout=API_RECOVERY_TIMEOUT)
+
+    get_logger().log_test_case_step(f"Validating that the Kubernetes API answers through {original_standby_name}")
+    api_available = KubeApiHealthKeywords(surviving_ssh).wait_for_api_functional(timeout=API_RECOVERY_TIMEOUT)
+    validate_equals(api_available, True, f"Validate that the Kubernetes API answers through {original_standby_name} while {original_active_name} is down")
+
+    get_logger().log_test_case_step(f"Reading {test_key} back to confirm that no committed data was lost")
+    observed_value = etcd_keywords.get(test_key)
+    validate_equals(observed_value, test_value, f"Validate that {test_key} still holds the value that was committed before the failover")
+
+    get_logger().log_test_case_step(f"Waiting for {original_active_name} to come back up")
+    host_recovered = SystemHostRebootKeywords(surviving_ssh).wait_for_force_reboot(original_active_name, previous_uptime, reboot_timeout=CONTROLLER_REBOOT_TIMEOUT)
+    validate_equals(host_recovered, True, f"Validate that {original_active_name} came back online, unlocked, enabled and available")
+
+    get_logger().log_test_case_step("Validating that the 3 member etcd cluster re-forms")
+    etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=CONTROLLER_REBOOT_TIMEOUT)
