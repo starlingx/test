@@ -84,6 +84,31 @@ class KubeApiserverKeywords(BaseKeyword):
         get_logger().log_info(f"{host_name} - kube-apiserver {flag} is {addresses[0]}")
         return IPAddressKeywords.normalize_ip_address(addresses[0])
 
+    def get_etcd_servers(self, host_name: str) -> list[str]:
+        """
+        Gets the etcd server endpoints configured in the kube-apiserver manifest on the host.
+
+        The kube-apiserver static pod manifest has a '--etcd-servers' flag that lists the etcd endpoints
+        the apiserver connects to, as a comma-separated list of URLs.
+
+        Args:
+            host_name (str): the name of the host, used for logging purposes.
+
+        Returns:
+            list[str]: the etcd endpoint URLs from the --etcd-servers flag.
+        """
+        manifest_content = FileKeywords(self.ssh_connection).read_file_with_sudo(KUBE_APISERVER_MANIFEST_PATH)
+        etcd_servers_entries = list(filter(lambda line: "--etcd-servers=" in line, manifest_content))
+        validate_equals(
+            len(etcd_servers_entries),
+            1,
+            f"Validate that a single --etcd-servers flag was found in {KUBE_APISERVER_MANIFEST_PATH} on {host_name}",
+        )
+        etcd_servers_value = etcd_servers_entries[0].split("--etcd-servers=", 1)[1].strip().strip('"')
+        endpoints = [ep.strip() for ep in etcd_servers_value.split(",") if ep.strip()]
+        get_logger().log_info(f"{host_name} - kube-apiserver --etcd-servers: {endpoints}")
+        return endpoints
+
     def is_listening(self, host_name: str) -> bool:
         """
         Returns whether the kube-apiserver of the host is listening on its direct port.

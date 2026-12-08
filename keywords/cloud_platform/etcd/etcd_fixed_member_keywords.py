@@ -140,3 +140,62 @@ class EtcdFixedMemberKeywords(BaseKeyword):
         host_ssh = self._get_host_ssh(host_name)
         host_ssh.send_as_sudo(f"{PMON_START_COMMAND} {ETCD_FIXED_PMON_PROCESS_NAME}")
         self.validate_success_return_code(host_ssh)
+
+    def get_fixed_index_for_host(self, host_name: str) -> int:
+        """
+        Gets the index of the fixed etcd member that runs on the given controller.
+
+        Args:
+            host_name (str): the name of the controller, for example 'controller-1'.
+
+        Returns:
+            int: the fixed member index.
+
+        Raises:
+            KeywordException: if no fixed etcd member is hosted on the controller.
+        """
+        if not self.fixed_member_hosts:
+            self.fixed_member_hosts = self._find_fixed_member_hosts()
+
+        fixed_indexes = [fixed_index for fixed_index, member_host in self.fixed_member_hosts.items() if member_host == host_name]
+        if not fixed_indexes:
+            raise KeywordException(f"No fixed etcd member is hosted on {host_name}, the fixed members are hosted on {self.fixed_member_hosts}")
+        return fixed_indexes[0]
+
+    def get_fixed_member_pid(self, fixed_index: int) -> str:
+        """
+        Gets the process id of the fixed etcd member with the given index.
+
+        Args:
+            fixed_index (int): the fixed member index.
+
+        Returns:
+            str: the main process id of etcd-fixed.service, or "0" when the service is not running.
+        """
+        host_name = self.get_fixed_member_host_name(fixed_index)
+        host_ssh = self._get_host_ssh(host_name)
+        output = host_ssh.send(f"systemctl show --property=MainPID --value {ETCD_FIXED_SERVICE_NAME}")
+        self.validate_success_return_code(host_ssh)
+        output_lines = output if isinstance(output, list) else output.splitlines()
+        process_ids = [line.strip() for line in output_lines if line.strip().isdigit()]
+        if not process_ids:
+            raise KeywordException(f"Could not read the main process id of {ETCD_FIXED_SERVICE_NAME} on {host_name} from: {output}")
+        get_logger().log_info(f"{ETCD_FIXED_MEMBER_NAME_PREFIX}{fixed_index} on {host_name} has main process id {process_ids[0]}")
+        return process_ids[0]
+
+    def kill_fixed_member(self, fixed_index: int) -> None:
+        """
+        Kills the process of the fixed etcd member with the given index with SIGKILL.
+
+        Only the main process of etcd-fixed.service is signalled, so the floating etcd member that runs
+        on the active controller is not touched. The service is configured with Restart=on-failure, so
+        systemd starts the member again on its own.
+
+        Args:
+            fixed_index (int): the fixed member index.
+        """
+        host_name = self.get_fixed_member_host_name(fixed_index)
+        get_logger().log_info(f"Killing {ETCD_FIXED_MEMBER_NAME_PREFIX}{fixed_index} by sending SIGKILL to {ETCD_FIXED_SERVICE_NAME} on {host_name}")
+        host_ssh = self._get_host_ssh(host_name)
+        host_ssh.send_as_sudo(f"systemctl kill --kill-whom=main --signal=SIGKILL {ETCD_FIXED_SERVICE_NAME}")
+        self.validate_success_return_code(host_ssh)

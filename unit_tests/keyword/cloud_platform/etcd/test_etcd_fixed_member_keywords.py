@@ -127,3 +127,87 @@ def test_stop_and_start_reuse_the_connection_to_the_controller(mock_etcd, mock_a
         keywords.start_fixed_member(1)
 
     mock_lab.return_value.get_ssh_for_hostname.assert_called_once_with("controller-1")
+
+
+def build_keywords_with_known_hosts() -> EtcdFixedMemberKeywords:
+    """Build fixed member keywords whose fixed member hosts are already known.
+
+    Returns:
+        EtcdFixedMemberKeywords: the keywords under test, with fixed-0 on controller-0 and fixed-1 on controller-1.
+    """
+    keywords = EtcdFixedMemberKeywords(NonCallableMagicMock(spec=SSHConnection))
+    keywords.fixed_member_hosts = {0: "controller-0", 1: "controller-1"}
+    return keywords
+
+
+def build_mock_ssh_connection(output: list[str], return_code: int = 0) -> NonCallableMagicMock:
+    """Build a non-callable mocked SSH connection that returns the given output.
+
+    Args:
+        output (list[str]): the output lines that the mocked SSH connection returns.
+        return_code (int): the return code that the mocked SSH connection reports.
+
+    Returns:
+        NonCallableMagicMock: the mocked SSH connection.
+    """
+    ssh_connection = NonCallableMagicMock(spec=SSHConnection)
+    ssh_connection.send.return_value = output
+    ssh_connection.send_as_sudo.return_value = output
+    ssh_connection.get_return_code.return_value = return_code
+    return ssh_connection
+
+
+@patch("keywords.cloud_platform.etcd.etcd_fixed_member_keywords.get_logger")
+@patch("keywords.base_keyword.get_logger")
+def test_fixed_index_is_read_from_the_host_name(mock_base_logger, mock_logger):
+    """Each controller hosts its own fixed member."""
+    keywords = build_keywords_with_known_hosts()
+    assert keywords.get_fixed_index_for_host("controller-0") == 0
+    assert keywords.get_fixed_index_for_host("controller-1") == 1
+
+
+@patch("keywords.cloud_platform.etcd.etcd_fixed_member_keywords.get_logger")
+@patch("keywords.base_keyword.get_logger")
+def test_unknown_host_has_no_fixed_member(mock_base_logger, mock_logger):
+    """A host that hosts no fixed member is reported instead of defaulting to an index."""
+    with pytest.raises(KeywordException):
+        build_keywords_with_known_hosts().get_fixed_index_for_host("compute-0")
+
+
+@patch("keywords.cloud_platform.etcd.etcd_fixed_member_keywords.get_logger")
+@patch("keywords.base_keyword.get_logger")
+@patch("keywords.cloud_platform.etcd.etcd_fixed_member_keywords.LabConnectionKeywords")
+def test_main_pid_is_read_from_systemctl(mock_lab_connection, mock_base_logger, mock_logger):
+    """The main process id is the numeric line of the systemctl output, the prompt is ignored."""
+    host_ssh = build_mock_ssh_connection(["264038\n", "sysadmin@controller-1:~$ "])
+    mock_lab_connection.return_value.get_ssh_for_hostname.return_value = host_ssh
+    assert build_keywords_with_known_hosts().get_fixed_member_pid(1) == "264038"
+    mock_lab_connection.return_value.get_ssh_for_hostname.assert_called_with("controller-1")
+
+
+@patch("keywords.cloud_platform.etcd.etcd_fixed_member_keywords.get_logger")
+@patch("keywords.base_keyword.get_logger")
+@patch("keywords.cloud_platform.etcd.etcd_fixed_member_keywords.LabConnectionKeywords")
+def test_kill_signals_only_the_fixed_service(mock_lab_connection, mock_base_logger, mock_logger):
+    """Only the main process of etcd-fixed.service is killed, so the floating etcd member is untouched."""
+    host_ssh = build_mock_ssh_connection([])
+    mock_lab_connection.return_value.get_ssh_for_hostname.return_value = host_ssh
+    build_keywords_with_known_hosts().kill_fixed_member(0)
+    host_ssh.send_as_sudo.assert_called_once_with("systemctl kill --kill-whom=main --signal=SIGKILL etcd-fixed.service")
+    mock_lab_connection.return_value.get_ssh_for_hostname.assert_called_with("controller-0")
+
+
+@patch("keywords.cloud_platform.etcd.etcd_fixed_member_keywords.get_logger")
+@patch("keywords.base_keyword.get_logger")
+@patch("keywords.cloud_platform.etcd.etcd_fixed_member_keywords.LabConnectionKeywords")
+def test_repeated_pid_reads_and_kill_reuse_the_connection_to_the_controller(mock_lab_connection, mock_base_logger, mock_logger):
+    """Polling the main process id and killing the member open a single ssh connection to the controller."""
+    host_ssh = build_mock_ssh_connection(["264038\n"])
+    mock_lab_connection.return_value.get_ssh_for_hostname.return_value = host_ssh
+    keywords = build_keywords_with_known_hosts()
+
+    for _ in range(24):
+        keywords.get_fixed_member_pid(1)
+    keywords.kill_fixed_member(1)
+
+    mock_lab_connection.return_value.get_ssh_for_hostname.assert_called_once_with("controller-1")
