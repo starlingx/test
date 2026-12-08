@@ -24,8 +24,8 @@ class SSHTunnelRestClient:
     """
 
     # Class-level state shared across all instances
-    _jump_client: paramiko.SSHClient = None
-    _forwarders: dict = {}  # (remote_host, remote_port) -> (forwarder, local_port)
+    _jump_clients: dict = {}  # (jump_host, jump_port) -> paramiko.SSHClient
+    _forwarders: dict = {}  # (jump_host, jump_port, remote_host, remote_port) -> (forwarder, local_port)
     _lock = threading.Lock()
 
     def __init__(self):
@@ -42,11 +42,12 @@ class SSHTunnelRestClient:
             Exception: If the jump host connection cannot be established.
         """
         with cls._lock:
-            if cls._jump_client and cls._jump_client.get_transport() and cls._jump_client.get_transport().is_active():
-                return cls._jump_client.get_transport()
-
             config = ConfigurationManager.get_lab_config()
             jump_host_config = config.get_jump_host_configuration()
+            jump_key = (jump_host_config.get_host(), jump_host_config.get_ssh_port())
+            existing_client = cls._jump_clients.get(jump_key)
+            if existing_client and existing_client.get_transport() and existing_client.get_transport().is_active():
+                return existing_client.get_transport()
 
             client = paramiko.SSHClient()
             client.set_missing_host_key_policy(paramiko.AutoAddPolicy)
@@ -65,7 +66,7 @@ class SSHTunnelRestClient:
                         allow_agent=True,
                         look_for_keys=True,
                     )
-                    cls._jump_client = client
+                    cls._jump_clients[jump_key] = client
                     return client.get_transport()
                 except Exception as exception:
                     last_exception = exception
@@ -87,8 +88,9 @@ class SSHTunnelRestClient:
         Returns:
             int: The local port to connect to.
         """
-        # Key on host as well as port, otherwise a second lab (e.g. a subcloud) reuses the first lab's forwarder.
-        forwarder_key = (remote_host, remote_port)
+        # Key on jump host, remote host and port, otherwise a second lab (e.g. a subcloud) reuses the first lab's forwarder or jump connection.
+        jump_host_config = ConfigurationManager.get_lab_config().get_jump_host_configuration()
+        forwarder_key = (jump_host_config.get_host(), jump_host_config.get_ssh_port(), remote_host, remote_port)
         with cls._lock:
             existing = cls._forwarders.get(forwarder_key)
             if existing:
@@ -266,9 +268,9 @@ class SSHTunnelRestClient:
             for _, (forwarder, _) in list(SSHTunnelRestClient._forwarders.items()):
                 forwarder.stop()
             SSHTunnelRestClient._forwarders.clear()
-            if SSHTunnelRestClient._jump_client:
+            for jump_client in SSHTunnelRestClient._jump_clients.values():
                 try:
-                    SSHTunnelRestClient._jump_client.close()
+                    jump_client.close()
                 except Exception:
                     pass
-                SSHTunnelRestClient._jump_client = None
+            SSHTunnelRestClient._jump_clients.clear()
