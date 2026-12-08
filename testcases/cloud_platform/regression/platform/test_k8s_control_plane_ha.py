@@ -1820,3 +1820,63 @@ def test_etcd_mtls_enforcement(request: FixtureRequest):
     request.addfinalizer(lambda: cleanup_etcd_key(endpoints, test_key))
     observed_value = etcd_keywords.get(test_key)
     validate_equals(observed_value, test_value, "Validate that etcdctl with proper mTLS credentials can read the value back")
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_etcd_data_consistency_across_all_members(request: FixtureRequest) -> None:
+    """
+    Verifies that data written to one etcd member is immediately readable from the other two members.
+
+    The 3-member cluster has a floating member, which runs on the active controller and is reached through the
+    cluster-host floating address, and one fixed member on each controller, each reached through the unit address of
+    its controller. Every read and write goes to one of these three members, and linearizable reads confirm that a
+    write through one member is visible through the other two.
+
+    Preconditions:
+        - Healthy system with two controllers and a 3-member etcd cluster
+
+    Setup:
+        - Establish an SSH connection to the active controller
+        - Build the endpoints of the floating member and of the fixed member of each controller
+
+    Test Steps:
+        1. Write through the floating member and read from the fixed members
+        2. Write through the fixed member of controller-0 and read from the floating member and the fixed member of controller-1
+        3. Verify all members are healthy after the cross-member writes
+
+    Teardown:
+        - Delete the consistency test keys from etcd
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+
+    # get_all_etcd_endpoints lists the floating member first, then the fixed member of controller-0 and of controller-1.
+    # On a dual-stack lab it still lists each member once, so the endpoints are picked by role from that fixed order.
+    endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
+    floating_endpoint, fixed_0_endpoint, fixed_1_endpoint = endpoints
+    fixed_endpoints = {"controller-0": fixed_0_endpoint, "controller-1": fixed_1_endpoint}
+    test_key_1 = "/ha-test/consistency-floating"
+    test_value_1 = f"floating-write-{int(time.time())}"
+    test_key_2 = "/ha-test/consistency-fixed0"
+    test_value_2 = f"fixed0-write-{int(time.time())}"
+
+    get_logger().log_test_case_step("Writing via the floating member, reading from the fixed members")
+    EtcdKeywords(active_ssh, endpoints=[floating_endpoint]).put(test_key_1, test_value_1)
+    request.addfinalizer(lambda: cleanup_etcd_key(endpoints, test_key_1))
+    # etcdctl get is a linearizable read by default, so the member only answers once it has applied every
+    # committed write. A single read therefore proves the value is immediately visible, and a retry would
+    # hide exactly the replication lag this test is meant to catch.
+    for controller_name, fixed_endpoint in fixed_endpoints.items():
+        observed_value = EtcdKeywords(active_ssh, endpoints=[fixed_endpoint]).get(test_key_1)
+        validate_equals(observed_value, test_value_1, f"Validate that the fixed member of {controller_name} returns the value written via the floating member")
+
+    get_logger().log_test_case_step("Writing via the fixed member of controller-0, reading from the floating member and the fixed member of controller-1")
+    EtcdKeywords(active_ssh, endpoints=[fixed_0_endpoint]).put(test_key_2, test_value_2)
+    request.addfinalizer(lambda: cleanup_etcd_key(endpoints, test_key_2))
+    observed_value = EtcdKeywords(active_ssh, endpoints=[floating_endpoint]).get(test_key_2)
+    validate_equals(observed_value, test_value_2, "Validate that the floating member returns the value written via the fixed member of controller-0")
+    observed_value = EtcdKeywords(active_ssh, endpoints=[fixed_1_endpoint]).get(test_key_2)
+    validate_equals(observed_value, test_value_2, "Validate that the fixed member of controller-1 returns the value written via the fixed member of controller-0")
+
+    get_logger().log_test_case_step("Verifying all members are healthy after the cross-member writes")
+    EtcdKeywords(active_ssh, endpoints=endpoints).wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
