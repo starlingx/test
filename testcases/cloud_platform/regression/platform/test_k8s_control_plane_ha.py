@@ -2018,3 +2018,92 @@ def test_fixed_etcd_local_storage_floating_on_drbd() -> None:
     drbd_keywords = DrbdKeywords(active_ssh)
     validate_equals(drbd_keywords.is_resource_connected(ETCD_DRBD_RESOURCE_NAME), True, f"Validate that DRBD {ETCD_DRBD_RESOURCE_NAME} shows a connected/healthy connection state")
     validate_equals(drbd_keywords.is_resource_synced(ETCD_DRBD_RESOURCE_NAME), True, f"Validate that DRBD {ETCD_DRBD_RESOURCE_NAME} shows UpToDate (synced) state")
+
+
+@mark.p2
+@mark.lab_has_standby_controller
+def test_haproxy_failover_single_apiserver_down(request: FixtureRequest):
+    """
+    Verifies that the API keeps working through HAProxy when a single kube-apiserver is killed, and that the
+    killed apiserver is automatically restarted by kubelet.
+
+    kubelet restarts the killed apiserver within seconds, so the test cannot tell whether a request was served
+    by the surviving backend or by the restarted one, and it does not read the backend state that HAProxy itself
+    reports. It shows that the old process was replaced, that the API answers after the kill, and that both
+    kube-apiserver pods are Running again.
+
+    Preconditions:
+        - Healthy AIO-DX system with HAProxy load balancing both kube-apiservers
+
+    Setup:
+        - Establish an SSH connection to the active and standby controllers
+        - Validate destructive-test preconditions
+
+    Test Steps:
+        1. Confirming both kube-apiserver pods are Running
+        2. Killing kube-apiserver on the standby controller
+        3. Verifying kubectl still succeeds via HAProxy
+        4. Waiting for kube-apiserver to restart on standby
+        5. Verifying both kube-apiserver pods are Running again
+
+    Teardown:
+        - Wait for the standby kube-apiserver to be running again
+    """
+    active_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    standby_name = SystemHostListKeywords(active_ssh).get_standby_controller().get_host_name()
+    standby_ssh = LabConnectionKeywords().get_standby_controller_ssh()
+    endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
+    EtcdDestructiveTestKeywords(active_ssh, endpoints).validate_preconditions()
+
+    get_logger().log_test_case_step("Confirming both kube-apiserver pods are Running")
+    controller_count = len(SystemHostListKeywords(active_ssh).get_controllers())
+    running_pods = KubectlGetPodsKeywords(active_ssh).get_running_pods(namespace="kube-system", label=KUBE_APISERVER_POD_LABEL)
+    validate_equals(len(running_pods), controller_count, "Validate that one kube-apiserver pod is Running per controller")
+
+    # kubelet restarts the killed static pod on its own, so the teardown waits for the standby
+    # kube-apiserver to be running again rather than restarting it. This leaves the lab healthy
+    # even when an assertion below failed before the restart was confirmed.
+    def _wait_for_apiserver_running() -> None:
+        get_logger().log_teardown_step("Wait for the standby kube-apiserver to be running again")
+        validate_equals_with_retry(
+            lambda: KubeApiserverKeywords(standby_ssh).is_process_running(),
+            True,
+            f"Validate that kube-apiserver is running again on {standby_name} after the test",
+            timeout=ETCD_RECOVERY_TIMEOUT,
+            polling_sleep_time=10,
+        )
+
+    request.addfinalizer(_wait_for_apiserver_running)
+
+    get_logger().log_test_case_step(f"Killing kube-apiserver on {standby_name}")
+    pid_before_kill = KubeApiserverKeywords(standby_ssh).get_process_pid()
+    validate_not_equals(pid_before_kill, "", f"Validate that kube-apiserver is running on {standby_name} before it is killed")
+    KubeApiserverKeywords(standby_ssh).kill_process()
+    # The process id changes both when the process is gone and when kubelet has already started a new one, so this
+    # shows that the killed process was replaced, not that the apiserver was down for any length of time.
+    validate_equals_with_retry(
+        lambda: KubeApiserverKeywords(standby_ssh).get_process_pid() != pid_before_kill,
+        True,
+        f"Validate that kube-apiserver on {standby_name} no longer runs with the killed process id {pid_before_kill}",
+        timeout=HAPROXY_FAILOVER_TIMEOUT,
+        polling_sleep_time=2,
+    )
+
+    get_logger().log_test_case_step("Verifying kubectl still succeeds via HAProxy")
+    api_functional = KubeApiHealthKeywords(active_ssh).is_api_functional()
+    validate_equals(api_functional, True, "Validate that kubectl commands succeed via HAProxy while standby apiserver is down")
+
+    get_logger().log_test_case_step("Waiting for kube-apiserver to restart on standby")
+    validate_equals_with_retry(
+        lambda: KubeApiserverKeywords(standby_ssh).is_process_running(),
+        True,
+        f"Validate that kube-apiserver restarted on {standby_name}",
+        timeout=ETCD_RECOVERY_TIMEOUT,
+        polling_sleep_time=10,
+    )
+
+    get_logger().log_test_case_step("Verifying both kube-apiserver pods are Running again")
+    apiserver_pod_names = [p.get_name() for p in KubectlGetPodsKeywords(active_ssh).get_pods(namespace="kube-system", label=KUBE_APISERVER_POD_LABEL).get_pods()]
+    KubectlGetPodsKeywords(active_ssh).wait_for_pods_to_reach_status("Running", pod_names=apiserver_pod_names, namespace="kube-system", timeout=ETCD_RECOVERY_TIMEOUT)
+    running_pods = KubectlGetPodsKeywords(active_ssh).get_running_pods(namespace="kube-system", label=KUBE_APISERVER_POD_LABEL)
+    validate_equals(len(running_pods), controller_count, f"Validate that one kube-apiserver pod is Running per controller after recovery, found {[pod.get_name() for pod in running_pods]}")

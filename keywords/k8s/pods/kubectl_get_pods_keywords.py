@@ -11,6 +11,7 @@ from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals_with_retry
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
 from keywords.k8s.pods.object.kubectl_get_pods_output import KubectlGetPodsOutput
+from keywords.k8s.pods.object.kubectl_pod_object import KubectlPodObject
 
 
 class KubectlGetPodsKeywords(K8sBaseKeyword):
@@ -137,6 +138,19 @@ class KubectlGetPodsKeywords(K8sBaseKeyword):
         pods_list_output = KubectlGetPodsOutput(kubectl_get_pods_output)
 
         return pods_list_output
+
+    def get_running_pods(self, namespace: str = None, label: str = None) -> list[KubectlPodObject]:
+        """
+        Get the k8s pods that are in the Running status.
+
+        Args:
+            namespace (str, optional): The namespace to search for pods. If None, it will search in all namespaces.
+            label (str, optional): The label to search for pods.
+
+        Returns:
+            list[KubectlPodObject]: The pods whose status is Running.
+        """
+        return self.get_pods(namespace=namespace, label=label).get_pods_with_status("Running")
 
     def get_unhealthy_pods(self) -> KubectlGetPodsOutput:
         """
