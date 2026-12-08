@@ -18,7 +18,7 @@ class KubectlGetRawMetricsKeywords(K8sBaseKeyword):
         """
         super().__init__(ssh_connection, kubeconfig_path)
 
-    def get_raw_metrics_with_grep(self, grep: str) -> list:
+    def get_raw_metrics_with_grep(self, grep: str, server: str | None = None) -> list:
         """
         Retrieve raw Kubernetes metrics filtered by a grep pattern.
 
@@ -28,15 +28,37 @@ class KubectlGetRawMetricsKeywords(K8sBaseKeyword):
 
         Args:
             grep (str): The pattern to filter the metrics output using grep.
+            server (str | None): API server URL that overrides the one in the kubeconfig, for example
+                to reach one specific kube-apiserver instead of the load balancer. If None, the kubeconfig
+                server is used.
 
         Returns:
             list: A list of filtered raw metrics lines matching the grep pattern.
         """
-        command = self.k8s_config.export(f"kubectl get --raw /metrics |  grep {grep}")
+        server_option = f"--server={server} " if server else ""
+        command = self.k8s_config.export(f"kubectl {server_option}get --raw /metrics |  grep {grep}")
         output = self.ssh_connection.send(command)
         raw_metrics_output = KubectlGetRawMetricsOutput(output)
 
         return raw_metrics_output
+
+    def get_apiserver_request_total(self, server: str | None = None, labels: dict[str, str] | None = None) -> float:
+        """
+        Returns the sum of the apiserver_request_total counter of the kube-apiserver that serves the request.
+
+        When the kubeconfig points at a load balancer, each call can be served by a different
+        kube-apiserver, so pass server to read the counter of one specific instance.
+
+        Args:
+            server (str | None): API server URL that overrides the one in the kubeconfig. If None, the kubeconfig
+                server is used.
+            labels (dict[str, str] | None): only the series whose labels have all of these values are counted,
+                for example {"verb": "LIST", "resource": "pods"}. If None, every series is counted.
+
+        Returns:
+            float: the number of requests served by that kube-apiserver so far that match the labels.
+        """
+        return self.get_raw_metrics_with_grep("^apiserver_request_total", server).get_total_value(labels)
 
     def is_deprecated_api_found(self, expected_deprecated_output_group: str | list) -> bool:
         """
