@@ -1020,3 +1020,19 @@ class FileKeywords(BaseKeyword):
         output = self.ssh_connection.send(f"base64 -w0 {file_path}")
         self.validate_success_return_code(self.ssh_connection)
         return "".join(output).strip() if isinstance(output, list) else output.strip()
+
+    def path_exists(self, path: str) -> bool:
+        """Return whether the given path exists on the host.
+
+        'ls -d' is run against the path and its result is turned into an EXISTS or MISSING token so
+        that the result can be read without depending on the exit code of the ssh call.
+
+        Args:
+            path (str): the path to check.
+
+        Returns:
+            bool: True when the path exists, False otherwise.
+        """
+        output = self.ssh_connection.send(f"ls -d {shlex.quote(path)} 2>/dev/null && echo EXISTS || echo MISSING")
+        output_text = "\n".join(output) if isinstance(output, list) else output
+        return "EXISTS" in output_text
