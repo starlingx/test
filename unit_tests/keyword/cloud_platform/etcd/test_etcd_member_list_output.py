@@ -21,6 +21,12 @@ def test_started_members_exclude_members_without_name_or_client_urls():
     assert [member.get_name() for member in output.get_started_members()] == ["controller", "fixed-0", "learner"]
 
 
+def test_learners_do_not_count_as_voting_members():
+    """Learners do not vote, so they are left out of the voting member count."""
+    output = EtcdMemberListOutput(MEMBER_LIST_JSON)
+    assert output.get_voting_member_count() == 3
+
+
 def test_json_is_found_after_warnings_and_before_the_shell_prompt():
     """Client warnings before the document and the shell prompt after it are ignored."""
     noisy_output = ["WARNING: package etcd is deprecated\n", MEMBER_LIST_JSON, "\nsysadmin@controller-0:~$ "]

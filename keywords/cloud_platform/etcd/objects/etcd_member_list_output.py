@@ -90,3 +90,14 @@ class EtcdMemberListOutput:
             list[EtcdMemberObject]: every member that has started
         """
         return list(filter(lambda member: member.is_started(), self.etcd_members))
+
+    def get_voting_member_count(self) -> int:
+        """
+        Gets the number of voting members of the cluster
+
+        Learners do not vote, so they do not count towards the quorum.
+
+        Returns:
+            int: the number of voting members
+        """
+        return len(list(filter(lambda member: not member.is_member_learner(), self.etcd_members)))
