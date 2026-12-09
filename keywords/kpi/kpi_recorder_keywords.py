@@ -11,6 +11,7 @@ from typing import List
 
 from config.configuration_manager import ConfigurationManager
 from framework.database.objects.kpi_measure import KpiMeasure
+from framework.database.operations.kpi_operation import KpiOperation
 from framework.logging.automation_logger import get_logger
 from framework.runner.objects.run_context_manager import RunContextManager
 from keywords.base_keyword import BaseKeyword
@@ -55,30 +56,23 @@ class KpiRecorderKeywords(BaseKeyword):
         test_case_result_id = RunContextManager.get_test_case_result_id()
 
         try:
-            for measure in kpi_measures:
-                kpi = measure.get_kpi()
-                kpi_id = self._kpi_client.get_or_create_kpi(
-                    product=kpi.get_product(),
-                    kpi_category=kpi.get_kpi_category(),
-                    kpi_name=kpi.get_kpi_name(),
-                    kpi_node_role=kpi.get_kpi_node_role(),
-                    kpi_detail=kpi.get_kpi_detail(),
-                    kpi_group=kpi.get_kpi_group(),
-                    kpi_unit=kpi.get_kpi_unit(),
-                    kpi_owner_team=kpi.get_kpi_owner_team(),
-                    kpi_description=kpi.get_kpi_description(),
-                )
-
-                self._kpi_client.insert_kpi_measure(
-                    kpi_id=kpi_id,
-                    session_id=session_id,
-                    kpi_value=measure.get_kpi_value(),
-                    test_case_result_id=test_case_result_id,
-                    kpi_measure_details=measure.get_kpi_measure_details(),
-                    collected_at=measure.get_collected_at(),
-                    notes=measure.get_notes(),
-                    kpi_subcloud_version=measure.get_kpi_subcloud_version(),
-                )
+            # Resolve every KPI in one lookup (plus one insert for new KPIs), then insert
+            # all measurements in one statement instead of two round trips per KPI.
+            kpi_ids = self._kpi_client.get_or_create_kpis([measure.get_kpi() for measure in kpi_measures])
+            rows = [
+                {
+                    "kpi_id": kpi_ids[KpiOperation.get_kpi_key(measure.get_kpi())],
+                    "session_id": session_id,
+                    "kpi_value": measure.get_kpi_value(),
+                    "test_case_result_id": test_case_result_id,
+                    "kpi_measure_details": measure.get_kpi_measure_details(),
+                    "collected_at": measure.get_collected_at(),
+                    "notes": measure.get_notes(),
+                    "kpi_subcloud_version": measure.get_kpi_subcloud_version(),
+                }
+                for measure in kpi_measures
+            ]
+            self._kpi_client.insert_kpi_measures(rows)
 
             get_logger().log_info(f"=== Recorded {len(kpi_measures)} KPI measurements ===")
 
