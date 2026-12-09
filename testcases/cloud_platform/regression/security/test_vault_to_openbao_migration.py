@@ -15,7 +15,9 @@ from keywords.cloud_platform.system.vault.objects.vault_migration_seed_object im
 from keywords.cloud_platform.system.vault.objects.vault_migration_side_effects_object import VaultMigrationSideEffectsObject
 from keywords.cloud_platform.system.vault.vault_keywords import VaultKeywords
 from keywords.cloud_platform.system.vault.vault_migration_data_keywords import VaultMigrationDataKeywords
+from keywords.cloud_platform.system.vault.vault_migration_endpoint_keywords import VaultMigrationEndpointKeywords
 from keywords.cloud_platform.system.vault.vault_to_openbao_migration_keywords import VaultToOpenBaoMigrationKeywords
+from keywords.k8s.webhook.kubectl_mutating_webhook_keywords import KubectlMutatingWebhookKeywords
 
 
 @mark.p1
@@ -414,3 +416,79 @@ def test_migration_can_leave_vault_suspended(request: FixtureRequest):
     get_logger().log_test_case_step("Confirming the Vault volume claims and unseal key secrets are unchanged")
     validate_equals(migration.get_side_effects().get_vault_pvcs(), baseline.get_vault_pvcs(), "The Vault volume claims must be unchanged")
     validate_equals(vault.get_unseal_secret_names(), unseal_secrets, "The Vault unseal key secrets must be unchanged")
+
+
+@mark.p2
+def test_migration_moves_clients_to_openbao_service_names(request: FixtureRequest):
+    """Test that after the migration clients must use the OpenBao service names, and the injector uses them too.
+
+    The migration leaves no alias for the Vault service names. A client that used the Vault names must be
+    reconfigured to the OpenBao names, which answer and are covered by the server certificate. The OpenBao
+    agent injector, when it is enabled, must hand out the OpenBao address.
+
+    Test Steps:
+        - confirm neither Vault nor OpenBao is deployed, then deploy Vault and store known data
+        - run the migration playbook with the OpenBao agent injector enabled and confirm it succeeds
+        - confirm the Vault services are gone and no service in the cluster is an alias of another name
+        - confirm the Vault active service name no longer resolves from an OpenBao pod
+        - confirm the OpenBao active service name resolves, answers as initialized and unsealed, and is covered by the server certificate
+        - confirm the OpenBao injector address names the OpenBao service and no Vault name, and only the OpenBao injector webhook exists
+        - Teardown: remove OpenBao and Vault with their namespaces and any webhook they left behind
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    vault = VaultKeywords(ssh_connection)
+    migration = VaultToOpenBaoMigrationKeywords(ssh_connection)
+    data = VaultMigrationDataKeywords(ssh_connection)
+    endpoints = VaultMigrationEndpointKeywords(ssh_connection)
+    webhooks = KubectlMutatingWebhookKeywords(ssh_connection)
+    seed = VaultMigrationSeedObject()
+
+    get_logger().log_test_case_step("Confirming neither Vault nor OpenBao is deployed")
+    validate_equals(migration.is_app_deployed(VaultKeywords.APP_NAME), False, "The Vault application must not be deployed before the test")
+    validate_equals(vault.is_namespace_present(), False, "The Vault namespace must not exist before the test")
+    validate_equals(migration.is_app_deployed(OpenBaoKeywords.APP_NAME), False, "The OpenBao application must not be deployed before the test")
+    validate_equals(webhooks.get_mutating_webhooks().get_configuration_names_targeting([VaultKeywords.NAMESPACE, OpenBaoKeywords.NAMESPACE]), [], "No webhook of an earlier Vault or OpenBao may be left behind")
+
+    def teardown():
+        get_logger().log_teardown_step("Removing OpenBao and Vault with their namespaces and webhooks")
+        teardown_migration_environment()
+        recovery_ssh = LabConnectionKeywords().get_active_controller_ssh()
+        KubectlMutatingWebhookKeywords(recovery_ssh).delete_webhooks_targeting([VaultKeywords.NAMESPACE, OpenBaoKeywords.NAMESPACE])
+
+    request.addfinalizer(teardown)
+
+    get_logger().log_test_case_step("Deploying Vault and storing known data")
+    vault.deploy_app()
+    validate_equals(vault.wait_for_unseal(timeout=600), True, "Vault servers must be ready and unsealed after deployment")
+    data.seed_vault(seed)
+    vault_services = endpoints.get_service_names(VaultKeywords.NAMESPACE)
+    validate_greater_than(len(vault_services), 0, "Vault must have services before the migration")
+
+    get_logger().log_test_case_step("Running the migration playbook with the OpenBao agent injector enabled")
+    run = migration.run_migration_playbook(enable_openbao_injector=True)
+    validate_equals(run.get_failure_message(), "", "The migration playbook must not end in a failed task")
+    validate_equals(run.get_exit_code(), 0, "The migration playbook must succeed")
+
+    get_logger().log_test_case_step("Confirming the Vault service names are gone and nothing aliases them")
+    validate_equals(endpoints.get_service_names(VaultKeywords.NAMESPACE), [], "The Vault services must be gone after the migration")
+    validate_equals(endpoints.get_external_name_service_names(), [], "No service of the cluster may be an alias of another name")
+    old_service = endpoints.probe_service_from_openbao_pod(endpoints.get_vault_active_service_fqdn())
+    validate_equals(old_service.is_resolved(), False, "The Vault active service name must no longer resolve")
+    validate_equals(old_service.has_response(), False, "A client of the Vault active service name must get no response")
+
+    get_logger().log_test_case_step("Confirming the OpenBao service name answers and is covered by the server certificate")
+    new_fqdn = endpoints.get_openbao_active_service_fqdn()
+    new_service = endpoints.probe_service_from_openbao_pod(new_fqdn)
+    validate_equals(new_service.is_resolved(), True, "The OpenBao active service name must resolve")
+    validate_equals(new_service.is_unsealed_and_initialized(), True, "The OpenBao active service must answer as initialized and unsealed")
+    validate_list_contains(new_fqdn, endpoints.get_openbao_server_certificate_names(), "The OpenBao server certificate must cover the OpenBao active service name")
+
+    get_logger().log_test_case_step("Confirming the OpenBao injector hands out the OpenBao address")
+    injector_address = endpoints.get_openbao_injector_address()
+    validate_str_contains(injector_address, OpenBaoKeywords.NAMESPACE, "The injector must hand out an address in the OpenBao namespace")
+    validate_equals("sva-vault" in injector_address or ".vault." in injector_address, False, "The injector address must not name a Vault service")
+    validate_equals(webhooks.get_mutating_webhooks().get_configuration_names_targeting([VaultKeywords.NAMESPACE]), [], "No Vault injector webhook may remain")
+    validate_equals(len(webhooks.get_mutating_webhooks().get_configuration_names_targeting([OpenBaoKeywords.NAMESPACE])), 1, "Exactly one OpenBao injector webhook must exist")
