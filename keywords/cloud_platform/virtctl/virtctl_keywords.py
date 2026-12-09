@@ -1,15 +1,19 @@
 """Keywords for virtctl client operations."""
 
+import os
 import re
 from typing import Optional
 
+from config.configuration_manager import ConfigurationManager
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.ssh.prompt_response import PromptResponse
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import validate_equals, validate_equals_with_retry
+from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_not_equals, validate_str_contains
 from keywords.base_keyword import BaseKeyword
+from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.k8s_command_wrapper import export_k8s_config
+from keywords.k8s.service.kubectl_get_service_keywords import KubectlGetServiceKeywords
 
 # Default content of the test file created in, and checked in, a VM's guest.
 DEFAULT_TEST_FILE_CONTENT = "backup restore test file"
@@ -746,3 +750,84 @@ class VirtctlKeywords(BaseKeyword):
         self.validate_success_return_code(self._ssh_connection)
         get_logger().log_info(f"VM {vm_name} exposed as service {service_name}")
         return "\n".join(output) if isinstance(output, list) else str(output)
+
+    def upload_image_from_server_to_datavolume(
+        self,
+        image_label: str,
+        image_server_path: str,
+        local_dir: str,
+        pvc_name: str,
+        pvc_size: str,
+        access_mode: str,
+        namespace: str,
+        uploadproxy_namespace: str = "cdi",
+        command_timeout: int = 1200,
+    ) -> None:
+        """Copy a VM image from the configured image server and upload it into a DataVolume via CDI.
+
+        The image server and its credentials come from the app config (kubevirt_image_server,
+        kubevirt_image_server_username, kubevirt_image_server_password); each is validated so a
+        failure names the unset option. The image is copied into ``local_dir`` under its own
+        filename, uploaded into the existing DataVolume ``pvc_name`` through the CDI upload proxy,
+        and the local copy is then deleted so large images do not fill the controller filesystem.
+        The delete runs in a ``finally`` block, so the copy is removed even when the copy, the
+        upload or its check fails; the original error is still raised.
+
+        Args:
+            image_label (str): Human-readable image name used in step logs, e.g. "jammy" or "Windows".
+            image_server_path (str): Path of the image on the image server, from the app config.
+            local_dir (str): Directory on the controller to copy the image into.
+            pvc_name (str): DataVolume (PVC) to upload the image into; it must already exist.
+            pvc_size (str): DataVolume size (e.g. "100Gi").
+            access_mode (str): PVC access mode ("ReadWriteOnce" or "ReadWriteMany").
+            namespace (str): Namespace of the DataVolume.
+            uploadproxy_namespace (str): Namespace of the cdi-uploadproxy service. Defaults to 'cdi'.
+            command_timeout (int): Seconds allowed for the copy and for the upload. Defaults to 1200.
+        """
+        get_logger().log_test_case_step(f"Copying the {image_label} image from the configured image server")
+        app_config = ConfigurationManager.get_app_config()
+        image_server = app_config.get_kubevirt_image_server()
+        image_server_user = app_config.get_kubevirt_image_server_username()
+        image_server_password = app_config.get_kubevirt_image_server_password()
+        # Check each option separately so a failure names the one that is unset (the
+        # committed defaults are empty strings, hence 'value or ""' also covers None).
+        for option, value in (
+            ("kubevirt_image_server", image_server),
+            ("kubevirt_image_server_username", image_server_user),
+            ("kubevirt_image_server_password", image_server_password),
+            (f"kubevirt_*_image_path for the {image_label} image", image_server_path),
+        ):
+            validate_not_equals(value or "", "", f"{option} should be set in the app config")
+        # Derive the local filename from the configured image path so a differently-named
+        # image on the server is honoured rather than assuming a fixed filename.
+        image_file = f"{local_dir}/{os.path.basename(image_server_path)}"
+        try:
+            FileKeywords(self._ssh_connection).rsync_from_remote_server(
+                remote_server=image_server,
+                remote_user=image_server_user,
+                remote_password=image_server_password,
+                remote_path=image_server_path,
+                local_dest_path=image_file,
+                command_timeout=command_timeout,
+            )
+
+            get_logger().log_test_case_step(f"Uploading {image_label} image to DataVolume {pvc_name} via CDI")
+            endpoint = KubectlGetServiceKeywords(self._ssh_connection).get_service_endpoint("cdi-uploadproxy", namespace=uploadproxy_namespace)
+            upload_output = self.image_upload(
+                image_path=image_file,
+                pvc_name=pvc_name,
+                pvc_size=pvc_size,
+                uploadproxy_url=f"https://{endpoint}",
+                insecure=True,
+                access_mode=access_mode,
+                namespace=namespace,
+                no_create=True,
+                command_timeout=command_timeout,
+            )
+            validate_str_contains(upload_output, "completed successfully", f"CDI image upload to {pvc_name} should complete successfully")
+        finally:
+            # The image is no longer needed on the controller once the upload is done, or once the
+            # copy or upload has failed; delete it either way so large images do not fill the fs.
+            # delete_file does not raise, so this never hides an error from the steps above.
+            get_logger().log_test_case_step(f"Deleting the {image_label} image {image_file} to free disk space")
+            FileKeywords(self._ssh_connection).delete_file(image_file)
