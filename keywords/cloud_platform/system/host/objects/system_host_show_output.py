@@ -193,6 +193,9 @@ class SystemHostShowOutput:
                 value = host["ttys_dcd"] if isinstance(host["ttys_dcd"], bool) else TypeConverter.str_to_bool(host["ttys_dcd"])
                 system_host_show_object.set_ttys_dcd(value)
 
+            if "unit_number" in host and str(host["unit_number"]).isdigit():
+                system_host_show_object.set_unit_number(int(host["unit_number"]))
+
             if "updated_at" in host:
                 system_host_show_object.set_updated_at(host["updated_at"])
 

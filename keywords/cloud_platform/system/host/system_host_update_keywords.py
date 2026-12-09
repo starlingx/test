@@ -36,13 +36,41 @@ class SystemHostUpdateKeywords(BaseKeyword):
             ValueError: If no attributes are provided.
             AssertionError: If the command fails.
         """
+        self.ssh_connection.send(self._build_host_update_command(hostname, attributes))
+        self.validate_success_return_code(self.ssh_connection)
+
+    def system_host_update_with_error(self, hostname: str, attributes: Dict[str, str]) -> str:
+        """Run a host update that is expected to be rejected.
+
+        Args:
+            hostname (str): Host to update.
+            attributes (Dict[str, str]): Key-value pairs to set on the host.
+
+        Returns:
+            str: The error message returned by the command.
+        """
+        output = self.ssh_connection.send(self._build_host_update_command(hostname, attributes))
+        self.validate_cmd_rejection_return_code(self.ssh_connection)
+        return "\n".join(output)
+
+    def _build_host_update_command(self, hostname: str, attributes: Dict[str, str]) -> str:
+        """Build the 'system host-update' command.
+
+        Args:
+            hostname (str): Host to update.
+            attributes (Dict[str, str]): Key-value pairs to set on the host.
+
+        Returns:
+            str: The command, prefixed to source the platform credentials.
+
+        Raises:
+            ValueError: If no attributes are provided.
+        """
         if not attributes:
             raise ValueError("At least one attribute key=value pair is required")
 
         attr_str = " ".join(f"{key}={value}" for key, value in attributes.items())
-        cmd = source_openrc(f"system host-update {hostname} {attr_str}")
-        self.ssh_connection.send(cmd)
-        self.validate_success_return_code(self.ssh_connection)
+        return source_openrc(f"system host-update {hostname} {attr_str}")
 
     def set_clock_synchronization(self, hostname: str, mode: str) -> None:
         """Set the clock synchronization mode for a host.
