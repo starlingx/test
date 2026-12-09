@@ -42,7 +42,8 @@ class SystemAddrpoolListObject:
         floating_address,
         controller0_address,
         controller1_address,
-        gateway_address
+        gateway_address,
+        prefix=None,
         ):
         self.uuid = uuid
         self.name = name
@@ -53,6 +54,7 @@ class SystemAddrpoolListObject:
         self.controller0_address = controller0_address
         self.controller1_address = controller1_address
         self.gateway_address = gateway_address
+        self.prefix = prefix
 
     def get_uuid(self) -> str:
         """
@@ -116,3 +118,12 @@ class SystemAddrpoolListObject:
         Returns: the gateway_address
         """
         return self.gateway_address
+
+    def get_prefix(self) -> str:
+        """
+        Getter for the prefix length of the address pool.
+
+        Returns:
+            str: Prefix length, or None if it was not provided.
+        """
+        return self.prefix
