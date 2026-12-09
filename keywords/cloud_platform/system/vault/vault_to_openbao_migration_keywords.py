@@ -1,4 +1,5 @@
 import time
+from typing import Callable, Optional
 
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
@@ -146,7 +147,7 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
         vault_pvcs = sorted((pvc.get_name(), pvc.get_status(), pvc.get_volume()) for pvc in self.kubectl_pvc.get_pvc(namespace=self.VAULT_NAMESPACE).get_pvcs())
         return VaultMigrationSideEffectsObject(migrator_pod_names, self.OPENBAO_NAMESPACE in namespace_names, openbao_pvc_names, vault_pvcs)
 
-    def run_migration_playbook(self, timeout: int = 1800, rollback_mode: str = "", tags: str = "", vault_final_state: str = "", enable_openbao_injector: bool = False) -> VaultMigrationRunOutput:
+    def run_migration_playbook(self, timeout: int = 1800, rollback_mode: str = "", tags: str = "", vault_final_state: str = "", enable_openbao_injector: bool = False, on_poll: Optional[Callable[[], None]] = None, poll_interval: int = 5) -> VaultMigrationRunOutput:
         """Run the migration playbook and return its result without judging it.
 
         The playbook runs detached on the controller and is polled until it finishes. If
@@ -161,6 +162,8 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
             tags (str): Comma separated playbook tags to run, for example "phase3,phase4,phase5,rollback". Empty runs every phase.
             vault_final_state (str): What the migration leaves of Vault: "removed" or "suspended". Empty keeps the playbook default.
             enable_openbao_injector (bool): Whether the migration also enables the OpenBao agent injector; the playbook default is off.
+            on_poll (Optional[Callable[[], None]]): Called each time the keyword checks whether the playbook has finished, for example to observe the system while it runs.
+            poll_interval (int): Seconds between checks that the playbook has finished.
 
         Returns:
             VaultMigrationRunOutput: The exit code and parsed playbook log.
@@ -178,7 +181,13 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
             get_logger().log_info(f"Running the migration playbook, log {run_log}")
             self.ssh_connection.send(f"nohup sh -c 'cd ~ && ansible-playbook {self.PLAYBOOK_PATH}{options} > {run_log} 2>&1; echo $? > {exit_file}' > /dev/null 2>&1 &")
             self.validate_success_return_code(self.ssh_connection)
-            validate_equals_with_retry(lambda: self.file_keywords.file_exists(exit_file), True, "The migration playbook must finish", timeout=timeout, polling_sleep_time=5)
+
+            def has_finished() -> bool:
+                if on_poll is not None:
+                    on_poll()
+                return self.file_keywords.file_exists(exit_file)
+
+            validate_equals_with_retry(has_finished, True, "The migration playbook must finish", timeout=timeout, polling_sleep_time=poll_interval)
             exit_code = int("".join(self.file_keywords.read_file(exit_file)).strip())
             return VaultMigrationRunOutput(exit_code, self.file_keywords.read_file(run_log))
         finally:

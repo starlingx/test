@@ -6,6 +6,7 @@ depend on any other test and leaves the lab as it found it.
 
 from pytest import FixtureRequest, mark
 
+from config.configuration_manager import ConfigurationManager
 from framework.logging.automation_logger import get_logger
 from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_not_equals, validate_str_contains
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
@@ -16,6 +17,7 @@ from keywords.cloud_platform.system.vault.objects.vault_migration_side_effects_o
 from keywords.cloud_platform.system.vault.vault_keywords import VaultKeywords
 from keywords.cloud_platform.system.vault.vault_migration_data_keywords import VaultMigrationDataKeywords
 from keywords.cloud_platform.system.vault.vault_migration_endpoint_keywords import VaultMigrationEndpointKeywords
+from keywords.cloud_platform.system.vault.vault_migration_subcloud_keywords import VaultMigrationSubcloudKeywords
 from keywords.cloud_platform.system.vault.vault_to_openbao_migration_keywords import VaultToOpenBaoMigrationKeywords
 from keywords.k8s.webhook.kubectl_mutating_webhook_keywords import KubectlMutatingWebhookKeywords
 
@@ -561,3 +563,94 @@ def test_migration_resumes_after_a_failed_run(request: FixtureRequest):
     after = migration.get_side_effects()
     validate_equals(after.get_vault_pvcs(), baseline.get_vault_pvcs(), "The Vault volume claims must be unchanged")
     validate_equals(after.get_migrator_pod_names(), [], "No migrator pod may remain after the migration")
+
+
+@mark.p1
+@mark.lab_has_subcloud
+def test_migration_on_subcloud_keeps_it_managed_and_online(request: FixtureRequest):
+    """Test that the migration works on a subcloud and its system controller keeps the subcloud managed and online.
+
+    The migration runs on the subcloud, which pulls the application images from the registry of the system
+    controller, so the images must be there. The subcloud state is read from the system controller while the
+    playbook runs, and must stay managed, online, deployed and in sync.
+
+    Test Steps:
+        - if the system controller registry lacks the Vault and OpenBao images, apply both applications on the system controller and remove them, then confirm the subcloud is healthy
+        - confirm neither Vault nor OpenBao is deployed on the subcloud, then deploy Vault there and store known data
+        - run the migration playbook on the subcloud while reading the subcloud state from the system controller
+        - confirm the playbook succeeds, OpenBao is applied and ready, and holds the same data as Vault did
+        - confirm the Vault application is removed, its volume claims are unchanged and no migrator pod remains
+        - confirm the subcloud was managed, online, deployed and in sync every time it was read, and the migration raised no alarm
+        - Teardown: remove OpenBao and Vault with their namespaces on the subcloud
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    subcloud_name = ConfigurationManager.get_lab_config().get_subcloud_names()[0]
+    system_controller_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    subcloud_ssh = LabConnectionKeywords().get_subcloud_ssh(subcloud_name)
+    vault = VaultKeywords(subcloud_ssh)
+    openbao = OpenBaoKeywords(subcloud_ssh)
+    migration = VaultToOpenBaoMigrationKeywords(subcloud_ssh)
+    data = VaultMigrationDataKeywords(subcloud_ssh)
+    subcloud = VaultMigrationSubcloudKeywords(system_controller_ssh, subcloud_ssh, subcloud_name)
+    seed = VaultMigrationSeedObject()
+
+    get_logger().log_test_case_step("Loading the Vault and OpenBao images into the system controller registry when it lacks them, then confirming the subcloud is healthy")
+    if subcloud.get_missing_registry_images():
+        validate_equals(subcloud.can_preload_registry_images(), True, "Vault or OpenBao is deployed on the system controller, so its registry cannot be filled without disturbing it")
+        subcloud.preload_registry_images()
+    validate_equals(subcloud.get_missing_registry_images(), [], "The system controller registry must hold the Vault and OpenBao images")
+    subcloud.record_subcloud_state()
+    validate_equals(subcloud.get_observations().get_unhealthy_states(), [], "The subcloud must be managed, online, deployed and in sync before the migration")
+
+    get_logger().log_test_case_step("Confirming neither Vault nor OpenBao is deployed on the subcloud")
+    validate_equals(migration.is_app_deployed(VaultKeywords.APP_NAME), False, "The Vault application must not be deployed before the test")
+    validate_equals(vault.is_namespace_present(), False, "The Vault namespace must not exist before the test")
+    validate_equals(migration.is_app_deployed(OpenBaoKeywords.APP_NAME), False, "The OpenBao application must not be deployed before the test")
+    alarms_before = subcloud.get_alarm_ids()
+
+    def teardown():
+        get_logger().log_teardown_step("Removing OpenBao and Vault with their namespaces on the subcloud")
+        recovery_ssh = LabConnectionKeywords().get_subcloud_ssh(subcloud_name)
+        VaultToOpenBaoMigrationKeywords(recovery_ssh).remove_inventory_directory()
+        SystemApplicationRemoveWithNamespaceKeywords(recovery_ssh).remove_app_and_namespace(OpenBaoKeywords.APP_NAME, OpenBaoKeywords.NAMESPACE)
+        VaultKeywords(recovery_ssh).remove_app_and_namespace()
+
+    request.addfinalizer(teardown)
+
+    get_logger().log_test_case_step("Deploying Vault on the subcloud and storing known data")
+    vault.deploy_app()
+    validate_equals(vault.wait_for_unseal(timeout=900), True, "Vault servers must be ready and unsealed after deployment")
+    vault_replicas = vault.get_server_replicas()
+    validate_greater_than(vault_replicas, 0, "Vault must run at least one server")
+    data.seed_vault(seed)
+    vault_data = data.read_vault_data(seed)
+    validate_equals(vault_data.get_secrets(), seed.get_secrets(), "Vault must return the secrets that were stored")
+    baseline = migration.get_side_effects()
+    validate_greater_than(len(baseline.get_vault_pvcs()), 0, "Vault must have volume claims before the migration")
+
+    get_logger().log_test_case_step("Running the migration playbook on the subcloud while reading the subcloud state from the system controller")
+    run = migration.run_migration_playbook(on_poll=subcloud.record_subcloud_state, poll_interval=30)
+    validate_equals(run.get_failure_message(), "", "The migration playbook must not end in a failed task")
+    validate_equals(run.get_exit_code(), 0, "The migration playbook must succeed")
+    validate_equals(run.get_phases_not_run(), [], "Every migration phase must have run")
+
+    get_logger().log_test_case_step("Confirming OpenBao is applied, ready and holds the same data as Vault did")
+    validate_equals(migration.get_app_status(OpenBaoKeywords.APP_NAME), "applied", "The OpenBao application must be applied")
+    validate_equals(openbao.wait_for_unseal(timeout=600), True, "OpenBao servers must be ready and unsealed")
+    validate_equals(openbao.get_server_replica_counts(), (vault_replicas, vault_replicas), "OpenBao must run as many ready servers as Vault did")
+    validate_equals(len(data.get_openbao_raft_voters()), vault_replicas, "OpenBao must have one raft voter per server")
+    validate_equals(vault_data.get_differences_from(data.read_openbao_data(seed)), [], "OpenBao must hold every mount, policy, secret and role that Vault held")
+
+    get_logger().log_test_case_step("Confirming Vault is removed and its volume claims are unchanged")
+    validate_equals(migration.get_app_status(VaultKeywords.APP_NAME), "uploaded", "The migration must remove the Vault application")
+    after = migration.get_side_effects()
+    validate_equals(after.get_vault_pvcs(), baseline.get_vault_pvcs(), "The Vault volume claims must be unchanged")
+    validate_equals(after.get_migrator_pod_names(), [], "No migrator pod may remain after the migration")
+
+    get_logger().log_test_case_step("Confirming the subcloud stayed managed and online and the migration raised no alarm")
+    subcloud.record_subcloud_state()
+    validate_greater_than(subcloud.get_observations().get_count(), 2, "The subcloud state must have been read before, during and after the migration")
+    validate_equals(subcloud.get_observations().get_unhealthy_states(), [], "The subcloud must have been managed, online, deployed and in sync every time it was read")
+    validate_equals(subcloud.get_new_alarm_ids(alarms_before), [], "The migration must not raise an alarm on the subcloud")
