@@ -666,6 +666,8 @@ def scan_hosts(lab_config: LabConfig, ssh_connection: SSHConnection) -> list[Nod
         system_object = system_output.get_system_object()
         if system_object.get_system_type() == "Standard":
             lab_config.add_lab_capability("lab_is_standard")
+        if system_object.get_system_mode() == "multiplex":
+            lab_config.add_lab_capability("lab_is_multiplex")
         lab_config.add_lab_capability("lab_has_standby_controller")
     else:
         raise RuntimeError("Failed to find at least one controller on this lab.")
