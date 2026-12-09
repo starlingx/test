@@ -1,4 +1,5 @@
 import re
+import shlex
 
 from config.configuration_manager import ConfigurationManager
 from framework.exceptions.keyword_exception import KeywordException
@@ -126,6 +127,20 @@ class IPKeywords(BaseKeyword):
         ip_br_addr_output = IPBrAddrOutput(output)
 
         return ip_br_addr_output
+
+    def is_address_configured(self, address: str) -> bool:
+        """
+        Checks whether an exact IP address is configured on any interface of the host.
+
+        Args:
+            address (str): IPv4 or IPv6 address without prefix length.
+
+        Returns:
+            bool: True if the address is configured.
+        """
+        output = self.ssh_connection.send(f"ip -o addr show to {shlex.quote(address)}")
+        self.validate_success_return_code(self.ssh_connection)
+        return any(line.strip() for line in output)
 
     def set_ip_port_state(self, port: str, state: str = "up"):
         """
