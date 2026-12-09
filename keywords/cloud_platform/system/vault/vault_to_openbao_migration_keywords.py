@@ -12,6 +12,7 @@ from keywords.cloud_platform.system.vault.objects.vault_migration_run_output imp
 from keywords.cloud_platform.system.vault.objects.vault_migration_side_effects_object import VaultMigrationSideEffectsObject
 from keywords.files.file_keywords import FileKeywords
 from keywords.files.yaml_keywords import YamlKeywords
+from keywords.k8s.delete_resource.kubectl_delete_resource_keywords import KubectlDeleteResourceKeywords
 from keywords.k8s.files.kubectl_file_apply_keywords import KubectlFileApplyKeywords
 from keywords.k8s.namespace.kubectl_create_namespace_keywords import KubectlCreateNamespacesKeywords
 from keywords.k8s.namespace.kubectl_get_namespaces_keywords import KubectlGetNamespacesKeywords
@@ -29,6 +30,8 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
     OPENBAO_DATA_PVC = "data-stx-openbao-0"
     UNMANAGED_PVC_TEMPLATE = "resources/cloud_platform/security/vault/unmanaged_openbao_data_pvc.yaml"
     PHASES_THAT_CHANGE_THE_SYSTEM_TAGS = "phase3,phase4,phase5,rollback"
+    READ_ONLY_PHASES_TAGS = "phase1,phase2"
+    INVENTORY_DIRECTORY = "/home/sysadmin/vault-migration-inventory"
 
     def __init__(self, ssh_connection: SSHConnection):
         """Initialize the migration keywords.
@@ -101,6 +104,20 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
             KubectlFileApplyKeywords(self.ssh_connection).apply_resource_from_yaml(remote_file)
         finally:
             self.file_keywords.delete_file(remote_file)
+
+    def remove_unmanaged_openbao_data_pvc(self) -> None:
+        """Delete the OpenBao data volume claim that the migration did not create, so a failed migration can be resumed.
+
+        Safe to call when the claim does not exist.
+        """
+        KubectlDeleteResourceKeywords(self.ssh_connection).delete_resource("pvc", self.OPENBAO_DATA_PVC, namespace=self.OPENBAO_NAMESPACE)
+
+    def remove_inventory_directory(self) -> None:
+        """Remove the directory in which the migration keeps the files it gathers about Vault.
+
+        The migration removes it itself when it completes; a run that fails leaves it behind.
+        """
+        self.file_keywords.delete_directory(self.INVENTORY_DIRECTORY)
 
     def get_vault_storage_class(self) -> str:
         """Get the storage class of the Vault data volume claims.
