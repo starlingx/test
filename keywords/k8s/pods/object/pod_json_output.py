@@ -16,6 +16,22 @@ class PodJsonOutput:
         """
         self.pod = json.loads(content) if isinstance(content, str) else copy.deepcopy(content)
 
+    def get_name(self) -> str:
+        """Return the pod name.
+
+        Returns:
+            str: Pod name.
+        """
+        return self.pod["metadata"]["name"]
+
+    def is_deleting(self) -> bool:
+        """Tell whether the pod is being deleted.
+
+        Returns:
+            bool: True when the pod has a deletion timestamp.
+        """
+        return "deletionTimestamp" in self.pod["metadata"]
+
     def get_uid(self) -> str:
         """Return the pod identity.
 

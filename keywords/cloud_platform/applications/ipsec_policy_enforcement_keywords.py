@@ -127,26 +127,26 @@ class IPsecPolicyEnforcementKeywords(BaseKeyword):
         traffic.create_workloads()
         return traffic.create_service()
 
-    def wait_for_selectors(self, scenario: IPsecPolicyScenario, node_connections: dict[str, SSHConnection], present: str | None, absent: str | None) -> dict[str, IPsecPolicySelectorOutput]:
-        """Wait until every node publishes the expected endpoint of the Service and not the old one.
+    def wait_for_selectors(self, scenario: IPsecPolicyScenario, node_connections: dict[str, SSHConnection], present: list[str], absent: list[str]) -> dict[str, IPsecPolicySelectorOutput]:
+        """Wait until every node publishes all the expected endpoints of the Service and none of the old ones.
 
         With present set, the ConfigMap, the generated file and the loaded connections of every
-        node must select that endpoint. With present unset, no node may have any child of the Service.
-        The endpoint in absent must be in none of them.
+        node must select each of those endpoints. With present empty, no node may have any child of
+        the Service. No endpoint in absent may be in any of them.
 
         Args:
             scenario (IPsecPolicyScenario): Scenario whose Service is observed.
             node_connections (dict[str, SSHConnection]): Connection to each policy node, by node name.
-            present (str | None): Server pod IP expected in the selectors, or None for none.
-            absent (str | None): Server pod IP that must no longer be in the selectors, or None.
+            present (list[str]): Server pod IPs expected in the selectors, or empty for none.
+            absent (list[str]): Server pod IPs that must no longer be in the selectors.
 
         Returns:
             dict[str, IPsecPolicySelectorOutput]: The settled readings of every node.
         """
         traffic = scenario.get_traffic()
         service_name = traffic.get_service_name()
-        wanted = traffic.get_endpoint_selector(present) if present else None
-        old = traffic.get_endpoint_selector(absent) if absent else None
+        wanted = [traffic.get_endpoint_selector(address) for address in present]
+        old = [traffic.get_endpoint_selector(address) for address in absent]
 
         def observe_selectors() -> ValidationResponse:
             """Read every node and judge whether the selectors have settled.
@@ -158,11 +158,10 @@ class IPsecPolicyEnforcementKeywords(BaseKeyword):
             settled = True
             for reading in readings.values():
                 if wanted:
-                    settled = settled and wanted in reading.get_configmap_endpoints() and reading.has_endpoint_in_file(wanted) and reading.has_endpoint_loaded(wanted)
+                    settled = settled and all(selector in reading.get_configmap_endpoints() and reading.has_endpoint_in_file(selector) and reading.has_endpoint_loaded(selector) for selector in wanted)
                 else:
                     settled = settled and not reading.get_configmap_child_names() and not reading.has_child_in_file() and not reading.has_child_loaded()
-                if old:
-                    settled = settled and old not in reading.get_configmap_endpoints() and not reading.has_endpoint_in_file(old) and not reading.has_endpoint_loaded(old)
+                settled = settled and not any(selector in reading.get_configmap_endpoints() or reading.has_endpoint_in_file(selector) or reading.has_endpoint_loaded(selector) for selector in old)
             return ValidationResponse(settled, readings)
 
         return validate_equals_with_retry(observe_selectors, True, f"Selectors of {service_name} settled on every node", timeout=SELECTOR_TIMEOUT, polling_sleep_time=POLL_INTERVAL)
@@ -182,7 +181,7 @@ class IPsecPolicyEnforcementKeywords(BaseKeyword):
             pending[-1]()
             pending.pop()
 
-    def verify_selected_flow(self, scenario: IPsecPolicyScenario, client_connection: SSHConnection, server_connection: SSHConnection) -> IPsecPolicyEnforcementEvidence:
+    def verify_selected_flow(self, scenario: IPsecPolicyScenario, client_connection: SSHConnection, server_connection: SSHConnection, address: str | None = None) -> IPsecPolicyEnforcementEvidence:
         """Require fresh traffic on a policy tunnel whose kernel counters advance on both hosts.
 
         The sender's outbound SPI is also the receiver's inbound SPI, so one SPI
@@ -192,16 +191,17 @@ class IPsecPolicyEnforcementKeywords(BaseKeyword):
             scenario (IPsecPolicyScenario): Cross-node scenario with a policy.
             client_connection (SSHConnection): Connection to the client node.
             server_connection (SSHConnection): Connection to the server node.
+            address (str | None): Ready endpoint of a current server pod to send to, or None for the single server pod.
 
         Returns:
             IPsecPolicyEnforcementEvidence: Response, CHILD_SA and kernel counter evidence.
         """
         traffic = scenario.get_traffic()
-        tunnel = traffic.verify_policy_traffic(client_connection)
+        tunnel = traffic.verify_policy_traffic(client_connection, address=address)
         spis = self._get_outbound_spis(client_connection, tunnel.get_associations())
         client_before = self.read_selected_states(client_connection, spis)
         server_before = self.read_selected_states(server_connection, spis)
-        traffic.send_traffic()
+        traffic.send_traffic(address=address)
 
         def observe_progress() -> ValidationResponse:
             """Read both hosts until every selected state processed more traffic.

@@ -408,7 +408,7 @@ class IPsecPolicyStateKeywords(K8sBaseKeyword):
         metadata = manifest.get("metadata", {})
         if not metadata.get("name", "").startswith(self.run_id) or metadata.get("labels", {}).get(OWNER_LABEL) != self.run_id:
             raise KeywordException("Refusing a resource without this run's explicit ownership")
-        allowed_kinds = {"Namespace", "ConfigMap", "Pod", "Service", "IPsecPolicy"}
+        allowed_kinds = {"Namespace", "ConfigMap", "Pod", "Deployment", "Service", "IPsecPolicy"}
         if manifest.get("kind") not in allowed_kinds:
             raise KeywordException("Unsupported owned policy fixture resource")
         if manifest["kind"] in {"IPsecPolicy", "Namespace"}:

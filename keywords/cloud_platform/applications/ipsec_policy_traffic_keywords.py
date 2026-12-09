@@ -21,12 +21,17 @@ from keywords.cloud_platform.applications.object.ipsec_policy_traffic_evidence i
 from keywords.cloud_platform.applications.object.ipsec_policy_traffic_input import IPsecPolicyTrafficInput
 from keywords.cloud_platform.applications.object.ipsec_policy_traffic_output import IPsecPolicyTrafficOutput
 from keywords.cloud_platform.security.objects.ipsec_policy_flow import IPsecPolicyFlow
+from keywords.k8s.deployments.kubectl_scale_deployements_keywords import KubectlScaleDeploymentsKeywords
 from keywords.k8s.get_resource.kubectl_get_resource_keywords import KubectlGetResourceKeywords
+from keywords.k8s.get_resource.object.endpoint_slice_endpoint_object import EndpointSliceEndpointObject
 from keywords.k8s.get_resource.object.endpoint_slice_list_output import EndpointSliceListOutput
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
+from keywords.k8s.pods.kubectl_delete_pods_keywords import KubectlDeletePodsKeywords
 from keywords.k8s.pods.kubectl_exec_in_pods_keywords import KubectlExecInPodsKeywords
+from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 from keywords.k8s.pods.kubectl_wait_pod_keywords import KubectlWaitPodKeywords
 from keywords.k8s.pods.object.pod_json_output import PodJsonOutput
+from keywords.k8s.rollout.kubectl_rollout_status_keywords import KubectlRolloutStatusKeywords
 from keywords.linux.hostname_keywords import HostnameKeywords
 
 ENDPOINT_TIMEOUT = 120
@@ -109,6 +114,9 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
         flows = [(protocol, port)] + listeners
         if any(listener_protocol not in ("tcp", "udp") or type(listener_port) is not int or not 1 <= listener_port <= 65535 for listener_protocol, listener_port in listeners) or len(set(flows)) != len(flows):
             raise KeywordException("Additional listeners must be distinct valid TCP/UDP ports")
+        replicas = traffic_input.get_server_replicas()
+        if replicas is not None and (type(replicas) is not int or replicas < 1):
+            raise KeywordException("Server replicas must be a positive integer")
         if self.traffic_input is not None:
             raise KeywordException("Use a separate fixture for each traffic scenario")
         self.traffic_input = traffic_input
@@ -120,18 +128,25 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
         self.state.apply_owned_resource({"apiVersion": "v1", "kind": "Namespace", "metadata": self._get_metadata(run_id, False)})
         script = Path(__file__).with_name("resources").joinpath("ipsec_policy_traffic.py").read_text()
         self.state.apply_owned_resource({"apiVersion": "v1", "kind": "ConfigMap", "metadata": self._get_metadata(f"{run_id}-script"), "data": {"traffic.py": script}})
-        for role in ("server", "client"):
-            self.state.apply_owned_resource(self._build_pod_manifest(role))
+        self.state.apply_owned_resource(self._build_server_manifest())
+        self.state.apply_owned_resource(self._build_pod_manifest("client"))
+        if self.traffic_input.get_server_replicas() is not None:
+            # The Deployment creates its pods asynchronously, so wait for them before waiting on the label.
+            KubectlRolloutStatusKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).wait_for_deployment_rollout(run_id, f"{run_id}-server", timeout=ENDPOINT_TIMEOUT)
         KubectlWaitPodKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).wait_for_pods_ready(quote(f"{OWNER_LABEL}={run_id}"), quote(run_id))
 
     def create_service(self) -> str:
-        """Create the owned Service and wait for its ready endpoint.
+        """Create the owned Service and wait for its ready endpoints.
 
         Returns:
-            str: Server pod IP published as the Service endpoint.
+            str: Server pod IP published as the Service endpoint, or the lowest endpoint address of a
+                server Deployment, whose endpoints wait_for_server_endpoints returns in full.
         """
         self.state.apply_owned_resource(self._build_service_manifest())
-        return self.wait_for_endpoint()
+        replicas = self.traffic_input.get_server_replicas()
+        if replicas is None:
+            return self.wait_for_endpoint()
+        return self.wait_for_server_endpoints(replicas)[0].get_address()
 
     def delete_service(self) -> None:
         """Delete the owned Service, which removes its endpoints, and keep the workloads."""
@@ -144,6 +159,146 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
         self.state.delete_owned_resource(manifest)
         self.state.apply_owned_resource(manifest)
         KubectlWaitPodKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).wait_for_pods_ready(quote(f"{OWNER_LABEL}={run_id}"), quote(run_id))
+
+    def replace_server_pod(self, pod_name: str) -> None:
+        """Delete one current pod of the server Deployment so that its ReplicaSet creates a replacement.
+
+        Call wait_for_server_endpoints to wait for the replacement.
+
+        Args:
+            pod_name (str): Name of a current server pod.
+
+        Raises:
+            KeywordException: If the server is not a Deployment or the pod is not one of its current pods.
+        """
+        if self.traffic_input.get_server_replicas() is None:
+            raise KeywordException("Only a pod of the server Deployment is replaced by its ReplicaSet")
+        if pod_name not in [pod.get_name() for pod in self._get_server_pods().values()]:
+            raise KeywordException(f"{pod_name} is not a current server pod of this scenario")
+        KubectlDeletePodsKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).delete_pod(quote(pod_name), quote(self.state.get_run_id()))
+
+    def scale_server(self, replicas: int) -> None:
+        """Scale the server Deployment, whose pods all stay on the server node.
+
+        Call wait_for_server_endpoints to wait for the new replica count.
+
+        Args:
+            replicas (int): Positive replica count.
+
+        Raises:
+            KeywordException: If the server is not a Deployment or the count is not positive.
+        """
+        if self.traffic_input.get_server_replicas() is None:
+            raise KeywordException("A single server pod cannot be scaled")
+        if type(replicas) is not int or replicas < 1:
+            raise KeywordException("Server replicas must be a positive integer")
+        run_id = self.state.get_run_id()
+        KubectlScaleDeploymentsKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).scale_deployment(quote(f"{run_id}-server"), replicas, quote(run_id))
+
+    def wait_for_server_endpoints(self, replicas: int, timeout: int = ENDPOINT_TIMEOUT) -> list[EndpointSliceEndpointObject]:
+        """Wait until the Service publishes exactly one ready endpoint for each current server pod.
+
+        Endpoints of deleted pods, endpoints that are not ready and endpoints that do
+        not match a current pod's UID, node and address keep the wait pending.
+
+        Args:
+            replicas (int): Expected number of server pods and endpoints.
+            timeout (int): Maximum wait in seconds.
+
+        Returns:
+            list[EndpointSliceEndpointObject]: The settled endpoints, sorted by address.
+        """
+
+        def observe_endpoints() -> ValidationResponse:
+            """Read the server pods and the EndpointSlices and judge whether they agree.
+
+            Returns:
+                ValidationResponse: Whether the endpoints settled, with the endpoints read.
+            """
+            pods = self._get_server_pods()
+            endpoints = self._read_endpoints()
+            serving = [endpoint for endpoint in endpoints if self._serves_current_pod(endpoint, pods)]
+            settled = len(pods) == replicas and len(endpoints) == len(serving) == replicas and len({endpoint.get_pod_uid() for endpoint in serving}) == replicas
+            return ValidationResponse(settled, endpoints)
+
+        return validate_equals_with_retry(observe_endpoints, True, f"Service publishes exactly {replicas} ready server endpoints", timeout=timeout, polling_sleep_time=POLL_INTERVAL)
+
+    def _get_server_pods(self) -> dict[str, PodJsonOutput]:
+        """Read the server pods that are not being deleted.
+
+        Returns:
+            dict[str, PodJsonOutput]: Current server pods by UID.
+
+        Raises:
+            KeywordException: If a server pod runs outside the server node.
+        """
+        run_id = self.state.get_run_id()
+        records = KubectlGetPodsKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).get_pods_json(run_id, f"app={run_id}-server").get_pod_records()
+        pods = [PodJsonOutput(record) for record in records]
+        misplaced = [pod.get_name() for pod in pods if pod.get_node_name() not in (None, self.traffic_input.get_server_node())]
+        if misplaced:
+            raise KeywordException(f"Server pods {misplaced} were placed outside {self.traffic_input.get_server_node()}")
+        return {pod.get_uid(): pod for pod in pods if not pod.is_deleting()}
+
+    def _read_endpoints(self) -> list[EndpointSliceEndpointObject]:
+        """Read every endpoint of this scenario's Service in its IP family.
+
+        Returns:
+            list[EndpointSliceEndpointObject]: Published endpoints, ready or not.
+        """
+        reader = KubectlGetResourceKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path())
+        return EndpointSliceListOutput(reader.get_resource_field("endpointslices", "", "{@}", quote(self.state.get_run_id()))).get_endpoints(self.get_service_name(), self.traffic_input.get_family())
+
+    @staticmethod
+    def _serves_current_pod(endpoint: EndpointSliceEndpointObject, pods: dict[str, PodJsonOutput]) -> bool:
+        """Tell whether an endpoint is ready and matches a current server pod's identity, node and address.
+
+        Args:
+            endpoint (EndpointSliceEndpointObject): Published endpoint.
+            pods (dict[str, PodJsonOutput]): Current server pods by UID.
+
+        Returns:
+            bool: True when the endpoint serves traffic for a current server pod.
+        """
+        pod = pods.get(endpoint.get_pod_uid())
+        return endpoint.is_serving() and pod is not None and endpoint.get_node_name() == pod.get_node_name() and endpoint.get_address() in pod.get_pod_ips()
+
+    def _resolve_destination(self, address: str | None) -> str:
+        """Return the endpoint to send to, checking that a requested one serves a current server pod.
+
+        Args:
+            address (str | None): Endpoint address, or None for the single server pod's endpoint.
+
+        Returns:
+            str: Endpoint address.
+
+        Raises:
+            KeywordException: If the requested address is not a ready endpoint of a current server pod.
+        """
+        if address is None:
+            return self.wait_for_endpoint()
+        pods = self._get_server_pods()
+        serving = [endpoint.get_address() for endpoint in self._read_endpoints() if self._serves_current_pod(endpoint, pods)]
+        if address not in serving:
+            raise KeywordException(f"{address} is not a ready endpoint of a current server pod: {serving}")
+        return address
+
+    def _build_server_manifest(self) -> dict:
+        """Render the server as a pod, or as a Deployment of that pod when replicas are requested.
+
+        Returns:
+            dict: Pod or Deployment manifest pinned to the server node.
+        """
+        pod = self._build_pod_manifest("server")
+        replicas = self.traffic_input.get_server_replicas()
+        if replicas is None:
+            return pod
+        spec = pod["spec"]
+        # A Deployment requires restartable pods, and a deadline would make the ReplicaSet replace them.
+        spec["restartPolicy"] = "Always"
+        del spec["activeDeadlineSeconds"]
+        labels = pod["metadata"]["labels"]
+        return {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": pod["metadata"], "spec": {"replicas": replicas, "selector": {"matchLabels": {"app": labels["app"]}}, "template": {"metadata": {"labels": labels}, "spec": spec}}}
 
     def _build_pod_manifest(self, role: str) -> dict:
         """Render the owned server or client pod of this scenario.
@@ -314,7 +469,12 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
 
         Returns:
             str: Verified server pod IP.
+
+        Raises:
+            KeywordException: If the server is a Deployment, whose endpoints wait_for_server_endpoints reads.
         """
+        if self.traffic_input.get_server_replicas() is not None:
+            raise KeywordException("A server Deployment has several endpoints; pass the endpoint address to send to")
         reader = KubectlGetResourceKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path())
 
         def observe_endpoint() -> ValidationResponse:
@@ -332,13 +492,14 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
 
         return validate_equals_with_retry(observe_endpoint, True, "Owned service endpoint matches server pod", timeout=timeout, polling_sleep_time=POLL_INTERVAL)
 
-    def send_traffic(self, count: int = 3, protocol: str | None = None, port: int | None = None) -> IPsecPolicyTrafficOutput:
+    def send_traffic(self, count: int = 3, protocol: str | None = None, port: int | None = None, address: str | None = None) -> IPsecPolicyTrafficOutput:
         """Send bounded requests and reject stale, empty or wrong-peer responses.
 
         Args:
             count (int): Request count, between one and twenty.
             protocol (str | None): Protocol of an additional listener, or None for the scenario's protocol.
             port (int | None): Port of an additional listener, or None for the scenario's port.
+            address (str | None): Ready endpoint of a current server pod, or None for the single server pod.
 
         Returns:
             IPsecPolicyTrafficOutput: Verified per-run traffic response.
@@ -346,25 +507,26 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
         if type(count) is not int or not 1 <= count <= 20:
             raise KeywordException("Traffic count must be between one and twenty")
         protocol, port = self._resolve_flow_port(protocol, port)
-        address = self.wait_for_endpoint()
+        address = self._resolve_destination(address)
         nonce = uuid4().hex
         expected = {"nonce": nonce, "server": self.state.get_run_id(), "protocol": protocol, "port": port, "count": count, "address": address}
         command = f"python3 /probe/traffic.py client --family {self.traffic_input.get_family()} --protocol {protocol} --port {port} --identity {quote(self.state.get_run_id())} --address {quote(address)} --nonce {nonce} --count {count}"
         output = KubectlExecInPodsKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).run_pod_exec_cmd(quote(f"{self.state.get_run_id()}-client"), command, options=f"-n {quote(self.state.get_run_id())} -c client")
         return IPsecPolicyTrafficOutput(output, expected)
 
-    def get_flow(self, protocol: str | None = None, port: int | None = None) -> IPsecPolicyFlow:
+    def get_flow(self, protocol: str | None = None, port: int | None = None, address: str | None = None) -> IPsecPolicyFlow:
         """Resolve the independently observed flow between the client and server pods.
 
         Args:
             protocol (str | None): Protocol of an additional listener, or None for the scenario's protocol.
             port (int | None): Port of an additional listener, or None for the scenario's port.
+            address (str | None): Ready endpoint of a current server pod, or None for the single server pod.
 
         Returns:
             IPsecPolicyFlow: Hosts, pod addresses, protocol and port of the flow.
         """
         protocol, port = self._resolve_flow_port(protocol, port)
-        destination = self.wait_for_endpoint()
+        destination = self._resolve_destination(address)
         reader = KubectlGetResourceKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path())
         client = PodJsonOutput(reader.get_resource_field("pod", quote(f"{self.state.get_run_id()}-client"), "{@}", quote(self.state.get_run_id())))
         if client.get_node_name() != self.traffic_input.get_client_node():
@@ -374,11 +536,12 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
             raise KeywordException("Client lacks an unambiguous address for the requested family")
         return IPsecPolicyFlow(self.cluster_addresses.get_address(self.traffic_input.get_client_node()), self.cluster_addresses.get_address(self.traffic_input.get_server_node()), sources[0], destination, protocol, port)
 
-    def verify_policy_traffic(self, client_connection: SSHConnection) -> IPsecPolicyTrafficEvidence:
+    def verify_policy_traffic(self, client_connection: SSHConnection, address: str | None = None) -> IPsecPolicyTrafficEvidence:
         """Require fresh traffic and increasing counters on the exact policy tunnel.
 
         Args:
             client_connection (SSHConnection): Explicit connection to the client node.
+            address (str | None): Ready endpoint of a current server pod, or None for the single server pod.
 
         Returns:
             IPsecPolicyTrafficEvidence: Traffic and matched tunnel evidence.
@@ -387,10 +550,10 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
             raise KeywordException("Same-node traffic is not cross-node tunnel proof")
         if HostnameKeywords(client_connection).get_hostname() != self.traffic_input.get_client_node():
             raise KeywordException("SA reader is connected to the wrong node")
-        flow = self.get_flow()
+        flow = self.get_flow(address=address)
         # Establish the tunnel before taking a counter baseline. Subsequent traffic
         # must advance that exact association; rekey requires a fresh observation.
-        self.send_traffic()
+        self.send_traffic(address=address)
 
         def observe_tunnels() -> ValidationResponse:
             """Read matching installed policy tunnels after asynchronous reconciliation.
@@ -402,7 +565,7 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
             return ValidationResponse(bool(counters), counters)
 
         before = validate_equals_with_retry(observe_tunnels, True, "Installed policy tunnel matches independent flow", timeout=TUNNEL_TIMEOUT, polling_sleep_time=POLL_INTERVAL)
-        result = self.send_traffic()
+        result = self.send_traffic(address=address)
 
         def observe_counter_progress() -> ValidationResponse:
             """Require fresh outbound counters on a baseline association.

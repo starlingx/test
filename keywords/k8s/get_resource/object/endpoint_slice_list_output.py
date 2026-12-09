@@ -4,6 +4,7 @@ import ipaddress
 import json
 
 from framework.exceptions.keyword_exception import KeywordException
+from keywords.k8s.get_resource.object.endpoint_slice_endpoint_object import EndpointSliceEndpointObject
 from keywords.k8s.pods.object.pod_json_output import PodJsonOutput
 
 
@@ -48,3 +49,25 @@ class EndpointSliceListOutput:
         if len(addresses) > 1 or any(address not in pod_addresses for address in addresses):
             raise KeywordException("Ambiguous or inconsistent endpoint identity")
         return addresses[0] if addresses else None
+
+    def get_endpoints(self, service_name: str, family: int) -> list[EndpointSliceEndpointObject]:
+        """Return every endpoint of a Service in one IP family, including those not ready or terminating.
+
+        Args:
+            service_name (str): Service whose EndpointSlices are read.
+            family (int): IP version, 4 or 6.
+
+        Returns:
+            list[EndpointSliceEndpointObject]: Published endpoints, sorted by address.
+        """
+        endpoints = []
+        for endpoint_slice in self.slices:
+            if endpoint_slice["metadata"].get("labels", {}).get("kubernetes.io/service-name") != service_name:
+                continue
+            for endpoint in endpoint_slice.get("endpoints") or []:
+                conditions = endpoint.get("conditions", {})
+                target = endpoint.get("targetRef", {})
+                for address in endpoint["addresses"]:
+                    if ipaddress.ip_address(address).version == family:
+                        endpoints.append(EndpointSliceEndpointObject(address, target.get("uid"), target.get("name"), endpoint.get("nodeName"), conditions.get("ready") is True, conditions.get("terminating") is True))
+        return sorted(endpoints, key=EndpointSliceEndpointObject.get_address)
