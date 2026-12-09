@@ -5,9 +5,14 @@ class VaultMigrationRunOutput:
     """Parse the result of one run of the Vault to OpenBao migration playbook.
 
     The playbook output is a sequence of ``TASK [<role> : <task name>]`` headers. When a task
-    fails, Ansible prints a ``fatal:`` line right after the header of that task.
+    fails, Ansible prints a ``fatal:`` line right after the header of that task. A task that
+    fails and is rescued also prints a ``fatal:`` line, for example the probes that check
+    whether a step is already done, so a ``fatal:`` line is only a failure of the run when the
+    exit code is not zero, and then it is the last one.
     """
 
+    ROLE_PREFIX = "vault-to-openbao-migration"
+    PHASE_ROLES = ("01_pre_migration_check", "02_gather_vault_data", "03_copy_vault_pv", "04_deploy_openbao", "05_post_validation")
     ROLLBACK_ROLE_SUFFIX = "/rollback"
     MUTATING_ROLE_SUFFIXES = ("/03_copy_vault_pv", "/04_deploy_openbao", "/05_post_validation")
     ROLLBACK_ANNOUNCE_TASK = "Announce the failure and the selected rollback_mode"
@@ -26,6 +31,7 @@ class VaultMigrationRunOutput:
         self.failed_task_name = ""
         self.failure_message = ""
         self.rescue_ran = False
+        self.fatal_tasks: list[tuple[str, str, str]] = []
         self._parse()
 
     def _parse(self) -> None:
@@ -43,11 +49,11 @@ class VaultMigrationRunOutput:
                     self.roles_run.add(role)
                 if self.ROLLBACK_ANNOUNCE_TASK in name:
                     self.rescue_ran = True
-            elif line.startswith("fatal:") and not self.failed_task_name:
-                self.failed_role = current_role
-                self.failed_task_name = current_name
+            elif line.startswith("fatal:"):
                 msg_match = re.search(r'"msg": "(.*)"\}\s*$', line)
-                self.failure_message = msg_match.group(1) if msg_match else line
+                self.fatal_tasks.append((current_role, current_name, msg_match.group(1) if msg_match else line))
+        if self.exit_code != 0 and self.fatal_tasks:
+            self.failed_role, self.failed_task_name, self.failure_message = self.fatal_tasks[-1]
 
     def get_exit_code(self) -> int:
         """Get the exit code of the playbook run.
@@ -58,26 +64,26 @@ class VaultMigrationRunOutput:
         return self.exit_code
 
     def get_failed_role(self) -> str:
-        """Get the role that contains the first failed task.
+        """Get the role that contains the task that ended the run.
 
         Returns:
-            str: The role name, or an empty string if no task failed or the task is not in a role.
+            str: The role name, or an empty string if the run succeeded or the task is not in a role.
         """
         return self.failed_role
 
     def get_failed_task_name(self) -> str:
-        """Get the name of the first failed task.
+        """Get the name of the task that ended the run.
 
         Returns:
-            str: The task name, or an empty string if no task failed.
+            str: The task name, or an empty string if the run succeeded.
         """
         return self.failed_task_name
 
     def get_failure_message(self) -> str:
-        """Get the message of the first failed task.
+        """Get the message of the task that ended the run.
 
         Returns:
-            str: The failure message, or an empty string if no task failed.
+            str: The failure message, or an empty string if the run succeeded.
         """
         return self.failure_message
 
@@ -88,6 +94,14 @@ class VaultMigrationRunOutput:
             list[str]: The sorted role names.
         """
         return sorted(self.roles_run)
+
+    def get_phases_not_run(self) -> list[str]:
+        """Get the migration phases that did not start.
+
+        Returns:
+            list[str]: The names of the phase roles that are missing from the run, in phase order; empty when every phase ran.
+        """
+        return [phase for phase in self.PHASE_ROLES if f"{self.ROLE_PREFIX}/{phase}" not in self.roles_run]
 
     def has_started_mutating_phase(self) -> bool:
         """Check whether any phase that changes the system started.

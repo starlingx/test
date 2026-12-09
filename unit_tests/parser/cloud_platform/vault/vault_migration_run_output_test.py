@@ -45,6 +45,40 @@ class TestVaultMigrationRunOutput(unittest.TestCase):
         assert output.has_started_mutating_phase() is True
         assert output.was_rollback_dispatched() is True
 
+    def test_rescued_probe_on_a_successful_run_is_not_a_failure(self):
+        """A task that fails and is rescued prints a fatal line, but a run that exits 0 has no failure."""
+        log = [
+            "TASK [vault-to-openbao-migration/04_deploy_openbao : Manager: assert the pause is cleared] ***",
+            'fatal: [localhost]: FAILED! => {"assertion": "mgr_cm.rc == 0", "changed": false, "msg": "The manager ConfigMap has EARLY_PAUSE=[]; the migration needs it empty."}',
+            "TASK [vault-to-openbao-migration/04_deploy_openbao : Manager not settled] ***",
+            "ok: [localhost]",
+            "TASK [vault-to-openbao-migration/05_post_validation : Guard] ***",
+            "ok: [localhost]",
+        ]
+        output = VaultMigrationRunOutput(0, log)
+        assert output.get_failed_task_name() == ""
+        assert output.get_failed_role() == ""
+        assert output.get_failure_message() == ""
+        assert output.has_started_mutating_phase() is True
+        assert output.was_rollback_dispatched() is False
+
+    def test_failed_run_reports_the_last_fatal_task(self):
+        """When the run fails after a rescued probe, the failure is the last fatal task."""
+        log = [
+            "TASK [vault-to-openbao-migration/04_deploy_openbao : Manager: assert the pause is cleared] ***",
+            'fatal: [localhost]: FAILED! => {"changed": false, "msg": "probe"}',
+            "TASK [vault-to-openbao-migration/05_post_validation : Compare] ***",
+            'fatal: [localhost]: FAILED! => {"changed": false, "msg": "mismatch"}',
+        ]
+        output = VaultMigrationRunOutput(2, log)
+        assert output.get_failed_role() == "vault-to-openbao-migration/05_post_validation"
+        assert output.get_failure_message() == "mismatch"
+
+    def test_phases_not_run(self):
+        """The phases that did not start are listed in phase order."""
+        output = VaultMigrationRunOutput(2, PRECHECK_FAILURE_LOG)
+        assert output.get_phases_not_run() == ["02_gather_vault_data", "03_copy_vault_pv", "04_deploy_openbao", "05_post_validation"]
+
     def test_successful_run_has_no_failure(self):
         """A run without a fatal line has no failed task."""
         output = VaultMigrationRunOutput(0, ["TASK [vault-to-openbao-migration/common : Validate variable choices] ***", "ok: [localhost]"])
