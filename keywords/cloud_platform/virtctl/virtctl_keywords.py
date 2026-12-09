@@ -16,6 +16,9 @@ from keywords.files.file_keywords import FileKeywords
 from keywords.k8s.k8s_command_wrapper import export_k8s_config
 from keywords.k8s.service.kubectl_get_service_keywords import KubectlGetServiceKeywords
 
+# virtctl console's escape byte (Ctrl+]). virtctl detaches and exits 0 when it reads this byte.
+CONSOLE_DETACH = "\x1d"
+
 # Default content of the test file created in, and checked in, a VM's guest.
 DEFAULT_TEST_FILE_CONTENT = "backup restore test file"
 
@@ -30,6 +33,42 @@ class VirtctlKeywords(BaseKeyword):
             ssh_connection (SSHConnection): SSH connection to the host.
         """
         self._ssh_connection: SSHConnection = ssh_connection
+
+    @staticmethod
+    def _attach_console_prompt() -> PromptResponse:
+        """Return the opening prompt that waits for 'virtctl console' to attach and presses Enter.
+
+        A serial console prints nothing on attach, so the guest only redraws its 'login:' prompt
+        after it receives input. The response must be non-empty because send_expect_prompts skips
+        falsy responses ("" sends nothing); "\r" plus the framework's trailing "\n" yields an Enter.
+        Matching the 'Successfully connected' banner (not the bare VM name) avoids matching the
+        echoed 'virtctl console <vm>' command line before the console is actually attached. A new
+        PromptResponse is returned on each call because it records the output it matched.
+
+        Returns:
+            PromptResponse: The attach prompt, which responds with Enter.
+        """
+        return PromptResponse("Successfully connected", "\r")
+
+    @staticmethod
+    def _detach_console_prompts(final_console_prompt: str) -> list[PromptResponse]:
+        """Return the closing prompts that detach 'virtctl console' and wait for the controller shell.
+
+        After the prompts of a 'virtctl console' session have matched, the SSH framework reads the
+        command's exit status by typing a probe into the session. While the console is still
+        attached, that probe goes to the VM (a raw serial console, the guest login prompt or the
+        guest shell), so it either never returns or reports the guest's status. Detaching with
+        Ctrl+] once the session reaches its final console prompt makes virtctl exit and returns the
+        session to the controller shell, so the probe reads virtctl's own exit status.
+
+        Args:
+            final_console_prompt (str): The prompt the console session ends on (for example
+                'login:' after logging out of the guest), at which point the console is detached.
+
+        Returns:
+            list[PromptResponse]: The detach prompt followed by the controller shell prompt.
+        """
+        return [PromptResponse(final_console_prompt, CONSOLE_DETACH), PromptResponse("$", None)]
 
     def virtctl_pause(self, vm_name: str) -> str:
         """Pause a virtual machine.
@@ -53,14 +92,19 @@ class VirtctlKeywords(BaseKeyword):
     ) -> None:
         """Login to a cirros VM via virtctl console and verify it is accessible.
 
-        Opens a new SSH connection, attaches to the VM console, and logs in.
+        Attaches to the VM console over this keyword's SSH connection, logs in, and once the
+        guest shell prompt appears detaches with Ctrl+] back to the controller shell. The
+        session is therefore no longer attached to the guest when this keyword returns, and
+        the return code validated is virtctl's own exit status. Because a prompt that times out
+        does not fail send_expect_prompts, it also checks that the guest shell prompt was seen.
 
         Example command flow::
 
             virtctl console vm-cirros
             <login prompt> -> username
             <password prompt> -> password
-            $
+            $ (guest shell) -> Ctrl+] (detach)
+            $ (controller shell)
 
         Args:
             vm_name (str): Name of the VM to connect to.
@@ -74,14 +118,19 @@ class VirtctlKeywords(BaseKeyword):
         get_logger().log_info(f"Opening virtctl console to VM {vm_name}")
 
         namespace_flag = f" -n {namespace}" if namespace != "default" else ""
+        detach_prompts = self._detach_console_prompts("$")
         prompts = [
             PromptResponse(f"{vm_name}", None),
             PromptResponse("login:", username),
             PromptResponse("assword:", password),
-            PromptResponse("$", None),
+            *detach_prompts,
         ]
 
         self._ssh_connection.send_expect_prompts(f"virtctl console {vm_name}{namespace_flag}", prompts)
+        # send_expect_prompts moves on when a prompt times out, so the return code (virtctl's exit
+        # status after the detach) does not show that the guest login happened. The prompt that
+        # triggers the detach holds the output read up to it, so check the guest shell prompt is in it.
+        validate_equals("$" in detach_prompts[0].get_complete_output(), True, f"VM {vm_name} console login should reach the shell prompt")
         self.validate_success_return_code(self._ssh_connection)
         get_logger().log_info(f"Successfully logged into VM {vm_name}")
 
@@ -109,16 +158,15 @@ class VirtctlKeywords(BaseKeyword):
         def reached_login_prompt() -> bool:
             """Attach the console once (bounded) and report whether 'login:' appeared."""
             get_logger().log_info(f"Checking whether VM {vm_name} has reached the login prompt")
-            login_prompt = PromptResponse("login:", None)
-            prompts = [login_prompt]
+            prompts = self._detach_console_prompts("login:")
             result = self._ssh_connection.send_expect_prompts(f"virtctl console {vm_name}{namespace_flag}", prompts, command_timeout=poll_interval, reconnect_timeout=poll_interval)
             output = ""
             if isinstance(result, list):
                 output = "\n".join(result)
             elif result:
                 output = str(result)
-            # Combine the raw return with the prompt's captured output; either may hold the banner.
-            output += "\n" + (login_prompt.get_complete_output() or "")
+            # Combine the raw return with the prompts' captured output; either may hold the banner.
+            output += "\n" + "\n".join(prompt.get_complete_output() or "" for prompt in prompts)
             return "login:" in output
 
         validate_equals_with_retry(
@@ -150,11 +198,12 @@ class VirtctlKeywords(BaseKeyword):
         get_logger().log_info(f"Verifying VM {vm_name} console is accessible")
 
         namespace_flag = f" -n {namespace}" if namespace != "default" else ""
-        prompts = [
-            PromptResponse("Successfully connected", None),
-        ]
+        prompts = self._detach_console_prompts("Successfully connected")
 
         self._ssh_connection.send_expect_prompts(f"virtctl console {vm_name}{namespace_flag}", prompts)
+        # send_expect_prompts moves on when a prompt times out, so check the connect banner was
+        # seen; the return code alone does not show it.
+        validate_equals("Successfully connected" in prompts[0].get_complete_output(), True, f"VM {vm_name} console should connect successfully")
         self.validate_success_return_code(self._ssh_connection)
         get_logger().log_info(f"VM {vm_name} console is accessible")
 
@@ -229,7 +278,7 @@ class VirtctlKeywords(BaseKeyword):
             PromptResponse("assword:", password),
             PromptResponse("$", "lscpu | grep 'CPU(s):'"),
             PromptResponse("$", "exit"),
-            PromptResponse("login:", None),
+            *self._detach_console_prompts("login:"),
         ]
 
         self._ssh_connection.send_expect_prompts(f"virtctl console {vm_name}{namespace_flag}", prompts)
@@ -275,7 +324,7 @@ class VirtctlKeywords(BaseKeyword):
             PromptResponse("assword:", password),
             PromptResponse("$", "free -m | grep Mem"),
             PromptResponse("$", "exit"),
-            PromptResponse("login:", None),
+            *self._detach_console_prompts("login:"),
         ]
 
         self._ssh_connection.send_expect_prompts(f"virtctl console {vm_name}{namespace_flag}", prompts)
@@ -333,15 +382,18 @@ class VirtctlKeywords(BaseKeyword):
 
         self._free_console_slot(vm_name)
         namespace_flag = f" -n {namespace}" if namespace != "default" else ""
-        console_prompt = PromptResponse(f"{vm_name}", "")
-        cat_prompt = PromptResponse("$", f"echo '{content}' > {file_name} && cat {file_name}")
+        # 'sync' flushes the new file to the VM's disk before the caller stops, backs up or
+        # upgrades the VM; otherwise the write can still be in the guest page cache and be
+        # lost, and verify_file_in_vm later finds no file. It does not affect the read-back.
+        cat_prompt = PromptResponse("$", f"echo '{content}' > {file_name} && sync && cat {file_name}")
         exit_prompt = PromptResponse("$", "exit")
         prompts = [
-            console_prompt,
+            self._attach_console_prompt(),
             PromptResponse("login:", username),
             PromptResponse("assword:", password),
             cat_prompt,
             exit_prompt,
+            *self._detach_console_prompts("login:"),
         ]
 
         # Retries (reconnect_timeout > command_timeout) are REQUIRED: the guest login
@@ -465,15 +517,15 @@ class VirtctlKeywords(BaseKeyword):
 
         self._free_console_slot(vm_name)
         namespace_flag = f" -n {namespace}" if namespace != "default" else ""
-        console_prompt = PromptResponse(f"{vm_name}", "")
         cat_prompt = PromptResponse("$", f"cat {file_name}")
         exit_prompt = PromptResponse("$", "exit")
         prompts = [
-            console_prompt,
+            self._attach_console_prompt(),
             PromptResponse("login:", username),
             PromptResponse("assword:", password),
             cat_prompt,
             exit_prompt,
+            *self._detach_console_prompts("login:"),
         ]
 
         # Retries are required to wait out cloud-init before login succeeds (see
@@ -545,15 +597,15 @@ class VirtctlKeywords(BaseKeyword):
         get_logger().log_info(f"Reading uptime from VM {vm_name} via console")
         self._free_console_slot(vm_name)
         namespace_flag = f" -n {namespace}" if namespace != "default" else ""
-        console_prompt = PromptResponse(f"{vm_name}", "")
         uptime_prompt = PromptResponse("$", "uptime")
         exit_prompt = PromptResponse("$", "exit")
         prompts = [
-            console_prompt,
+            self._attach_console_prompt(),
             PromptResponse("login:", username),
             PromptResponse("assword:", password),
             uptime_prompt,
             exit_prompt,
+            *self._detach_console_prompts("login:"),
         ]
         self._ssh_connection.send_expect_prompts(f"virtctl console {vm_name}{namespace_flag}", prompts, command_timeout=60, reconnect_timeout=600)
 
@@ -696,20 +748,23 @@ class VirtctlKeywords(BaseKeyword):
         """
         get_logger().log_info(f"Verifying virtiofs serviceAccount mount on VM {vm_name} at {mount_point}")
 
+        self._free_console_slot(vm_name)
         namespace_flag = f" -n {namespace}" if namespace != "default" else ""
         prompts = [
-            PromptResponse(f"{vm_name}", ""),
+            self._attach_console_prompt(),
             PromptResponse("login:", username),
             PromptResponse("assword:", password),
-            PromptResponse(r"\$", f"df -h | grep serviceaccount-fs; ls {mount_point}"),
-            PromptResponse(r"\$", "exit"),
-            PromptResponse("login:", None),
+            PromptResponse("$", f"df -h | grep serviceaccount-fs; ls {mount_point}"),
+            PromptResponse("$", "exit"),
+            *self._detach_console_prompts("login:"),
         ]
 
-        self._ssh_connection.send_expect_prompts(f"virtctl console {vm_name}{namespace_flag}", prompts)
+        self._ssh_connection.send_expect_prompts(f"virtctl console {vm_name}{namespace_flag}", prompts, command_timeout=60, reconnect_timeout=600)
         self.validate_success_return_code(self._ssh_connection)
 
-        guest_output = prompts[3].get_complete_output()
+        # The command output lands in the prompt AFTER the one that sent it (the first '$' prompt
+        # sends the command, the second one captures its output), so combine all prompt outputs.
+        guest_output = "\n".join(p.get_complete_output() or "" for p in prompts)
         get_logger().log_info(f"Guest mount verification output:\n{guest_output}")
 
         validate_equals(mount_point in guest_output, True, f"virtiofs filesystem should be mounted at {mount_point}")
