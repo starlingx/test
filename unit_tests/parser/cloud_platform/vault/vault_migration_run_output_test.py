@@ -20,6 +20,14 @@ ROLLBACK_LOG = [
 ]
 
 
+# Condensed from playbook logs of a run that failed in the data copy phase, once per rollback mode.
+MANUAL_ROLLBACK_LOG = ["TASK [vault-to-openbao-migration/03_copy_vault_pv : A destination PVC that is not a migration clone is not ours to rebind] ***", 'fatal: [localhost]: FAILED! => {"changed": false, "msg": "PVC data-stx-openbao-0 already exists in openbao but is not annotated vault-migration/sour"}', "TASK [Record the failing task + result for operators/CI] ***********************", "ok: [localhost]", "TASK [Announce the failure and the selected rollback_mode] *********************", "ok: [localhost] => {", "TASK [vault-to-openbao-migration/rollback : rollback \u2014 announce dispatch] ******", "ok: [localhost] => {", '    "msg": "Rollback dispatched: rollback_mode=manual, vault_final_state=removed, check_mode=False."', "TASK [vault-to-openbao-migration/rollback : rollback (manual) \u2014 halt and print operator steps, make no changes] ***", "ok: [localhost] => {", '    "msg": "[ROLLBACK: manual] Halting; no changes made (source Vault data + cluster-key-* secrets intact). Re-run with -e rollback_mode=auto to tear down OpenBao and restore Vault, or see rollback/tasks/auto_teardown.ym', "TASK [vault-to-openbao-migration/rollback : rollback (auto) \u2014 run ordered teardown + Vault restore] ***", "skipping: [localhost]", "TASK [vault-to-openbao-migration/rollback : rollback (off) \u2014 leave state for inspection, no rollback] ***", "skipping: [localhost]", "TASK [Re-raise so the migration run exits non-zero] ****************************", 'fatal: [localhost]: FAILED! => {"changed": false, "msg": "Vault-to-OpenBao migration failed in \'A destination PVC that is not a migration clone is n"}']
+
+OFF_ROLLBACK_LOG = ["TASK [vault-to-openbao-migration/03_copy_vault_pv : A destination PVC that is not a migration clone is not ours to rebind] ***", 'fatal: [localhost]: FAILED! => {"changed": false, "msg": "PVC data-stx-openbao-0 already exists in openbao but is not annotated vault-migration/sour"}', "TASK [Record the failing task + result for operators/CI] ***********************", "ok: [localhost]", "TASK [Announce the failure and the selected rollback_mode] *********************", "ok: [localhost] => {", "TASK [vault-to-openbao-migration/rollback : rollback \u2014 announce dispatch] ******", "ok: [localhost] => {", '    "msg": "Rollback dispatched: rollback_mode=off, vault_final_state=removed, check_mode=False."', "TASK [vault-to-openbao-migration/rollback : rollback (manual) \u2014 halt and print operator steps, make no changes] ***", "skipping: [localhost]", "TASK [vault-to-openbao-migration/rollback : rollback (auto) \u2014 run ordered teardown + Vault restore] ***", "skipping: [localhost]", "TASK [vault-to-openbao-migration/rollback : rollback (off) \u2014 leave state for inspection, no rollback] ***", "ok: [localhost] => {", '    "msg": "[ROLLBACK: off] Leaving the current state for inspection; nothing changed. Choose: -e rollback_mode=auto (teardown + restore), rollback_mode=manual (ordered steps), or resume the migration (idempotent probes ', "TASK [Re-raise so the migration run exits non-zero] ****************************", 'fatal: [localhost]: FAILED! => {"changed": false, "msg": "Vault-to-OpenBao migration failed in \'A destination PVC that is not a migration clone is n"}']
+
+AUTO_ROLLBACK_LOG = ["TASK [vault-to-openbao-migration/03_copy_vault_pv : A destination PVC that is not a migration clone is not ours to rebind] ***", 'fatal: [localhost]: FAILED! => {"changed": false, "msg": "PVC data-stx-openbao-0 already exists in openbao but is not annotated vault-migration/sour"}', "TASK [Record the failing task + result for operators/CI] ***********************", "ok: [localhost]", "TASK [Announce the failure and the selected rollback_mode] *********************", "ok: [localhost] => {", "TASK [vault-to-openbao-migration/rollback : rollback \u2014 announce dispatch] ******", "ok: [localhost] => {", '    "msg": "Rollback dispatched: rollback_mode=auto, vault_final_state=removed, check_mode=False."', "TASK [vault-to-openbao-migration/rollback : rollback (manual) \u2014 halt and print operator steps, make no changes] ***", "skipping: [localhost]", "TASK [vault-to-openbao-migration/rollback : rollback (auto) \u2014 run ordered teardown + Vault restore] ***", "TASK [vault-to-openbao-migration/rollback : rollback/auto \u2014 announce ordered teardown] ***", "ok: [localhost] => {", '    "msg": "[ROLLBACK: auto] teardown + Vault restore (vault_final_state=removed): remove openbao \u2192 remove webhook \u2192 delete ns (and PVCs) \u2192 confirm Vault PVCs \u2192 remove vault (if still applied/suspended) \u2192 apply vault \u2192 v', "TASK [vault-to-openbao-migration/rollback : rollback/auto \u2014 delete the openbao namespace (step 2)] ***", "changed: [localhost]", "TASK [vault-to-openbao-migration/rollback : rollback (off) \u2014 leave state for inspection, no rollback] ***", "skipping: [localhost]", "TASK [Re-raise so the migration run exits non-zero] ****************************", 'fatal: [localhost]: FAILED! => {"changed": false, "msg": "Vault-to-OpenBao migration failed in \'A destination PVC that is not a migration clone is n"}']
+
+
 class TestVaultMigrationRunOutput(unittest.TestCase):
     """Test cases for VaultMigrationRunOutput parser."""
 
@@ -91,3 +99,33 @@ class TestVaultMigrationRunOutput(unittest.TestCase):
         output = VaultMigrationRunOutput(1, [])
         assert output.get_roles_run() == []
         assert output.get_failed_role() == ""
+
+    def test_manual_rollback_prints_notice_and_changes_nothing(self):
+        """The manual mode is recognised and its tasks report no change."""
+        output = VaultMigrationRunOutput(2, MANUAL_ROLLBACK_LOG)
+        assert output.get_failed_role() == "vault-to-openbao-migration/03_copy_vault_pv"
+        assert output.get_failure_message().startswith("PVC data-stx-openbao-0 already exists")
+        assert output.get_rollback_mode() == "manual"
+        assert output.has_rollback_changed_system() is False
+        assert output.was_rollback_dispatched() is True
+
+    def test_off_rollback_prints_notice_and_changes_nothing(self):
+        """The off mode is recognised and its tasks report no change."""
+        output = VaultMigrationRunOutput(2, OFF_ROLLBACK_LOG)
+        assert output.get_failed_role() == "vault-to-openbao-migration/03_copy_vault_pv"
+        assert output.get_rollback_mode() == "off"
+        assert output.has_rollback_changed_system() is False
+
+    def test_auto_rollback_reports_changes_and_the_cause_not_the_reraise(self):
+        """The automatic mode changes the system, and the failure is the copy phase task, not the final re-raise task."""
+        output = VaultMigrationRunOutput(2, AUTO_ROLLBACK_LOG)
+        assert output.get_rollback_mode() == "auto"
+        assert output.has_rollback_changed_system() is True
+        assert output.get_failed_task_name() == "A destination PVC that is not a migration clone is not ours to rebind"
+        assert output.get_failed_role() == "vault-to-openbao-migration/03_copy_vault_pv"
+
+    def test_run_without_a_rollback_has_no_mode(self):
+        """A run that did not fail has no rollback mode and no rollback changes."""
+        output = VaultMigrationRunOutput(0, ["TASK [vault-to-openbao-migration/common : Validate variable choices] ***", "ok: [localhost]"])
+        assert output.get_rollback_mode() == ""
+        assert output.has_rollback_changed_system() is False

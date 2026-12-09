@@ -29,6 +29,7 @@ class VaultKeywords(BaseKeyword):
     NAMESPACE = "vault"
     CHART_PATH = "/usr/local/share/applications/helm/vault-[0-9]*"
     SERVER_STATEFULSET = "sva-vault"
+    UNSEAL_SECRET_PREFIX = "cluster-key"
     VAULT_API = "https://sva-vault.vault.svc.cluster.local:8200"
 
     def __init__(self, ssh_connection: SSHConnection, ssh_user_home: str = "/home/sysadmin"):
@@ -90,6 +91,15 @@ class VaultKeywords(BaseKeyword):
             int: The number of persistent volumes.
         """
         return len(self.kubectl_pv.get_pvs().get_pvs_by_claim_namespace(self.NAMESPACE))
+
+    def get_unseal_secret_names(self) -> list[str]:
+        """Get the names of the secrets that hold the Vault unseal key shards and root token.
+
+        Returns:
+            list[str]: The sorted secret names that start with the Vault shard secret prefix.
+        """
+        names = self.kubectl_secrets.get_secret_names(self.NAMESPACE)
+        return sorted(name for name in names if name.startswith(self.UNSEAL_SECRET_PREFIX))
 
     def get_server_replicas(self) -> int:
         """Get the replica count of the Vault server StatefulSet.

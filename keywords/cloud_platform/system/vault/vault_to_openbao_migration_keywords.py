@@ -2,6 +2,7 @@ import time
 
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
+from framework.resources.resource_finder import get_stx_resource_path
 from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals_with_retry
 from keywords.base_keyword import BaseKeyword
@@ -10,6 +11,9 @@ from keywords.cloud_platform.system.application.system_application_list_keywords
 from keywords.cloud_platform.system.vault.objects.vault_migration_run_output import VaultMigrationRunOutput
 from keywords.cloud_platform.system.vault.objects.vault_migration_side_effects_object import VaultMigrationSideEffectsObject
 from keywords.files.file_keywords import FileKeywords
+from keywords.files.yaml_keywords import YamlKeywords
+from keywords.k8s.files.kubectl_file_apply_keywords import KubectlFileApplyKeywords
+from keywords.k8s.namespace.kubectl_create_namespace_keywords import KubectlCreateNamespacesKeywords
 from keywords.k8s.namespace.kubectl_get_namespaces_keywords import KubectlGetNamespacesKeywords
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 from keywords.k8s.pvc.kubectl_get_pvc_keywords import KubectlGetPvcKeywords
@@ -22,6 +26,9 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
     VAULT_NAMESPACE = "vault"
     OPENBAO_NAMESPACE = "openbao"
     MIGRATOR_POD_MARKER = "migrat"
+    OPENBAO_DATA_PVC = "data-stx-openbao-0"
+    UNMANAGED_PVC_TEMPLATE = "resources/cloud_platform/security/vault/unmanaged_openbao_data_pvc.yaml"
+    PHASES_THAT_CHANGE_THE_SYSTEM_TAGS = "phase3,phase4,phase5,rollback"
 
     def __init__(self, ssh_connection: SSHConnection):
         """Initialize the migration keywords.
@@ -73,6 +80,42 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
         """
         return self.get_app_status(app_name) not in ("absent", SystemApplicationStatusEnum.UPLOADED.value)
 
+    def create_unmanaged_openbao_data_pvc(self, storage_class: str) -> None:
+        """Create the OpenBao namespace and a data volume claim that the migration did not create.
+
+        The migration refuses to bind its cloned volume over a claim that is not annotated as one
+        of its own clones, so this makes the first phase that changes the system fail on purpose.
+        The claim is removed with the OpenBao namespace.
+
+        Args:
+            storage_class (str): Storage class of the claim.
+        """
+        KubectlCreateNamespacesKeywords(self.ssh_connection).create_namespace_if_absent(self.OPENBAO_NAMESPACE)
+        remote_file = YamlKeywords(self.ssh_connection).generate_yaml_file_from_template(
+            get_stx_resource_path(self.UNMANAGED_PVC_TEMPLATE),
+            {"pvc_name": self.OPENBAO_DATA_PVC, "namespace": self.OPENBAO_NAMESPACE, "storage_class": storage_class},
+            "unmanaged_openbao_data_pvc.yaml",
+            "/tmp",
+        )
+        try:
+            KubectlFileApplyKeywords(self.ssh_connection).apply_resource_from_yaml(remote_file)
+        finally:
+            self.file_keywords.delete_file(remote_file)
+
+    def get_vault_storage_class(self) -> str:
+        """Get the storage class of the Vault data volume claims.
+
+        Returns:
+            str: The storage class name.
+
+        Raises:
+            KeywordException: If the Vault namespace has no volume claim with a storage class.
+        """
+        storage_class = self.kubectl_pvc.get_storage_class_from_pvcs(self.VAULT_NAMESPACE)
+        if not storage_class:
+            raise KeywordException("No Vault volume claim with a storage class was found")
+        return storage_class
+
     def get_side_effects(self) -> VaultMigrationSideEffectsObject:
         """Take a snapshot of what a migration run leaves in the cluster.
 
@@ -86,7 +129,7 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
         vault_pvcs = sorted((pvc.get_name(), pvc.get_status(), pvc.get_volume()) for pvc in self.kubectl_pvc.get_pvc(namespace=self.VAULT_NAMESPACE).get_pvcs())
         return VaultMigrationSideEffectsObject(migrator_pod_names, self.OPENBAO_NAMESPACE in namespace_names, openbao_pvc_names, vault_pvcs)
 
-    def run_migration_playbook(self, timeout: int = 1800) -> VaultMigrationRunOutput:
+    def run_migration_playbook(self, timeout: int = 1800, rollback_mode: str = "", tags: str = "") -> VaultMigrationRunOutput:
         """Run the migration playbook and return its result without judging it.
 
         The playbook runs detached on the controller and is polled until it finishes. If
@@ -97,6 +140,8 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
 
         Args:
             timeout (int): Maximum seconds to allow the playbook to run.
+            rollback_mode (str): What the playbook does after a failure: "auto", "manual" or "off". Empty keeps the playbook default.
+            tags (str): Comma separated playbook tags to run, for example "phase3,phase4,phase5,rollback". Empty runs every phase.
 
         Returns:
             VaultMigrationRunOutput: The exit code and parsed playbook log.
@@ -106,12 +151,13 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
         """
         if self.is_playbook_running():
             raise KeywordException("A Vault to OpenBao migration playbook is already running; refusing to start a second one")
+        options = (f" --tags {tags}" if tags else "") + (f" -e rollback_mode={rollback_mode}" if rollback_mode else "")
         run_base = f"/tmp/vault_to_openbao_migration_{int(time.time())}"
         run_log = f"{run_base}.log"
         exit_file = f"{run_base}.rc"
         try:
             get_logger().log_info(f"Running the migration playbook, log {run_log}")
-            self.ssh_connection.send(f"nohup sh -c 'cd ~ && ansible-playbook {self.PLAYBOOK_PATH} > {run_log} 2>&1; echo $? > {exit_file}' > /dev/null 2>&1 &")
+            self.ssh_connection.send(f"nohup sh -c 'cd ~ && ansible-playbook {self.PLAYBOOK_PATH}{options} > {run_log} 2>&1; echo $? > {exit_file}' > /dev/null 2>&1 &")
             self.validate_success_return_code(self.ssh_connection)
             validate_equals_with_retry(lambda: self.file_keywords.file_exists(exit_file), True, "The migration playbook must finish", timeout=timeout, polling_sleep_time=5)
             exit_code = int("".join(self.file_keywords.read_file(exit_file)).strip())

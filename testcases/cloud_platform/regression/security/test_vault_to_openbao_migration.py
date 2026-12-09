@@ -7,11 +7,12 @@ depend on any other test and leaves the lab as it found it.
 from pytest import FixtureRequest, mark
 
 from framework.logging.automation_logger import get_logger
-from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_not_equals
+from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_greater_than, validate_list_contains, validate_not_equals, validate_str_contains
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.application.system_application_remove_with_namespace_keywords import SystemApplicationRemoveWithNamespaceKeywords
 from keywords.cloud_platform.system.openbao.openbao_keywords import OpenBaoKeywords
 from keywords.cloud_platform.system.vault.objects.vault_migration_seed_object import VaultMigrationSeedObject
+from keywords.cloud_platform.system.vault.objects.vault_migration_side_effects_object import VaultMigrationSideEffectsObject
 from keywords.cloud_platform.system.vault.vault_keywords import VaultKeywords
 from keywords.cloud_platform.system.vault.vault_migration_data_keywords import VaultMigrationDataKeywords
 from keywords.cloud_platform.system.vault.vault_to_openbao_migration_keywords import VaultToOpenBaoMigrationKeywords
@@ -168,3 +169,181 @@ def test_migration_carries_vault_data_to_openbao(request: FixtureRequest):
     validate_equals(migration.get_app_status(VaultKeywords.APP_NAME), "uploaded", "The migration must remove the Vault application, which leaves it uploaded")
     validate_equals(vault.get_server_pod_count(), 0, "No Vault server pod may remain after the migration")
     validate_equals(migration.get_side_effects().get_vault_pvcs(), baseline.get_vault_pvcs(), "The Vault volume claims must be unchanged")
+
+
+def setup_vault_with_unmanaged_openbao_claim(ssh_connection: object) -> VaultMigrationSideEffectsObject:
+    """Deploy Vault with known data, then create the OpenBao data volume claim that makes the migration fail.
+
+    The first migration phase refuses to start while the OpenBao namespace exists, so the migration is run
+    from the phase that copies the Vault data. That phase binds a clone of the Vault volume over the OpenBao
+    data claim, and stops when a claim of that name exists that it did not create.
+
+    Args:
+        ssh_connection (object): SSH connection to the active controller.
+
+    Returns:
+        VaultMigrationSideEffectsObject: The migration side effects recorded before the migration, with the Vault volume claims.
+    """
+    vault = VaultKeywords(ssh_connection)
+    migration = VaultToOpenBaoMigrationKeywords(ssh_connection)
+    data = VaultMigrationDataKeywords(ssh_connection)
+    seed = VaultMigrationSeedObject()
+
+    get_logger().log_test_case_step("Confirming neither Vault nor OpenBao is deployed")
+    validate_equals(migration.is_app_deployed(VaultKeywords.APP_NAME), False, "The Vault application must not be deployed before the test")
+    validate_equals(vault.is_namespace_present(), False, "The Vault namespace must not exist before the test")
+    validate_equals(migration.is_app_deployed(OpenBaoKeywords.APP_NAME), False, "The OpenBao application must not be deployed before the test")
+
+    get_logger().log_test_case_step("Deploying Vault, storing known data and recording the Vault volume claims")
+    vault.deploy_app()
+    validate_equals(vault.wait_for_unseal(timeout=600), True, "Vault servers must be ready and unsealed after deployment")
+    data.seed_vault(seed)
+    validate_equals(data.read_vault_data(seed).get_secrets(), seed.get_secrets(), "Vault must return the secrets that were stored")
+    baseline = migration.get_side_effects()
+    validate_greater_than(len(baseline.get_vault_pvcs()), 0, "Vault must have volume claims before the migration")
+
+    get_logger().log_test_case_step("Creating an OpenBao data volume claim that the migration did not create")
+    migration.create_unmanaged_openbao_data_pvc(migration.get_vault_storage_class())
+    validate_equals(migration.get_side_effects().get_openbao_pvc_names(), [VaultToOpenBaoMigrationKeywords.OPENBAO_DATA_PVC], "The conflicting claim must exist before the migration")
+    return baseline
+
+
+def teardown_migration_environment():
+    """Remove OpenBao and Vault with their namespaces, whatever state the migration left them in."""
+    get_logger().log_teardown_step("Removing OpenBao and Vault with their namespaces")
+    recovery_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    SystemApplicationRemoveWithNamespaceKeywords(recovery_ssh).remove_app_and_namespace(OpenBaoKeywords.APP_NAME, OpenBaoKeywords.NAMESPACE)
+    VaultKeywords(recovery_ssh).remove_app_and_namespace()
+
+
+@mark.p1
+def test_migration_rollback_auto_restores_vault_and_removes_openbao(request: FixtureRequest):
+    """Test that a failed migration with automatic rollback removes OpenBao and brings Vault back with its data.
+
+    Test Steps:
+        - deploy Vault with known data, record its volume claims, and create an OpenBao data volume claim that the migration did not create
+        - run the migration playbook with automatic rollback and confirm it fails in the phase that copies the Vault data
+        - confirm the rollback ran and changed the system
+        - confirm OpenBao and its namespace are gone, and Vault is applied, ready and unsealed with the same data
+        - confirm the Vault volume claims and unseal key secrets are unchanged
+        - Teardown: remove OpenBao and Vault with their namespaces
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    vault = VaultKeywords(ssh_connection)
+    migration = VaultToOpenBaoMigrationKeywords(ssh_connection)
+    data = VaultMigrationDataKeywords(ssh_connection)
+    seed = VaultMigrationSeedObject()
+    request.addfinalizer(teardown_migration_environment)
+
+    baseline = setup_vault_with_unmanaged_openbao_claim(ssh_connection)
+    original_replicas = vault.get_server_replicas()
+    unseal_secrets = vault.get_unseal_secret_names()
+
+    get_logger().log_test_case_step("Running the migration playbook with automatic rollback")
+    run = migration.run_migration_playbook(rollback_mode="auto", tags=VaultToOpenBaoMigrationKeywords.PHASES_THAT_CHANGE_THE_SYSTEM_TAGS)
+    validate_not_equals(run.get_exit_code(), 0, "The migration playbook must fail while a foreign OpenBao data claim exists")
+    validate_equals(run.get_failed_role(), "vault-to-openbao-migration/03_copy_vault_pv", "The failure must happen in the phase that copies the Vault data")
+    validate_str_contains(run.get_failure_message(), "is not annotated", "The failure must be the refusal to bind over a claim the migration did not create")
+    validate_equals(run.get_rollback_mode(), "auto", "The playbook must dispatch the automatic rollback")
+    validate_equals(run.has_rollback_changed_system(), True, "The automatic rollback must change the system")
+
+    get_logger().log_test_case_step("Confirming OpenBao is removed and Vault is restored with its data")
+    validate_equals(vault.wait_for_unseal(timeout=600), True, "Vault servers must be ready and unsealed after the rollback")
+    validate_equals(migration.get_app_status(VaultKeywords.APP_NAME), "applied", "The Vault application must be applied again")
+    validate_equals(vault.get_ready_server_pod_count(), original_replicas, "Vault must run as many ready servers as before the migration")
+    after = migration.get_side_effects()
+    validate_equals(after.is_openbao_namespace_present(), False, "The rollback must delete the OpenBao namespace")
+    validate_equals(after.get_openbao_pvc_names(), [], "The rollback must remove the OpenBao volume claims")
+    validate_equals(migration.is_app_deployed(OpenBaoKeywords.APP_NAME), False, "The OpenBao application must not be deployed after the rollback")
+    validate_equals(data.read_vault_data(seed).get_secrets(), seed.get_secrets(), "Vault must return the secrets that were stored before the migration")
+
+    get_logger().log_test_case_step("Confirming the Vault volume claims and unseal key secrets are unchanged")
+    validate_equals(after.get_vault_pvcs(), baseline.get_vault_pvcs(), "The Vault volume claims must be unchanged")
+    validate_equals(vault.get_unseal_secret_names(), unseal_secrets, "The Vault unseal key secrets must be unchanged")
+
+
+@mark.p1
+def test_migration_rollback_manual_halts_and_leaves_state(request: FixtureRequest):
+    """Test that a failed migration with manual rollback stops without changing anything further.
+
+    Test Steps:
+        - deploy Vault with known data, record its volume claims, and create an OpenBao data volume claim that the migration did not create
+        - run the migration playbook with manual rollback and confirm it fails in the phase that copies the Vault data
+        - confirm the playbook dispatched the manual mode and the rollback changed nothing
+        - confirm Vault is shut down, the OpenBao namespace and claim are left in place, and the Vault volume claims and unseal key secrets are unchanged
+        - Teardown: remove OpenBao and Vault with their namespaces
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    vault = VaultKeywords(ssh_connection)
+    migration = VaultToOpenBaoMigrationKeywords(ssh_connection)
+    request.addfinalizer(teardown_migration_environment)
+
+    baseline = setup_vault_with_unmanaged_openbao_claim(ssh_connection)
+    unseal_secrets = vault.get_unseal_secret_names()
+
+    get_logger().log_test_case_step("Running the migration playbook with manual rollback")
+    run = migration.run_migration_playbook(rollback_mode="manual", tags=VaultToOpenBaoMigrationKeywords.PHASES_THAT_CHANGE_THE_SYSTEM_TAGS)
+    validate_not_equals(run.get_exit_code(), 0, "The migration playbook must fail while a foreign OpenBao data claim exists")
+    validate_equals(run.get_failed_role(), "vault-to-openbao-migration/03_copy_vault_pv", "The failure must happen in the phase that copies the Vault data")
+    validate_str_contains(run.get_failure_message(), "is not annotated", "The failure must be the refusal to bind over a claim the migration did not create")
+    validate_equals(run.get_rollback_mode(), "manual", "The playbook must dispatch the manual rollback")
+    validate_equals(run.has_rollback_changed_system(), False, "The manual rollback must only print the recovery steps")
+
+    get_logger().log_test_case_step("Confirming the playbook left the system as the failure found it")
+    validate_equals(migration.get_app_status(VaultKeywords.APP_NAME), "uploaded", "The Vault application must stay removed")
+    validate_equals(vault.get_server_pod_count(), 0, "No Vault server pod may run")
+    after = migration.get_side_effects()
+    validate_equals(after.is_openbao_namespace_present(), True, "The OpenBao namespace must be left in place")
+    validate_equals(after.get_openbao_pvc_names(), [VaultToOpenBaoMigrationKeywords.OPENBAO_DATA_PVC], "The conflicting claim must be left in place")
+
+    get_logger().log_test_case_step("Confirming the Vault volume claims and unseal key secrets are unchanged")
+    validate_equals(after.get_vault_pvcs(), baseline.get_vault_pvcs(), "The Vault volume claims must be unchanged")
+    validate_equals(vault.get_unseal_secret_names(), unseal_secrets, "The Vault unseal key secrets must be unchanged")
+
+
+@mark.p1
+def test_migration_rollback_off_leaves_state_for_inspection(request: FixtureRequest):
+    """Test that a failed migration with rollback switched off leaves the partial state for inspection.
+
+    Test Steps:
+        - deploy Vault with known data, record its volume claims, and create an OpenBao data volume claim that the migration did not create
+        - run the migration playbook with rollback off and confirm it fails in the phase that copies the Vault data
+        - confirm the playbook dispatched the off mode and the rollback changed nothing
+        - confirm Vault is shut down, the OpenBao namespace and claim are left in place, and the Vault volume claims and unseal key secrets are unchanged
+        - Teardown: remove OpenBao and Vault with their namespaces
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    vault = VaultKeywords(ssh_connection)
+    migration = VaultToOpenBaoMigrationKeywords(ssh_connection)
+    request.addfinalizer(teardown_migration_environment)
+
+    baseline = setup_vault_with_unmanaged_openbao_claim(ssh_connection)
+    unseal_secrets = vault.get_unseal_secret_names()
+
+    get_logger().log_test_case_step("Running the migration playbook with rollback off")
+    run = migration.run_migration_playbook(rollback_mode="off", tags=VaultToOpenBaoMigrationKeywords.PHASES_THAT_CHANGE_THE_SYSTEM_TAGS)
+    validate_not_equals(run.get_exit_code(), 0, "The migration playbook must fail while a foreign OpenBao data claim exists")
+    validate_equals(run.get_failed_role(), "vault-to-openbao-migration/03_copy_vault_pv", "The failure must happen in the phase that copies the Vault data")
+    validate_str_contains(run.get_failure_message(), "is not annotated", "The failure must be the refusal to bind over a claim the migration did not create")
+    validate_equals(run.get_rollback_mode(), "off", "The playbook must dispatch the off mode")
+    validate_equals(run.has_rollback_changed_system(), False, "With rollback off the playbook must not change the system after the failure")
+
+    get_logger().log_test_case_step("Confirming the partial state is left for inspection")
+    validate_equals(migration.get_app_status(VaultKeywords.APP_NAME), "uploaded", "The Vault application must stay removed")
+    validate_equals(vault.get_server_pod_count(), 0, "No Vault server pod may run")
+    after = migration.get_side_effects()
+    validate_equals(after.is_openbao_namespace_present(), True, "The OpenBao namespace must be left in place")
+    validate_equals(after.get_openbao_pvc_names(), [VaultToOpenBaoMigrationKeywords.OPENBAO_DATA_PVC], "The conflicting claim must be left in place")
+
+    get_logger().log_test_case_step("Confirming the Vault volume claims and unseal key secrets are unchanged")
+    validate_equals(after.get_vault_pvcs(), baseline.get_vault_pvcs(), "The Vault volume claims must be unchanged")
+    validate_equals(vault.get_unseal_secret_names(), unseal_secrets, "The Vault unseal key secrets must be unchanged")
