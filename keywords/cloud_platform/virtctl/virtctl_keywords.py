@@ -2,6 +2,7 @@
 
 import os
 import re
+import shlex
 from typing import Optional
 
 from config.configuration_manager import ConfigurationManager
@@ -156,6 +157,49 @@ class VirtctlKeywords(BaseKeyword):
         self._ssh_connection.send_expect_prompts(f"virtctl console {vm_name}{namespace_flag}", prompts)
         self.validate_success_return_code(self._ssh_connection)
         get_logger().log_info(f"VM {vm_name} console is accessible")
+
+    def is_vm_console_accessible(self, vm_name: str, namespace: str = "default", attempt_timeout_seconds: int = 15) -> bool:
+        """Return True when the VM console connects, False while it is not reachable yet.
+
+        Connects to the VM console with a bounded per-attempt timeout that auto-detaches,
+        and reports whether the console reached 'Successfully connected'. Unlike
+        verify_vm_console_accessible, a console that is not reachable yet returns False
+        instead of raising, so it can be driven by a retry/poll loop: right after a VM starts
+        (or after a virt-handler restart) the virt-api console endpoint can briefly return
+        'connection refused'. The console output is logged in that case. Failures that a
+        retry cannot fix (virtctl not installed or not on PATH, or the VM does not exist)
+        raise at once.
+
+        Args:
+            vm_name (str): Name of the VM to connect to.
+            namespace (str): Namespace of the VM. Defaults to 'default'.
+            attempt_timeout_seconds (int): Per-attempt timeout bounding the console connect. Defaults to 15.
+
+        Returns:
+            bool: True if the console reported 'Successfully connected', otherwise False.
+
+        Raises:
+            KeywordException: If virtctl cannot be run or the VM is not found.
+        """
+        namespace_flag = f" -n {namespace}" if namespace != "default" else ""
+        # Run under a login shell ('bash -lc') so ~/bin (where virtctl is installed) is on PATH;
+        # a non-login shell does not include it, and /usr is read-only on some builds so virtctl
+        # cannot be linked into /usr/bin. 'timeout' bounds the attempt and auto-detaches (it
+        # exits 124 when it ends a connected session, so success is read from the output).
+        console_cmd = f"timeout {attempt_timeout_seconds} virtctl console{namespace_flag} {vm_name} </dev/null 2>&1"
+        cmd = f"bash -lc {shlex.quote(export_k8s_config(console_cmd))}"
+        output = self._ssh_connection.send(cmd)
+        rc = self._ssh_connection.get_return_code()
+        output_text = "\n".join(output) if isinstance(output, list) else str(output)
+        if "Successfully connected" in output_text:
+            get_logger().log_info(f"virtctl console to {vm_name} connected")
+            return True
+        # 126/127: 'timeout' could not run virtctl (not installed or not on PATH). A missing VM
+        # is reported as '"<name>" not found'. Neither is transient, so fail now instead of polling.
+        if rc in (126, 127) or f'"{vm_name}" not found' in output_text:
+            raise KeywordException(f"virtctl console to {vm_name} cannot connect (rc={rc}): {output_text.strip()}")
+        get_logger().log_warning(f"virtctl console to {vm_name} not connected yet (rc={rc}); output: {output_text.strip()}")
+        return False
 
     def check_vm_cpu_count(self, vm_name: str, expected_cpus: int, username: str = "cirros", password: str = "gocubsgo", namespace: str = "default") -> None:
         """

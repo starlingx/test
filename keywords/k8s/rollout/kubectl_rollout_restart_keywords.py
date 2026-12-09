@@ -30,3 +30,36 @@ class KubectlRolloutRestartKeywords(K8sBaseKeyword):
         self.validate_success_return_code(self.ssh_connection)
 
         return output
+
+    def rollout_restart_daemonset(self, namespace: str, daemonset_name: str) -> str:
+        """Restart a specific daemonset in the given namespace using rollout restart.
+
+        Args:
+            namespace (str): The namespace containing the daemonset.
+            daemonset_name (str): The name of the daemonset to restart.
+
+        Returns:
+            str: The output from the kubectl rollout restart command.
+        """
+        cmd = f"kubectl -n {namespace} rollout restart daemonset {daemonset_name}"
+        output = self.ssh_connection.send(self.k8s_config.export(cmd))
+        self.validate_success_return_code(self.ssh_connection)
+
+        return output
+
+    def rollout_status_daemonset(self, namespace: str, daemonset_name: str, timeout_seconds: int = 180) -> str:
+        """Wait for a daemonset rollout to complete in the given namespace.
+
+        Args:
+            namespace (str): The namespace containing the daemonset.
+            daemonset_name (str): The name of the daemonset to wait on.
+            timeout_seconds (int): Seconds to wait for the rollout to finish. Defaults to 180.
+
+        Returns:
+            str: The output from the kubectl rollout status command.
+        """
+        cmd = f"kubectl -n {namespace} rollout status daemonset {daemonset_name} --timeout={timeout_seconds}s"
+        output = self.ssh_connection.send(self.k8s_config.export(cmd))
+        self.validate_success_return_code(self.ssh_connection)
+
+        return output
