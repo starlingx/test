@@ -30,6 +30,8 @@ class VaultKeywords(BaseKeyword):
     CHART_PATH = "/usr/local/share/applications/helm/vault-[0-9]*"
     SERVER_STATEFULSET = "sva-vault"
     UNSEAL_SECRET_PREFIX = "cluster-key"
+    HELM_RELEASES = ("vault", "vault-manager")
+    WORKLOADS = (("statefulset", "sva-vault"), ("statefulset", "sva-vault-manager-3"), ("deployment", "sva-vault-agent-injector"))
     VAULT_API = "https://sva-vault.vault.svc.cluster.local:8200"
 
     def __init__(self, ssh_connection: SSHConnection, ssh_user_home: str = "/home/sysadmin"):
@@ -100,6 +102,29 @@ class VaultKeywords(BaseKeyword):
         """
         names = self.kubectl_secrets.get_secret_names(self.NAMESPACE)
         return sorted(name for name in names if name.startswith(self.UNSEAL_SECRET_PREFIX))
+
+    def get_suspended_helm_releases(self) -> list[str]:
+        """Get the Vault HelmReleases that are suspended.
+
+        Returns:
+            list[str]: The names of the Vault and Vault manager HelmReleases whose ``spec.suspend`` is true.
+        """
+        suspended = []
+        for name in self.HELM_RELEASES:
+            if self.kubectl_resource.get_resource_field("helmrelease", name, "{.spec.suspend}", namespace=self.NAMESPACE) == "true":
+                suspended.append(name)
+        return suspended
+
+    def get_workload_replicas(self) -> dict[str, int]:
+        """Get the replica count of every Vault workload: the servers, the manager and the agent injector.
+
+        Returns:
+            dict[str, int]: The replica count by workload name.
+        """
+        replicas = {}
+        for kind, name in self.WORKLOADS:
+            replicas[name] = int(self.kubectl_resource.get_resource_field(kind, name, "{.spec.replicas}", namespace=self.NAMESPACE) or 0)
+        return replicas
 
     def get_server_replicas(self) -> int:
         """Get the replica count of the Vault server StatefulSet.

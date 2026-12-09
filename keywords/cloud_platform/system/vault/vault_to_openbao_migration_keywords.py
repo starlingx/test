@@ -129,7 +129,7 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
         vault_pvcs = sorted((pvc.get_name(), pvc.get_status(), pvc.get_volume()) for pvc in self.kubectl_pvc.get_pvc(namespace=self.VAULT_NAMESPACE).get_pvcs())
         return VaultMigrationSideEffectsObject(migrator_pod_names, self.OPENBAO_NAMESPACE in namespace_names, openbao_pvc_names, vault_pvcs)
 
-    def run_migration_playbook(self, timeout: int = 1800, rollback_mode: str = "", tags: str = "") -> VaultMigrationRunOutput:
+    def run_migration_playbook(self, timeout: int = 1800, rollback_mode: str = "", tags: str = "", vault_final_state: str = "") -> VaultMigrationRunOutput:
         """Run the migration playbook and return its result without judging it.
 
         The playbook runs detached on the controller and is polled until it finishes. If
@@ -142,6 +142,7 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
             timeout (int): Maximum seconds to allow the playbook to run.
             rollback_mode (str): What the playbook does after a failure: "auto", "manual" or "off". Empty keeps the playbook default.
             tags (str): Comma separated playbook tags to run, for example "phase3,phase4,phase5,rollback". Empty runs every phase.
+            vault_final_state (str): What the migration leaves of Vault: "removed" or "suspended". Empty keeps the playbook default.
 
         Returns:
             VaultMigrationRunOutput: The exit code and parsed playbook log.
@@ -151,7 +152,7 @@ class VaultToOpenBaoMigrationKeywords(BaseKeyword):
         """
         if self.is_playbook_running():
             raise KeywordException("A Vault to OpenBao migration playbook is already running; refusing to start a second one")
-        options = (f" --tags {tags}" if tags else "") + (f" -e rollback_mode={rollback_mode}" if rollback_mode else "")
+        options = (f" --tags {tags}" if tags else "") + (f" -e rollback_mode={rollback_mode}" if rollback_mode else "") + (f" -e vault_final_state={vault_final_state}" if vault_final_state else "")
         run_base = f"/tmp/vault_to_openbao_migration_{int(time.time())}"
         run_log = f"{run_base}.log"
         exit_file = f"{run_base}.rc"

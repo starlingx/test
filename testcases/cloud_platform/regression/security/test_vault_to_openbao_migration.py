@@ -347,3 +347,70 @@ def test_migration_rollback_off_leaves_state_for_inspection(request: FixtureRequ
     get_logger().log_test_case_step("Confirming the Vault volume claims and unseal key secrets are unchanged")
     validate_equals(after.get_vault_pvcs(), baseline.get_vault_pvcs(), "The Vault volume claims must be unchanged")
     validate_equals(vault.get_unseal_secret_names(), unseal_secrets, "The Vault unseal key secrets must be unchanged")
+
+
+@mark.p2
+def test_migration_can_leave_vault_suspended(request: FixtureRequest):
+    """Test that a migration asked to suspend Vault leaves it applied but stopped, with its volumes in place.
+
+    The default is to remove the Vault application. When asked to suspend it, the migration keeps the
+    application applied, suspends its HelmReleases and scales every Vault workload to zero, so Vault can
+    be resumed or inspected on its original volumes.
+
+    Test Steps:
+        - confirm neither Vault nor OpenBao is deployed, then deploy Vault, store known data and record its volume claims
+        - run the migration playbook asking for Vault to be suspended and confirm it succeeds and runs every phase
+        - confirm OpenBao is applied, ready and holds the same data as Vault did
+        - confirm the Vault application is still applied, its HelmReleases are suspended, every Vault workload has no replicas and no Vault pod runs
+        - confirm the Vault volume claims and unseal key secrets are unchanged
+        - Teardown: remove OpenBao and Vault with their namespaces
+
+    Args:
+        request (FixtureRequest): Pytest request fixture for teardown management.
+    """
+    ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
+    vault = VaultKeywords(ssh_connection)
+    openbao = OpenBaoKeywords(ssh_connection)
+    migration = VaultToOpenBaoMigrationKeywords(ssh_connection)
+    data = VaultMigrationDataKeywords(ssh_connection)
+    seed = VaultMigrationSeedObject()
+
+    get_logger().log_test_case_step("Confirming neither Vault nor OpenBao is deployed")
+    validate_equals(migration.is_app_deployed(VaultKeywords.APP_NAME), False, "The Vault application must not be deployed before the test")
+    validate_equals(vault.is_namespace_present(), False, "The Vault namespace must not exist before the test")
+    validate_equals(migration.is_app_deployed(OpenBaoKeywords.APP_NAME), False, "The OpenBao application must not be deployed before the test")
+    request.addfinalizer(teardown_migration_environment)
+
+    get_logger().log_test_case_step("Deploying Vault, storing known data and recording the Vault volume claims")
+    vault.deploy_app()
+    validate_equals(vault.wait_for_unseal(timeout=600), True, "Vault servers must be ready and unsealed after deployment")
+    vault_replicas = vault.get_server_replicas()
+    validate_greater_than(vault_replicas, 0, "Vault must run at least one server")
+    data.seed_vault(seed)
+    vault_data = data.read_vault_data(seed)
+    validate_equals(vault_data.get_secrets(), seed.get_secrets(), "Vault must return the secrets that were stored")
+    baseline = migration.get_side_effects()
+    validate_greater_than(len(baseline.get_vault_pvcs()), 0, "Vault must have volume claims before the migration")
+    unseal_secrets = vault.get_unseal_secret_names()
+
+    get_logger().log_test_case_step("Running the migration playbook asking for Vault to be suspended")
+    run = migration.run_migration_playbook(vault_final_state="suspended")
+    validate_equals(run.get_failure_message(), "", "The migration playbook must not end in a failed task")
+    validate_equals(run.get_exit_code(), 0, "The migration playbook must succeed")
+    validate_equals(run.get_phases_not_run(), [], "Every migration phase must have run")
+
+    get_logger().log_test_case_step("Confirming OpenBao is applied, ready and holds the same data as Vault did")
+    validate_equals(migration.get_app_status(OpenBaoKeywords.APP_NAME), "applied", "The OpenBao application must be applied")
+    validate_equals(openbao.wait_for_unseal(timeout=300), True, "OpenBao servers must be ready and unsealed")
+    validate_equals(openbao.get_server_replica_counts(), (vault_replicas, vault_replicas), "OpenBao must run as many ready servers as Vault did")
+    validate_equals(vault_data.get_differences_from(data.read_openbao_data(seed)), [], "OpenBao must hold every mount, policy, secret and role that Vault held")
+
+    get_logger().log_test_case_step("Confirming Vault is left applied but suspended and stopped")
+    validate_equals(migration.get_app_status(VaultKeywords.APP_NAME), "applied", "The Vault application must stay applied when it is suspended, not removed")
+    validate_equals(vault.get_suspended_helm_releases(), list(VaultKeywords.HELM_RELEASES), "The Vault and Vault manager HelmReleases must be suspended")
+    validate_equals(sum(vault.get_workload_replicas().values()), 0, "Every Vault workload must be scaled to zero")
+    validate_equals(vault.get_server_pod_count(), 0, "No Vault server pod may run")
+
+    get_logger().log_test_case_step("Confirming the Vault volume claims and unseal key secrets are unchanged")
+    validate_equals(migration.get_side_effects().get_vault_pvcs(), baseline.get_vault_pvcs(), "The Vault volume claims must be unchanged")
+    validate_equals(vault.get_unseal_secret_names(), unseal_secrets, "The Vault unseal key secrets must be unchanged")
