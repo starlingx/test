@@ -1,3 +1,4 @@
+import ipaddress
 from typing import Dict
 
 from config.configuration_manager import ConfigurationManager
@@ -67,6 +68,7 @@ class SystemAddrpoolListOutput:
                         value["controller0_address"],
                         value["controller1_address"],
                         value["gateway_address"],
+                        value.get("prefix"),
                     )
                 )
             else:
@@ -95,6 +97,23 @@ class SystemAddrpoolListOutput:
         if not addrpools:
             raise KeywordException(f"No addrpool with name {name} was found.")
         return addrpools[0].get_floating_address()
+
+    def is_address_in_pool(self, name: str, address: str) -> bool:
+        """
+        Checks whether an address belongs to the subnet of an address pool.
+
+        Args:
+            name (str): the name, or part of the name, of the desired addrpool
+            address (str): the IP address to check
+
+        Returns:
+            bool: True if the address is inside the pool subnet.
+        """
+        addrpools = [pool for pool in self.system_addrpool if name in pool.get_name()]
+        if not addrpools:
+            raise KeywordException(f"No addrpool with name {name} was found.")
+        ip_address = ipaddress.ip_address(address)
+        return any(ip_address in ipaddress.ip_network(f"{pool.get_network()}/{pool.get_prefix()}", strict=False) for pool in addrpools)
 
     def get_gateway_address_by_name(self, name: str) -> str:
         """
