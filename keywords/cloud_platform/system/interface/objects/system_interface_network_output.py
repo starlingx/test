@@ -39,6 +39,17 @@ class SystemInterfaceNetworkOutput:
         excluded = {item.get_interface_name() for item in self.interface_networks if item.get_network_name() == network_name}
         return sorted({item.get_interface_name() for item in self.interface_networks} - excluded)
 
+    def get_network_names_on_interface(self, interface_name: str) -> List[str]:
+        """Get the networks assigned to one interface.
+
+        Args:
+            interface_name (str): Interface name, for example 'lo'.
+
+        Returns:
+            List[str]: Network names assigned to that interface, in output order. Empty if none.
+        """
+        return [item.get_network_name() for item in self.interface_networks if item.get_interface_name() == interface_name]
+
     def has_network(self, network_name: str) -> bool:
         """Check whether a network is assigned to any interface.
 

@@ -1,10 +1,27 @@
-from typing import Dict
+from typing import Dict, List
 
 
 class DeploymentAssets:
     """
     Class for DeploymentAssets object
     """
+
+    # Playbook variables that 'migrate_sx_to_dx.yml' always needs. The admin and storage networks
+    # (admin_*, storage_*) are only needed when those networks are configured, so they are optional.
+    SX_TO_DX_REQUIRED_OVERRIDES = (
+        "external_oam_node_0_address",
+        "external_oam_node_1_address",
+        "external_oam_addrpool_name",
+        "management_node_0_address",
+        "management_node_1_address",
+        "management_addrpool_name",
+        "cluster_host_node_0_address",
+        "cluster_host_node_1_address",
+        "cluster_host_addrpool_name",
+        "pxeboot_node_0_address",
+        "pxeboot_node_1_address",
+        "pxeboot_addrpool_name",
+    )
 
     def __init__(self, controller_name: str, deployment_assets_dict: Dict[str, str]):
         """
@@ -48,6 +65,17 @@ class DeploymentAssets:
         if "prestage_images_file" in deployment_assets_dict:
             self.prestage_images_file = deployment_assets_dict["prestage_images_file"]
 
+        # Size in GiB of the Rook-Ceph floating monitor ('ceph-float') added after the migration, when the subcloud uses Rook-Ceph.
+        self.rook_ceph_floating_monitor_size = None
+        if "rook_ceph_floating_monitor_size" in deployment_assets_dict:
+            self.rook_ceph_floating_monitor_size = int(deployment_assets_dict["rook_ceph_floating_monitor_size"])
+
+        # Non-secret playbook variables for 'migrate_sx_to_dx.yml' (node addresses and address pool names).
+        # They live here, not in the lab config, because the lab capability scanner rewrites the lab config.
+        self.sx_to_dx_migration_overrides = {}
+        if "sx_to_dx_migration_overrides" in deployment_assets_dict:
+            self.sx_to_dx_migration_overrides = dict(deployment_assets_dict["sx_to_dx_migration_overrides"] or {})
+
         # Path to the shared JCNR cloud-init-config bundle; set only for a JCNR
         # enrollment.
         self.cloud_init_config_dir = None
@@ -90,6 +118,35 @@ class DeploymentAssets:
         Returns (str): deployment_config_file
         """
         return self.deployment_config_file.strip()
+
+    def get_rook_ceph_floating_monitor_size(self) -> int:
+        """Getter for the size of the Rook-Ceph floating monitor to add after the AIO-SX to AIO-DX migration.
+
+        Returns:
+            int: The size in GiB, or None if not configured.
+        """
+        return self.rook_ceph_floating_monitor_size
+
+    def get_sx_to_dx_migration_overrides(self) -> Dict[str, str]:
+        """Getter for the non-secret playbook variables of the AIO-SX to AIO-DX migration.
+
+        Returns:
+            Dict[str, str]: A copy of the overrides, such as external_oam_node_0_address or management_addrpool_name.
+        """
+        return dict(self.sx_to_dx_migration_overrides)
+
+    def get_missing_sx_to_dx_migration_keys(self) -> List[str]:
+        """Get the settings that are required for the AIO-SX to AIO-DX migration but not configured.
+
+        Returns:
+            List[str]: Names of the missing settings. Empty if everything required is configured.
+        """
+        missing = []
+        for key in self.SX_TO_DX_REQUIRED_OVERRIDES:
+            value = self.sx_to_dx_migration_overrides.get(key)
+            if not value or not str(value).strip():
+                missing.append(f"sx_to_dx_migration_overrides.{key}")
+        return missing
 
     def get_install_file(self) -> str:
         """

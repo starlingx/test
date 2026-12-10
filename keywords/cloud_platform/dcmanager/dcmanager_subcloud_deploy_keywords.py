@@ -141,12 +141,15 @@ class DCManagerSubcloudDeployKeywords(BaseKeyword):
             dc_manager_sc_list_kw = DcManagerSubcloudListKeywords(self.ssh_connection)
             dc_manager_sc_list_kw.validate_subcloud_status(subcloud_name, success_status)
 
-    def dcmanager_subcloud_deploy_config(self, subcloud_name: str, wait_for_status: bool = True):
+    def dcmanager_subcloud_deploy_config(self, subcloud_name: str, wait_for_status: bool = True, deploy_config_file: Optional[str] = None):
         """Configures the subcloud using 'dcmanager subcloud deploy config'.
 
         Args:
             subcloud_name (str): a str name for the subcloud.
             wait_for_status (bool): wheteher to check for status or not default is True
+            deploy_config_file (Optional[str]): Deployment config file to apply instead of the subcloud's
+                default one from the deployment assets. For the AIO-SX to AIO-DX migration this is the
+                AIO-DX file, which must only contain the changes for controller-1.
         """
         # Get the subcloud config
         deployment_assets_config = ConfigurationManager.get_deployment_assets_config()
@@ -154,7 +157,7 @@ class DCManagerSubcloudDeployKeywords(BaseKeyword):
         sc_assets = deployment_assets_config.get_subcloud_deployment_assets(subcloud_name)
 
         admin_creds = sc_config.get_admin_credentials()
-        deploy_file = sc_assets.get_deployment_config_file()
+        deploy_file = deploy_config_file or sc_assets.get_deployment_config_file()
 
         # Execute the command
         cmd = f"dcmanager subcloud deploy config {subcloud_name} --sysadmin-password {admin_creds.get_password()} --deploy-config {deploy_file} "

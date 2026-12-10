@@ -1,16 +1,22 @@
+import json
 import shlex
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from config.configuration_manager import ConfigurationManager
 from framework.logging.automation_logger import get_logger
+from framework.validation.validation import validate_equals
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.ansible_playbook.object.ansible_playbook_backup_restore_output import AnsiblePlaybookBackUpRestoreOutput
+from keywords.cloud_platform.ansible_playbook.object.ansible_playbook_recap_output import AnsiblePlaybookRecapOutput
 from keywords.cloud_platform.ansible_playbook.object.backup_size_estimation_object import BackupSizeEstimationObject
 from keywords.cloud_platform.ansible_playbook.object.backup_size_estimation_output import BackupSizeEstimationOutput
+from keywords.files.file_keywords import FileKeywords
 
 
 class AnsiblePlaybookKeywords(BaseKeyword):
     """Provides keyword functions for ansible playbook commands."""
+
+    MIGRATE_SX_TO_DX_PLAYBOOK_PATH = "/usr/share/ansible/stx-ansible/playbooks/migrate_sx_to_dx.yml"
 
     def __init__(self, ssh_connection: str):
         """Initializes AnsiblePlaybookKeywords with an SSH connection.
@@ -174,3 +180,55 @@ class AnsiblePlaybookKeywords(BaseKeyword):
         if not backup_tarball_path:
             return
         self.ssh_connection.send_as_sudo_non_interactive(f"rm -f {shlex.quote(backup_tarball_path)}")
+
+    def ansible_playbook_migrate_sx_to_dx(
+        self,
+        subcloud_name: str,
+        network_overrides: Dict[str, str],
+        subcloud_ssh_password: str,
+        vault_password: str,
+        timeout: int = 1800,
+    ) -> None:
+        """Migrate an AIO-SX subcloud to AIO-DX with the 'migrate_sx_to_dx.yml' playbook.
+
+        Must run on the active controller of the system controller. The overrides file (network
+        settings plus the subcloud ssh and sudo password) is written over SFTP, encrypted with
+        ansible-vault and removed afterwards, so no password is part of a logged command line.
+        The playbook locks controller-0, converts the subcloud to a single-controller AIO-DX and
+        unlocks it. The second controller is installed afterwards with
+        'dcmanager subcloud deploy config'.
+
+        Args:
+            subcloud_name (str): Name of the subcloud, used as the ansible inventory host.
+            network_overrides (Dict[str, str]): Non-secret playbook variables, such as
+                external_oam_node_0_address, external_oam_addrpool_name, management_node_1_address or
+                pxeboot_addrpool_name. The existing floating addresses are kept by the playbook.
+            subcloud_ssh_password (str): sysadmin password of the subcloud, used by ansible for ssh and sudo.
+            vault_password (str): Password used to encrypt and decrypt the overrides file.
+            timeout (int): Seconds to wait for the playbook, including the controller-0 reset. Defaults to 1800.
+        """
+        overrides = dict(network_overrides)
+        overrides["ansible_ssh_pass"] = subcloud_ssh_password
+        overrides["ansible_become_pass"] = subcloud_ssh_password
+        file_keywords = FileKeywords(self.ssh_connection)
+        overrides_file = None
+        vault_password_file = None
+        try:
+            overrides_file = file_keywords.write_secret_file(secret=json.dumps(overrides))
+            vault_password_file = file_keywords.write_secret_file(secret=vault_password)
+
+            get_logger().log_info(f"Encrypting the migration overrides for '{subcloud_name}' with ansible-vault")
+            self.ssh_connection.send(f"ansible-vault encrypt --vault-password-file {shlex.quote(vault_password_file)} {shlex.quote(overrides_file)}")
+            validate_equals(self.ssh_connection.get_return_code(), 0, "ansible-vault encrypt of the migration overrides succeeded")
+
+            get_logger().log_info(f"Running {self.MIGRATE_SX_TO_DX_PLAYBOOK_PATH} for '{subcloud_name}'")
+            command = f"ansible-playbook {self.MIGRATE_SX_TO_DX_PLAYBOOK_PATH} --vault-password-file {shlex.quote(vault_password_file)} -e @{shlex.quote(overrides_file)} -i {shlex.quote(subcloud_name + ',')} -v"
+            cmd_out = self.ssh_connection.send(command, command_timeout=timeout, reconnect_timeout=timeout)
+            validate_equals(self.ssh_connection.get_return_code(), 0, f"{self.MIGRATE_SX_TO_DX_PLAYBOOK_PATH} return code")
+
+            recap = AnsiblePlaybookRecapOutput(cmd_out)
+            validate_equals(recap.is_successful(), True, f"{self.MIGRATE_SX_TO_DX_PLAYBOOK_PATH} recap has no failed or unreachable hosts")
+        finally:
+            for secret_file in (overrides_file, vault_password_file):
+                if secret_file:
+                    file_keywords.remove_secret_file(secret_file)

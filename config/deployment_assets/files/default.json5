@@ -14,6 +14,32 @@
             "prestage_images_file": "/home/sysadmin/xx.xx_images.lst"
         }
     },
+	// AIO-SX to AIO-DX subcloud migration test (testcases/cloud_platform/regression/dc/migration):
+	// the subcloud used by the test needs the keys below in addition to the ones it already has.
+	// It must also be declared as a Duplex subcloud, with both controllers, in the lab config, and its standard
+	// bootstrap_file, deployment_config_file and install_file must describe an AIO-DX deployment. The test generates, at
+	// run time, the AIO-SX files and the deployment config that only adds controller-1 from those files, so they are not
+	// configured here.
+	// They are kept here, and not in the lab config, because the lab capability scanner rewrites the lab config.
+	//
+	//     "rook_ceph_floating_monitor_size": 20,  // GiB; required when the subcloud uses Rook-Ceph (the floating monitor is added after the migration)
+	//     "sx_to_dx_migration_overrides": {
+	//         "external_oam_node_0_address": "10.10.10.13",
+	//         "external_oam_node_1_address": "10.10.10.14",
+	//         "external_oam_addrpool_name": "oam-ipv4",
+	//         "management_node_0_address": "192.168.204.3",
+	//         "management_node_1_address": "192.168.204.4",
+	//         "management_addrpool_name": "management-ipv4",
+	//         "cluster_host_node_0_address": "192.168.206.2",
+	//         "cluster_host_node_1_address": "192.168.206.3",
+	//         "cluster_host_addrpool_name": "cluster-host-subnet-ipv4",
+	//         "pxeboot_node_0_address": "169.254.202.2",
+	//         "pxeboot_node_1_address": "169.254.202.3",
+	//         "pxeboot_addrpool_name": "pxeboot",
+	//         // Only when the admin and/or storage networks are configured:
+	//         // "admin_node_0_address": "192.168.210.3", "admin_node_1_address": "192.168.210.4", "admin_addrpool_name": "admin-ipv4",
+	//         // "storage_node_0_address": "10.10.20.2", "storage_node_1_address": "10.10.20.3", "storage_addrpool_name": "storage-pool",
+	//     },
 	"subclouds" : {
 		"subcloud1": {
 			"bootstrap_file": "/home/sysadmin/subcloud-1/subcloud1-bootstrap-values.yaml",

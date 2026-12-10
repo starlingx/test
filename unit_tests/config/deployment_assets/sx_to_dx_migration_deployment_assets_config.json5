@@ -1,0 +1,76 @@
+{
+
+	// File used for unit testing the AIO-SX to AIO-DX migration settings.
+
+	"controller" : {
+		"controller-0" : {
+			deployment_config_file: "/home/sysadmin/deployment-config.yaml",
+		},
+	},
+
+	"subclouds" : {
+
+		// Fully configured for the migration (admin and storage networks are not used).
+		"subcloud1": {
+			bootstrap_file: "/home/sysadmin/bootstrap-values-subcloud1.yml",
+			deployment_config_file: "/home/sysadmin/deployment-config-subcloud1.yaml",
+			install_file: "/home/sysadmin/install-values-subcloud1.yml",
+			rook_ceph_floating_monitor_size: 20,
+			sx_to_dx_migration_overrides: {
+				external_oam_node_0_address: "10.10.10.13",
+				external_oam_node_1_address: "10.10.10.14",
+				external_oam_addrpool_name: "oam-ipv4",
+				management_node_0_address: "192.168.204.3",
+				management_node_1_address: "192.168.204.4",
+				management_addrpool_name: "management-ipv4",
+				cluster_host_node_0_address: "192.168.206.2",
+				cluster_host_node_1_address: "192.168.206.3",
+				cluster_host_addrpool_name: "cluster-host-subnet-ipv4",
+				pxeboot_node_0_address: "169.254.202.2",
+				pxeboot_node_1_address: "169.254.202.3",
+				pxeboot_addrpool_name: "pxeboot",
+				admin_node_0_address: "192.168.210.3",
+				admin_node_1_address: "192.168.210.4",
+				admin_addrpool_name: "admin-ipv4",
+			},
+		},
+
+		// Missing the pxeboot playbook overrides.
+		"subcloud2": {
+			deployment_config_file: "/home/sysadmin/deployment-config-subcloud2.yaml",
+			sx_to_dx_migration_overrides: {
+				external_oam_node_0_address: "10.10.20.13",
+				external_oam_node_1_address: "10.10.20.14",
+				external_oam_addrpool_name: "oam-ipv4",
+				management_node_0_address: "192.168.204.3",
+				management_node_1_address: "192.168.204.4",
+				management_addrpool_name: "management-ipv4",
+				cluster_host_node_0_address: "192.168.206.2",
+				cluster_host_node_1_address: "192.168.206.3",
+				cluster_host_addrpool_name: "cluster-host-subnet-ipv4",
+			},
+		},
+
+		// Missing the playbook overrides.
+		"subcloud3": {
+			deployment_config_file: "/home/sysadmin/deployment-config-subcloud3.yaml",
+		},
+
+		// Incomplete / blank overrides.
+		"subcloud4": {
+			deployment_config_file: "/home/sysadmin/deployment-config-subcloud4.yaml",
+			sx_to_dx_migration_overrides: {
+				external_oam_node_0_address: "10.10.40.13",
+				external_oam_node_1_address: "  ",
+				management_node_0_address: "192.168.204.3",
+			},
+		},
+
+		// Nothing related to the migration.
+		"subcloud5": {
+			deployment_config_file: "/home/sysadmin/deployment-config-subcloud5.yaml",
+		},
+
+	},
+
+}
