@@ -23,7 +23,7 @@ from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 NFD_NAMESPACE = "node-feature-discovery"
 
 
-FEATURE_NODE_LABEL_PREFIX = "feature.node"
+FEATURE_NODE_LABEL_PREFIX = "feature.node.kubernetes.io/"
 
 # Feature labels that are not a stable property of the node and therefore must
 # not be required to come back after a reboot. On StarlingX the ceph-common
@@ -83,6 +83,7 @@ def feature_node_labels_restored(ssh_connection: SSHConnection, expected_label_k
         expected_stable = node_label_keys - VOLATILE_FEATURE_NODE_LABELS
         current_stable = current_label_keys.get(node_name, set()) - VOLATILE_FEATURE_NODE_LABELS
         if not expected_stable.issubset(current_stable):
+            get_logger().log_info(f"Feature labels missing on {node_name}: {sorted(expected_stable - current_stable)}")
             return False
     return True
 
