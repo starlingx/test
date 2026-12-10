@@ -2,6 +2,7 @@ import json
 from typing import Optional
 
 from framework.ssh.ssh_connection import SSHConnection
+from framework.validation.validation import validate_equals, validate_greater_than
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
 from keywords.k8s.node.object.kubectl_node_labels_output import KubectlNodeLabelsOutput
 from keywords.k8s.node.object.kubectl_nodes_json_output import KubectlNodesJSONOutput
@@ -68,3 +69,13 @@ class KubectlNodesKeywords(K8sBaseKeyword):
         node_data = json.loads(raw_json)
         labels = node_data.get("metadata", {}).get("labels", {})
         return KubectlNodeLabelsOutput(labels)
+
+    def validate_nodes_ready(self) -> None:
+        """Validate that every Kubernetes node is Ready.
+
+        Runs: kubectl get nodes
+        """
+        nodes = self.get_kubectl_nodes().get_nodes()
+        validate_greater_than(len(nodes), 0, "at least one node is listed")
+        for node in nodes:
+            validate_equals(node.get_status(), "Ready", f"node {node.get_name()} is Ready")

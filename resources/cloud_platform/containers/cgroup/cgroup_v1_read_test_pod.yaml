@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cgroup-v1-test
+spec:
+  # The container ignores SIGTERM as PID 1, so without this the pod delete waits for the default grace period.
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: test
+    image: busybox:1.37
+    # Reads a cgroup v1 path through the host mount. The sleep keeps the pod Running long enough to read its log.
+    command: ["/bin/sh", "-c", "cat /host-cgroup/cpu/cpu.shares || echo V1_PATH_NOT_FOUND; sleep 300"]
+    volumeMounts:
+    - name: host-cgroup
+      mountPath: /host-cgroup
+      readOnly: true
+  volumes:
+  - name: host-cgroup
+    hostPath:
+      path: /sys/fs/cgroup

@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cgroup-v1-write
+spec:
+  # The container ignores SIGTERM as PID 1, so without this the pod delete waits for the default grace period.
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: test
+    image: busybox:1.37
+    # Writes to a cgroup v1 path through the writable host mount. The sleep keeps the pod Running long enough to read its log.
+    command: ["/bin/sh", "-c", "echo 512 > /host-cgroup/cpu/cpu.shares 2>&1 || echo WRITE_FAILED; sleep 300"]
+    securityContext:
+      privileged: true
+    volumeMounts:
+    - name: host-cgroup
+      mountPath: /host-cgroup
+  volumes:
+  - name: host-cgroup
+    hostPath:
+      path: /sys/fs/cgroup
