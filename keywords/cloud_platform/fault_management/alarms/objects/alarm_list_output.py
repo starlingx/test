@@ -27,6 +27,8 @@ class AlarmListOutput:
                 alarm_list_object.set_severity(value["Severity"])
             if "Time Stamp" in value:
                 alarm_list_object.set_time_stamp(value["Time Stamp"])
+            if "Management Affecting" in value:
+                alarm_list_object.set_mgmt_affecting(value["Management Affecting"] == "True")
             self.alarms.append(alarm_list_object)
 
     def get_alarms(self) -> list[AlarmListObject]:
@@ -85,7 +87,7 @@ class AlarmListOutput:
         new_alarms = list(alarm_ids_after_set - alarm_ids_before_set)
 
         return len(new_alarms) != 0
-    
+
     def get_alarm_uuid(self, alarm_id: str, entity_id: str) -> str:
         """Get the UUID of an alarm matching the given alarm_id and entity_id.
 
@@ -103,6 +105,4 @@ class AlarmListOutput:
             if alarm.get_alarm_id() == alarm_id and alarm.get_entity_id() == entity_id:
                 return alarm.get_uuid()
 
-        raise KeywordException(
-            f"No alarm found with alarm_id={alarm_id} and entity_id={entity_id}"
-        )
+        raise KeywordException(f"No alarm found with alarm_id={alarm_id} and entity_id={entity_id}")

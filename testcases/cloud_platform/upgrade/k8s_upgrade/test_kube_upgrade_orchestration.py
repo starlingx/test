@@ -23,7 +23,8 @@ def test_kubernetes_upgrade(request: FixtureRequest) -> None:
 
     Test Steps:
         - Setup SSH connection to active controller
-        - Check the system is healthy for Kubernetes upgrade
+        - Check the system is healthy for Kubernetes upgrade, judging active alarms by the
+          strategy alarm restrictions and waiting for blocking alarms in the config ignore list
         - Guard against an upgrade already in progress (auto-apply)
         - Get active and available Kubernetes versions
         - Determine target version from config or pick the highest available
@@ -66,7 +67,10 @@ def test_kubernetes_upgrade(request: FixtureRequest) -> None:
 
     # Step 1: Confirm the system is healthy before starting the upgrade.
     get_logger().log_test_case_step("Check the system is healthy for Kubernetes upgrade")
-    SystemHealthQueryKeywords(ssh_connection).is_system_healthy_for_kube_upgrade()
+    SystemHealthQueryKeywords(ssh_connection).validate_system_healthy_for_kube_upgrade_strategy(
+        alarm_restrictions=kubernetes_upgrade_config.get_alarm_restrictions(),
+        ignore_alarm_ids=kubernetes_upgrade_config.get_health_gate_ignore_alarms(),
+    )
 
     # Step 2: Guard against an upgrade the platform already started itself. On some systems
     # the Kubernetes upgrade runs on auto-apply, where the strategy is created and applied

@@ -16,6 +16,12 @@
 	// Possible values: 2, 3, 4, 5, 6, 7, 8, 9, 10
 	"sw_mgr_max_parallel_worker_hosts": "None",
 
+	// An alarm blocks the strategy when the alarm restrictions are strict or not set,
+	// or when they are relaxed and the alarm is management affecting. A blocking alarm
+	// in this list is given time to clear before the test fails; any other blocking
+	// alarm fails the test at once. 900.024: Obsolete release in system
+	"health_gate_ignore_alarms": ["900.024"],
+
 	// Distributed Cloud
 	"subcloud_group": "Default",
 	"subcloud_name": "None"

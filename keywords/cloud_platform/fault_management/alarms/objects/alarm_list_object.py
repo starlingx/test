@@ -128,8 +128,8 @@ class AlarmListObject:
 
         A management-affecting alarm is one that cannot be ignored during an
         orchestrated patch/upgrade operation and blocks a sw-deploy-strategy
-        precheck. Only populated when the alarm source provides the flag (the
-        FM 'GET /alarms' REST payload does).
+        precheck. Only populated when the alarm source provides the flag: the
+        FM 'GET /alarms' REST payload, or 'fm alarm-list --mgmt_affecting'.
 
         Returns:
             bool: True if the alarm is management-affecting, False if not, or
