@@ -71,12 +71,16 @@ class DockerImagesKeywords(BaseKeyword):
         filesystem from the docker-distribution registry. Pruned images are
         re-pulled on demand from the registry when next needed.
 
+        Uses the non-interactive sudo path because the interactive PTY can fail
+        to match the prompt and return no output.
+
         Returns:
             str: The 'Total reclaimed space' summary line reported by docker, or a
                 fallback message when that line is not present in the output.
         """
-        output_lines = self.ssh_connection.send_as_sudo("docker image prune -a -f")
-        reclaimed_line = next((line.strip() for line in output_lines if "Total reclaimed space" in line), "")
+        output_lines = self.ssh_connection.send_as_sudo_non_interactive("docker image prune -a -f")
+        self.validate_success_return_code(self.ssh_connection)
+        reclaimed_line = next((line.strip() for line in output_lines or [] if "Total reclaimed space" in line), "")
         if not reclaimed_line:
             reclaimed_line = "Total reclaimed space: unknown (no summary line in output)"
         get_logger().log_info(f"Docker image cache prune result: {reclaimed_line}")
