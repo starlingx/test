@@ -1,3 +1,5 @@
+import shlex
+
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.command_wrappers import source_openrc
 from keywords.cloud_platform.fault_management.alarms.alarm_list_keywords import AlarmListKeywords
@@ -62,3 +64,18 @@ class SystemModifyKeywords(BaseKeyword):
         output = self.ssh_connection.send(source_openrc(f"system modify --latitude {latitude} --longitude {longitude}"))
         self.validate_success_return_code(self.ssh_connection)
         return SystemShowOutput(output)
+
+    def system_modify_system_mode_with_error(self, system_mode: str) -> str:
+        """Run a system mode change that is expected to be rejected.
+
+        Runs: system modify -m <system_mode>, answering 'yes' to the confirmation prompt.
+
+        Args:
+            system_mode (str): Requested system mode.
+
+        Returns:
+            str: The output of the rejected command.
+        """
+        output = self.ssh_connection.send(source_openrc(f"echo yes | system modify -m {shlex.quote(system_mode)}"))
+        self.validate_cmd_rejection_return_code(self.ssh_connection)
+        return "\n".join(output)
