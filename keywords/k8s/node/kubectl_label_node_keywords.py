@@ -66,10 +66,10 @@ class KubectlLabelNodeKeywords(K8sBaseKeyword):
         call and counts the matching keys on the ``KubectlLabelNodeListOutput`` object.
 
         Args:
-            label_prefix (str): Label key prefix, matched as a substring of the key (e.g. "feature.node").
+            label_prefix (str): Label key prefix, matched with startswith (e.g. "feature.node.kubernetes.io/").
 
         Returns:
-            int: total number of labels across all nodes whose key contains the prefix.
+            int: total number of labels across all nodes whose key starts with the prefix.
         """
         return self.get_node_labels_list().get_count_all_nodes_by_prefix(label_prefix)
 
@@ -81,10 +81,10 @@ class KubectlLabelNodeKeywords(K8sBaseKeyword):
 
         Args:
             node_name (str): Name of the node to inspect.
-            label_prefix (str): Label key prefix, matched as a substring of the key (e.g. "feature.node").
+            label_prefix (str): Label key prefix, matched with startswith (e.g. "feature.node.kubernetes.io/").
 
         Returns:
-            int: number of labels on the node whose key contains the prefix.
+            int: number of labels on the node whose key starts with the prefix.
         """
         return self.get_node_labels_list(node_name).get_count_on_node_by_prefix(node_name, label_prefix)
 
@@ -97,10 +97,10 @@ class KubectlLabelNodeKeywords(K8sBaseKeyword):
 
         Args:
             node_name (str): Name of the node to inspect.
-            label_prefix (str): Label key prefix, matched as a substring of the key (e.g. "feature.node").
+            label_prefix (str): Label key prefix, matched with startswith (e.g. "feature.node.kubernetes.io/").
 
         Returns:
-            list[str]: label keys on the node whose key contains the prefix.
+            list[str]: label keys on the node whose key starts with the prefix.
         """
         return self.get_node_labels_list(node_name).get_label_keys_on_node_by_prefix(node_name, label_prefix)
 
@@ -114,7 +114,7 @@ class KubectlLabelNodeKeywords(K8sBaseKeyword):
 
         Args:
             node_name (str): Name of the node whose labels are removed.
-            label_prefix (str): Label key prefix, matched as a substring of the key (e.g. "feature.node").
+            label_prefix (str): Label key prefix, matched with startswith (e.g. "feature.node.kubernetes.io/").
 
         Returns:
             int: the number of matching labels still present on the node after the removal pass.
@@ -133,7 +133,7 @@ class KubectlLabelNodeKeywords(K8sBaseKeyword):
         remaining count lets callers assert the deletion worked or retry.
 
         Args:
-            label_prefix (str): Label key prefix, matched as a substring of the key (e.g. "feature.node").
+            label_prefix (str): Label key prefix, matched with startswith (e.g. "feature.node.kubernetes.io/").
 
         Returns:
             int: total number of matching labels still present across all nodes after the removal pass.

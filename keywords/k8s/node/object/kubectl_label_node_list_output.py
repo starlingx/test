@@ -68,23 +68,23 @@ class KubectlLabelNodeListOutput:
         return self._labels_by_node.get(node_name, {})
 
     def get_label_keys_on_node_by_prefix(self, node_name: str, label_prefix: str) -> List[str]:
-        """Returns the label keys of a node that contain the given prefix.
+        """Returns the label keys of a node that start with the given prefix.
 
         Args:
             node_name (str): Name of the node.
-            label_prefix (str): Substring to filter label keys by (e.g. "feature.node").
+            label_prefix (str): Prefix the label keys must start with (e.g. "feature.node.kubernetes.io/").
 
         Returns:
             List[str]: Matching label keys.
         """
-        return [key for key in self.get_labels_on_node(node_name) if label_prefix in key]
+        return [key for key in self.get_labels_on_node(node_name) if key.startswith(label_prefix)]
 
     def get_count_on_node_by_prefix(self, node_name: str, label_prefix: str) -> int:
-        """Returns how many labels of a node have a key containing the given prefix.
+        """Returns how many labels of a node have a key starting with the given prefix.
 
         Args:
             node_name (str): Name of the node.
-            label_prefix (str): Substring to filter label keys by (e.g. "feature.node").
+            label_prefix (str): Prefix the label keys must start with (e.g. "feature.node.kubernetes.io/").
 
         Returns:
             int: Number of matching labels.
@@ -92,10 +92,10 @@ class KubectlLabelNodeListOutput:
         return len(self.get_label_keys_on_node_by_prefix(node_name, label_prefix))
 
     def get_count_all_nodes_by_prefix(self, label_prefix: str) -> int:
-        """Returns how many labels across every node have a key containing the given prefix.
+        """Returns how many labels across every node have a key starting with the given prefix.
 
         Args:
-            label_prefix (str): Substring to filter label keys by (e.g. "feature.node").
+            label_prefix (str): Prefix the label keys must start with (e.g. "feature.node.kubernetes.io/").
 
         Returns:
             int: Total number of matching labels across all nodes.
