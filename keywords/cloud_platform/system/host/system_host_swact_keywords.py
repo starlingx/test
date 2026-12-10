@@ -62,6 +62,20 @@ class SystemHostSwactKeywords(BaseKeyword):
             raise KeywordException(f"Swact was not successful. Current active controller is {active_controller} " f"and standby controller is {standby_controller}")
         return True
 
+    def host_swact_with_error(self, host_name: str) -> str:
+        """
+        Runs a swact that is expected to be rejected.
+
+        Args:
+            host_name (str): host named in the 'system host-swact' command.
+
+        Returns:
+            str: the error message returned by the command.
+        """
+        output = self.ssh_connection.send(source_openrc(f"system host-swact {host_name}"))
+        self.validate_cmd_rejection_return_code(self.ssh_connection)
+        return "\n".join(output)
+
     def host_swact_force(self) -> bool:
         """
         Performs a controller force switchover action (swact).

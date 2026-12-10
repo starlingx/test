@@ -37,6 +37,7 @@ class SystemHostShowObject:
         self.location = None
         self.max_cpu_mhz_allowed = None
         self.max_cpu_mhz_configured = None
+        self.unit_number = None
         self.mgmt_mac = None
         self.min_cpu_mhz_allowed = None
         self.nvme_host_id = None
@@ -679,3 +680,21 @@ class SystemHostShowObject:
         Getter for the VIM (Virtual Infrastructure Manager) progress status.
         """
         return self.vim_progress_status
+
+    def set_unit_number(self, unit_number: int) -> None:
+        """
+        Setter for the controller unit number.
+
+        Args:
+            unit_number (int): Unit number assigned to the controller.
+        """
+        self.unit_number = unit_number
+
+    def get_unit_number(self) -> int:
+        """
+        Getter for the controller unit number.
+
+        Returns:
+            int: Unit number, or None if the system does not report one.
+        """
+        return self.unit_number
