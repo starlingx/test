@@ -64,6 +64,7 @@ class SecurityConfig:
         self.remote_cli_install_dir = remote_cli_config.get("install_dir", "/tmp/remote_cli_install")
         self.remote_cli_working_dir = remote_cli_config.get("working_dir", "/tmp/remote_cli_wd")
         self.remote_cli_docker_image = remote_cli_config.get("docker_image", "")
+        self.remote_cli_docker_registry_prefix = remote_cli_config.get("docker_registry_prefix", "")
         cert_renewal_config = oidc_keycloak_config.get("cert_renewal", {})
         self.cert_renewal_namespace = cert_renewal_config.get("namespace", "test-cert-renewal")
         self.cert_renewal_issuer_name = cert_renewal_config.get("issuer_name", "selfsigned-issuer")
@@ -597,6 +598,14 @@ class SecurityConfig:
             str: Docker image reference.
         """
         return self.remote_cli_docker_image
+
+    def get_remote_cli_docker_registry_prefix(self) -> str:
+        """Getter for the registry prefix put in front of the remote CLI Docker image.
+
+        Returns:
+            str: Registry prefix, or an empty string if not configured.
+        """
+        return self.remote_cli_docker_registry_prefix
 
     def get_oidc_keycloak_kubelogin_download_url(self) -> str:
         """Getter for the kubelogin plugin download URL.

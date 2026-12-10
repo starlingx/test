@@ -14,6 +14,7 @@ def test_default_security_config():
     default_config = configuration_manager.get_security_config()
     assert default_config is not None, "Default security config wasn't loaded successfully"
     assert default_config.get_domain_name() == "lab_domain_name", "default domain name was incorrect"
+    assert default_config.get_remote_cli_docker_registry_prefix() == "", "default remote CLI registry prefix should be empty"
 
 
 def test_custom_security_config():

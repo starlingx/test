@@ -7,6 +7,7 @@ import time
 
 import paramiko
 
+from config.configuration_manager import ConfigurationManager
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from framework.resources.resource_finder import get_stx_resource_path
@@ -124,7 +125,8 @@ class RemoteCliKeywords(BaseKeyword):
 
         get_logger().log_info("Step 3: Resolve docker image from docker_image_version.sh")
         if not docker_image:
-            docker_image = self.resolve_docker_image(install_dir)
+            registry_prefix = ConfigurationManager.get_security_config().get_remote_cli_docker_registry_prefix()
+            docker_image = self.resolve_docker_image(install_dir, registry_prefix)
         else:
             # No need to edit docker_image_version.sh: configure_client.sh -p (step 8) writes this
             # image into remote_client_platform.sh after it sources docker_image_version.sh.
@@ -347,14 +349,15 @@ class RemoteCliKeywords(BaseKeyword):
         get_logger().log_info(f"OIDC kubeconfig prepared for container at {container_kubeconfig_path}")
         return container_kubeconfig_path
 
-    def resolve_docker_image(self, install_dir: str) -> str:
+    def resolve_docker_image(self, install_dir: str, registry_prefix: str = "") -> str:
         """Read docker_image_version.sh from the extracted tarball to get the platform docker image.
 
-        Sources docker_image_version.sh and reads the PLATFORM_DOCKER_IMAGE variable,
-        then constructs the full image reference using the registry from config.
+        Sources docker_image_version.sh and reads the PLATFORM_DOCKER_IMAGE variable.
+        If a registry prefix is given, it is put in front of the image reference.
 
         Args:
             install_dir (str): Local directory where the tarball was extracted.
+            registry_prefix (str): Optional registry prefix to put in front of the image reference.
 
         Returns:
             str: Full docker image reference.
@@ -369,6 +372,8 @@ class RemoteCliKeywords(BaseKeyword):
         validate_equals(result.returncode, 0, "docker_image_version.sh should source successfully")
         platform_image = result.stdout.strip()
         validate_equals(bool(platform_image), True, "PLATFORM_DOCKER_IMAGE should be set in docker_image_version.sh")
+        if registry_prefix:
+            platform_image = f"{registry_prefix.strip().rstrip('/')}/{platform_image}"
         get_logger().log_info(f"Resolved docker image: {platform_image}")
         return platform_image
 
