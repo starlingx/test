@@ -1,4 +1,5 @@
-from typing import List, Optional
+import os
+from typing import Dict, List, Optional
 
 import json5
 
@@ -7,7 +8,7 @@ from config.lab.objects.credentials import Credentials
 from config.lab.objects.node import Node
 from config.networking.networking_config import NetworkingConfig
 from config.ovs.ovs_config import OvsConfig
-from framework.resources.resource_finder import get_stx_resource_path
+from framework.resources.resource_finder import get_stx_resource_path, get_stx_resource_search_paths
 
 
 class LabConfig:
@@ -65,9 +66,13 @@ class LabConfig:
         self.subclouds: List["LabConfig"] = []
 
         # if subclouds are listed in the config get the list with the subcloud's names.
+        # Maps each referenced lab file (resolved path) to the value written in this config file.
+        self.config_references: Dict[str, str] = {}
+
         if "subclouds" in lab_dict:
             for subcloud in lab_dict["subclouds"]:
-                subcloud_config_location = get_stx_resource_path((lab_dict["subclouds"][subcloud]))
+                subcloud_config_location = self._resolve_referenced_lab_file(lab_dict["subclouds"][subcloud])
+                self.config_references[subcloud_config_location] = lab_dict["subclouds"][subcloud]
                 self.subclouds.append(LabConfig(subcloud_config_location))
 
         node_dicts = lab_dict.get("nodes", {})
@@ -94,7 +99,8 @@ class LabConfig:
         self.secondary_system_controller = None
         if "secondary_system_controller" in lab_dict:
             secondary_system_controller = lab_dict["secondary_system_controller"]
-            secondary_lab_file = get_stx_resource_path(secondary_system_controller)
+            secondary_lab_file = self._resolve_referenced_lab_file(secondary_system_controller)
+            self.config_references[secondary_lab_file] = secondary_system_controller
             self.secondary_system_controller = LabConfig(secondary_lab_file)
 
         self.factory_ip: Optional[str] = lab_dict.get("factory_ip")
@@ -288,6 +294,40 @@ class LabConfig:
             bool: True if IPv6 is used, False otherwise
         """
         return self.ipv6
+
+    @staticmethod
+    def _resolve_referenced_lab_file(lab_file_reference: str) -> str:
+        """
+        Resolve a lab config file referenced from a lab config (a subcloud or the secondary system controller).
+
+        Args:
+            lab_file_reference (str): The path as written in the lab config, absolute or relative.
+
+        Returns:
+            str: The full path of the referenced lab config file.
+
+        Raises:
+            FileNotFoundError: If a relative reference is not found in any of the searched locations.
+        """
+        resolved_path = get_stx_resource_path(lab_file_reference)
+        if not os.path.isabs(lab_file_reference) and not os.path.exists(resolved_path):
+            searched_paths = ", ".join(get_stx_resource_search_paths(lab_file_reference))
+            raise FileNotFoundError(f"Could not find the lab config file '{lab_file_reference}'. Searched: {searched_paths}")
+        return resolved_path
+
+    def get_config_reference(self, lab_config_file: str) -> str:
+        """
+        Get a referenced lab config file as it is written in this lab config.
+
+        This keeps a relative reference relative when the lab config is written back to disk.
+
+        Args:
+            lab_config_file (str): The full path of a subcloud or secondary system controller lab config file.
+
+        Returns:
+            str: The value written in this lab config, or lab_config_file when it was not referenced from the file.
+        """
+        return self.config_references.get(lab_config_file, lab_config_file)
 
     def get_subclouds(self) -> List["LabConfig"]:
         """
@@ -638,7 +678,7 @@ class LabConfig:
         """Get OVS test configuration.
 
         Returns:
-            OvsConfig: OVS configuration object, or None if not configured.
+            Optional[OvsConfig]: OVS configuration object, or None if not configured.
         """
         return self.ovs_config
 
@@ -649,6 +689,6 @@ class LabConfig:
         test-tuning values such as the cross-host SR-IOV test VLAN.
 
         Returns:
-            NetworkingConfig: Networking configuration object, or None if not configured.
+            Optional[NetworkingConfig]: Networking configuration object, or None if not configured.
         """
         return self.networking_config
