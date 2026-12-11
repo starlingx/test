@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Optional
 
 
 class SwManagerSwDeployStrategyObject:
@@ -18,12 +18,15 @@ class SwManagerSwDeployStrategyObject:
         self.current_phase: Optional[str] = None
         self.current_stage: Optional[str] = None
         self.current_step: Optional[str] = None
+        self.entity_names: List[str] = []
         self.current_phase_completion: Optional[str] = None
         self.state: Optional[str] = None
         self.inprogress: Optional[str] = None
         self.build_reason: Optional[str] = None
         self.apply_result: Optional[str] = None
         self.apply_reason: Optional[str] = None
+        self.abort_result: Optional[str] = None
+        self.abort_reason: Optional[str] = None
 
     def set_strategy_uuid(self, strategy_uuid: str) -> None:
         """Sets the strategy_uuid of the sw-deploy-strategy."""
@@ -105,6 +108,22 @@ class SwManagerSwDeployStrategyObject:
         """Gets the current_step of the sw-deploy-strategy."""
         return self.current_step
 
+    def set_entity_names(self, entity_names: Optional[List[str]]) -> None:
+        """Sets the entity_names (hosts) the current step is acting on.
+
+        Args:
+            entity_names (Optional[List[str]]): The entity names, e.g. ['compute-0']. None is stored as an empty list.
+        """
+        self.entity_names = entity_names or []
+
+    def get_entity_names(self) -> List[str]:
+        """Gets the entity_names (hosts) the current step is acting on.
+
+        Returns:
+            List[str]: The entity names, e.g. ['compute-0']. Empty list when the step targets no specific host.
+        """
+        return self.entity_names
+
     def set_current_phase_completion(self, current_phase_completion: str) -> None:
         """Sets the current_phase_completion of the sw-deploy-strategy."""
         self.current_phase_completion = current_phase_completion
@@ -180,3 +199,27 @@ class SwManagerSwDeployStrategyObject:
     def get_apply_reason(self) -> Optional[str]:
         """Gets the apply_reason of the sw-deploy-strategy."""
         return self.apply_reason
+
+    def set_abort_result(self, abort_result: str) -> None:
+        """Sets the abort_result of the sw-deploy-strategy."""
+        self.abort_result = abort_result
+
+    def get_abort_result(self) -> Optional[str]:
+        """Gets the abort_result of the sw-deploy-strategy."""
+        return self.abort_result
+
+    def set_abort_reason(self, abort_reason: str) -> None:
+        """Sets the abort_reason of the sw-deploy-strategy."""
+        self.abort_reason = abort_reason
+
+    def get_abort_reason(self) -> Optional[str]:
+        """Gets the abort_reason of the sw-deploy-strategy."""
+        return self.abort_reason
+
+    def __str__(self) -> str:
+        """Returns a human-readable representation of the sw-deploy-strategy.
+
+        Returns:
+            str: A concise summary of the strategy's identity, position, and result.
+        """
+        return f"SwManagerSwDeployStrategyObject(strategy-uuid={self.strategy_uuid}, state={self.state}, current-stage={self.current_stage}, current-step={self.current_step}, entity-names={self.entity_names}, apply-result={self.apply_result}, apply-reason={self.apply_reason}, abort-result={self.abort_result}, abort-reason={self.abort_reason}, build-reason={self.build_reason})"

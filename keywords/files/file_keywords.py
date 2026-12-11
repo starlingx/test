@@ -201,6 +201,27 @@ class FileKeywords(BaseKeyword):
         self.ssh_connection.send_as_sudo_non_interactive(f"rm {shlex.quote(file_name)}")
         return self.file_exists(file_name)
 
+    def delete_file_if_present(self, file_name: str) -> bool:
+        """Delete a file only if it exists ("check first, then act").
+
+        Safe for cleanup: skips missing/empty paths instead of running 'rm' on a
+        non-existent file (plain 'rm' would error). Follows the check-first
+        pattern using file_exists() rather than swallowing an rm failure.
+
+        Args:
+            file_name (str): The file path to delete. Empty/None is treated as nothing to do.
+
+        Returns:
+            bool: True if the file is absent after the call (deleted or never existed),
+                False if the file still exists after attempting deletion.
+        """
+        if not file_name:
+            return True
+        if not self.file_exists(file_name):
+            get_logger().log_info(f"{file_name} not present; nothing to delete")
+            return True
+        return not self.delete_file(file_name)
+
     def delete_directory(self, directory_path: str) -> bool:
         """Remove directory and all its contents.
 

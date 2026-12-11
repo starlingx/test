@@ -422,6 +422,46 @@ class USMKeywords(BaseKeyword):
         text = str(error).lower()
         return any(signature in text for signature in _TRANSIENT_HOST_ROLLBACK_SIGNATURES)
 
+    def delete_deploy_if_in_progress(self, sudo: bool = False) -> bool:
+        """Best-effort delete of a lingering software deploy for cleanup.
+
+        Intended for teardown/cleanup. Follows the "check first, then act" pattern:
+        reads 'software deploy show' and only runs 'software deploy delete' when a
+        deploy record is present. Clearing the deploy is what removes the 900.023
+        "Software release deploy in progress" alarm that an aborted/rolled-back
+        VIM sw-deploy-strategy leaves behind at the software layer (the VIM
+        strategy delete does not clear it). It also must run before a release can
+        be deleted, since 'software delete' is rejected while a deploy exists.
+
+        Unlike software_deploy_delete(), it does not raise on a non-zero return
+        code; it logs and returns False so cleanup stays loud-in-logs but does not
+        fail. This mirrors delete_release_if_deletable().
+
+        Args:
+            sudo (bool): Flag to check if the commands should be run as sudo.
+
+        Returns:
+            bool: True if there was no deploy to delete or the deploy was deleted;
+                False if a delete was attempted but the platform reported a failure.
+        """
+        deploy_show = SoftwareDeployShowKeywords(self.ssh_connection).get_software_deploy_show(sudo=sudo).get_software_deploy_show()
+        if deploy_show is None:
+            get_logger().log_info("No software deploy in progress; nothing to delete")
+            return True
+
+        get_logger().log_info(f"Software deploy in progress (state='{deploy_show.get_state()}'); deleting it to clear the deploy and its 900.023 alarm")
+        try:
+            self.software_deploy_delete(sudo=sudo)
+            get_logger().log_info("Deleted the in-progress software deploy")
+            return True
+        except AssertionError as e:
+            # The deploy exists but 'software deploy delete' failed (non-zero
+            # return code) - outside the test's control. Log it and continue
+            # rather than aborting cleanup; the deploy is left for manual/next-run
+            # removal.
+            get_logger().log_warning(f"Best-effort 'software deploy delete' failed; leaving the deploy in place and continuing. Error: {e}")
+            return False
+
     def software_delete(self, release: str, sudo: bool = False, os_region_name: str = "") -> str:
         """
         This method executed the command 'software delete <release>'
@@ -444,6 +484,54 @@ class USMKeywords(BaseKeyword):
             output = self.ssh_connection.send(cmd, command_timeout=timeout, reconnect_timeout=timeout, get_pty=True)
         self.validate_success_return_code(self.ssh_connection)
         return "\n".join(line.strip() for line in output)
+
+    def delete_release_if_deletable(self, release: str, sudo: bool = False) -> bool:
+        """Best-effort delete of a release for cleanup, tolerating non-fatal failures.
+
+        Intended for teardown/cleanup where a failure to remove a release must not
+        abort the rest of the cleanup. Follows the "check first, then act" pattern:
+        it reads the release state from 'software list' and only attempts
+        'software delete' when the release is in the deletable 'available' state
+        (uploaded but not deployed). Unlike software_delete(), it does not raise on
+        a non-zero return code; instead it logs and returns False so callers stay
+        loud-in-logs but do not fail.
+
+        This mirrors the tolerant, bool-returning delete pattern used by
+        SwManagerSwDeployStrategyKeywords.get_sw_deploy_strategy_delete().
+
+        Args:
+            release (str): Release to delete (e.g. "starlingx-26.10.0").
+            sudo (bool): Flag to check if 'software list' should be run as sudo.
+
+        Returns:
+            bool: True if the release was deleted or was already absent/not in a
+                deletable state (nothing to do); False if a delete was attempted
+                but the platform reported a failure.
+        """
+        release_state = SoftwareListKeywords(self.ssh_connection).get_software_list(sudo=sudo).get_release_state_by_release_name(release)
+        get_logger().log_info(f"Release {release} current state: '{release_state}'")
+
+        # 'software delete' only succeeds when the release is 'available' (uploaded
+        # but not deployed). In any other state - deployed/deploying/committed/
+        # removing, or absent ('' / 'unavailable') - the release is either not
+        # deletable ("not ready to be deleted") or nothing to delete, so skip.
+        if release_state != "available":
+            get_logger().log_info(f"Release {release} is not in a deletable state ('{release_state}'); nothing to delete")
+            return True
+
+        try:
+            self.software_delete(release, sudo=sudo)
+            get_logger().log_info(f"Deleted release {release}")
+            return True
+        except AssertionError as e:
+            # The release looked deletable but the platform 'software delete'
+            # command failed (non-zero return code). This is outside the test's
+            # control - e.g. a transient "not ready to be deleted" window or a
+            # platform-side error such as "Error deleting release ...: name
+            # 'utils' is not defined". Log it and continue rather than aborting
+            # cleanup; the release is left in place for manual/next-run removal.
+            get_logger().log_warning(f"Best-effort delete of release {release} failed; leaving it in place and continuing. Error: {e}")
+            return False
 
     def deploy_start(self, targets: str = "", sudo: bool = False) -> str:
         """
