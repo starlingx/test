@@ -36,6 +36,9 @@ class KubernetesUpgradeConfig:
         self.sw_mgr_alarm_restrictions = kubernetes_upgrade_dict.get("sw_mgr_alarm_restrictions", "None")
         self.sw_mgr_max_parallel_worker_hosts = kubernetes_upgrade_dict.get("sw_mgr_max_parallel_worker_hosts", "None")
 
+        # Health check before the strategy is created
+        self.health_gate_ignore_alarms = kubernetes_upgrade_dict.get("health_gate_ignore_alarms", ["900.024"])
+
     def get_k8_target_version(self) -> str:
         """
         Getter for the Kubernetes version to upgrade to.
@@ -134,6 +137,18 @@ class KubernetesUpgradeConfig:
             str: The maximum parallel worker hosts (2-10, or None if not set).
         """
         return self.sw_mgr_max_parallel_worker_hosts
+
+    def get_health_gate_ignore_alarms(self) -> list[str]:
+        """
+        Getter for the alarm IDs the health check before the strategy is created waits on.
+
+        A blocking alarm whose ID is in this list is given time to clear before the test fails;
+        any other blocking alarm fails the test at once.
+
+        Returns:
+            list[str]: The alarm IDs (e.g. ["900.024"]).
+        """
+        return self.health_gate_ignore_alarms
 
     def resolve_target_version(self, available_versions: list) -> str:
         """
