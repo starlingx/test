@@ -13,6 +13,7 @@ from keywords.ceph.ceph_status_keywords import CephStatusKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_lock_keywords import SystemHostLockKeywords
+from keywords.cloud_platform.system.host.system_host_show_keywords import SystemHostShowKeywords
 from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
 from keywords.cloud_platform.system.kubernetes.etcd_keywords import EtcdKeywords
 from keywords.cloud_platform.system.registry.system_registry_image_delete_keywords import SystemRegistryImageDeleteKeywords
@@ -125,6 +126,19 @@ def validate_cluster_with_locked_controller(ssh_connection: SSHConnection, locke
     validate_equals(get_workload_restart_counts(ssh_connection, locked_host), restart_counts, f"Workload pods outside {locked_host} are unchanged")
 
 
+def get_unit_numbers(ssh_connection: SSHConnection) -> List[int]:
+    """Get the unit number of each of the three controllers.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to the active controller.
+
+    Returns:
+        List[int]: Unit numbers of controller-0, controller-1 and controller-2.
+    """
+    system_host_show_keywords = SystemHostShowKeywords(ssh_connection)
+    return [system_host_show_keywords.get_system_host_show_output(f"controller-{index}").get_system_host_show_object().get_unit_number() for index in range(3)]
+
+
 @mark.p0
 @mark.lab_is_multiplex
 @mark.lab_is_aio
@@ -148,6 +162,7 @@ def test_multiplex_lock_unlock_each_standby_controller(request: FixtureRequest) 
         5. Lock controller-2 without a swact and check the cluster stays up
         6. Unlock controller-2
         7. Check every etcd member is healthy
+        8. Check the controllers still have the unit numbers 0, 1 and 2
 
     Teardown:
         - Unlock any controller left locked
@@ -218,3 +233,6 @@ def test_multiplex_lock_unlock_each_standby_controller(request: FixtureRequest) 
     etcd_keywords = EtcdKeywords(ssh_connection)
     member_list = etcd_keywords.get_member_list(etcd_keywords.get_controller_endpoint(mate))
     validate_equals_with_retry(lambda: etcd_keywords.get_endpoint_health(member_list.get_client_urls()).get_healthy_count(), 3, "All etcd endpoints are healthy", timeout=300)
+
+    get_logger().log_test_case_step("Check the controllers still have the unit numbers 0, 1 and 2")
+    validate_equals(get_unit_numbers(ssh_connection), [0, 1, 2], "The controllers keep their unit numbers after lock and unlock")
