@@ -198,7 +198,7 @@ class FileKeywords(BaseKeyword):
         Returns:
             bool: True if delete successful, False otherwise.
         """
-        self.ssh_connection.send_as_sudo(f"rm {file_name}")
+        self.ssh_connection.send_as_sudo_non_interactive(f"rm {shlex.quote(file_name)}")
         return self.file_exists(file_name)
 
     def delete_directory(self, directory_path: str) -> bool:
@@ -468,13 +468,10 @@ class FileKeywords(BaseKeyword):
             KeywordException: If there is an error executing the SSH command.
         """
         try:
-            cmd = f"find {path} -mtime 0"
-            output = self.ssh_connection.send_as_sudo(cmd)
-
-            # Handle encoding issues
-            output = "".join([line.replace("â€˜", "").replace("â€™", "") for line in output])
-
-            return "No such file or directory" not in output
+            # Non-interactive sudo discards stderr, so rely on the return code.
+            # The path is left unquoted so callers can pass glob patterns.
+            self.ssh_connection.send_as_sudo_non_interactive(f"ls -d {path}")
+            return self.ssh_connection.get_return_code() == 0
 
         except Exception as e:
             get_logger().log_error(f"Failed to check file existence at {path}: {e}")
@@ -534,7 +531,7 @@ class FileKeywords(BaseKeyword):
             get_logger().log_info(f"Directory already exists: {dir_path}")
             return True
 
-        self.ssh_connection.send_as_sudo(f"mkdir -p {dir_path}")
+        self.ssh_connection.send_as_sudo_non_interactive(f"mkdir -p {shlex.quote(dir_path)}")
         return self.validate_file_exists_with_sudo(dir_path)
 
     def delete_folder_with_sudo(self, folder_path: str) -> bool:
@@ -570,7 +567,7 @@ class FileKeywords(BaseKeyword):
             sudo (bool): Whether to use sudo privileges. Defaults to False.
         """
         if sudo:
-            self.ssh_connection.send_as_sudo(f"mv {source} {destination}")
+            self.ssh_connection.send_as_sudo_non_interactive(f"mv {source} {destination}")
         else:
             self.ssh_connection.send(f"mv {source} {destination}")
         self.validate_success_return_code(self.ssh_connection)
