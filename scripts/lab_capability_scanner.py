@@ -1271,11 +1271,11 @@ def _build_config_dict(lab_config: LabConfig) -> dict:
 
     if lab_config.get_subclouds():
         subclouds_sorted = sorted(lab_config.get_subclouds(), key=lambda sc: sc.get_lab_name())
-        config["subclouds"] = {sc.get_lab_name(): sc.get_lab_config_file() for sc in subclouds_sorted}
+        config["subclouds"] = {sc.get_lab_name(): lab_config.get_config_reference(sc.get_lab_config_file()) for sc in subclouds_sorted}
 
     secondary = lab_config.get_secondary_system_controller_config()
     if secondary:
-        config["secondary_system_controller"] = secondary.get_lab_config_file()
+        config["secondary_system_controller"] = lab_config.get_config_reference(secondary.get_lab_config_file())
 
     return config
 
