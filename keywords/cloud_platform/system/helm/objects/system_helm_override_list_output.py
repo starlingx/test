@@ -41,3 +41,14 @@ class SystemHelmOverrideListOutput:
             List[HelmOverrideChartObject]: One object per chart, with its override namespaces.
         """
         return self.charts
+
+    def is_chart_present(self, chart_name: str) -> bool:
+        """Check whether the application has a chart.
+
+        Args:
+            chart_name (str): Chart name.
+
+        Returns:
+            bool: True if the chart is in the list.
+        """
+        return any(chart.get_name() == chart_name for chart in self.charts)

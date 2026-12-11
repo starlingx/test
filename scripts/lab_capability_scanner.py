@@ -40,15 +40,22 @@ from keywords.cloud_platform.rest.configuration.storage.get_storage_backends_key
 from keywords.cloud_platform.rest.configuration.storage.get_storage_keywords import GetStorageKeywords
 from keywords.cloud_platform.rest.configuration.system.get_system_keywords import GetSystemKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
+from keywords.cloud_platform.system.helm.system_helm_override_keywords import SystemHelmOverrideKeywords
 from keywords.cloud_platform.system.host.objects.system_host_if_output import SystemHostInterfaceOutput
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_lvg_keywords import SystemHostLvgKeywords
 from keywords.cloud_platform.system.oam.objects.system_oam_show_output import SystemOamShowOutput
 from keywords.cloud_platform.system.oam.system_oam_show_keywords import SystemOamShowKeywords
+from keywords.k8s.daemonsets.kubectl_get_daemonsets_keywords import KubectlGetDaemonsetsKeywords
 from keywords.k8s.storageclass.kubectl_get_storageclass_keywords import KubectlGetStorageclassKeywords
 from keywords.k8s.storageclass.storage_capability_keywords import StorageCapabilityKeywords
 from keywords.linux.lspci.lspci_keywords import LspciKeywords
+from keywords.openstack.connection.openstack_app_detector import OpenStackAppDetector
 from testcases.conftest import log_configuration
+
+OPENSTACK_NAMESPACE = "openstack"
+MASAKARI_CHART = "masakari"
+MASAKARI_HOST_MONITOR_DAEMONSET = "masakari-host-monitor"
 
 
 def find_capabilities(lab_config: LabConfig) -> list[str]:
@@ -100,6 +107,57 @@ def find_capabilities(lab_config: LabConfig) -> list[str]:
 
     nodes = scan_hosts(lab_config, ssh_connection)
     lab_config.set_nodes(nodes)
+
+    scan_masakari_capabilities(lab_config, ssh_connection)
+
+
+def scan_masakari_capabilities(lab_config: LabConfig, ssh_connection: SSHConnection) -> None:
+    """Add the Masakari capabilities found in the OpenStack namespace.
+
+    'lab_has_masakari' is added when the OpenStack application has the masakari
+    chart and the chart is enabled (the 'enabled' attribute of
+    'system helm-override-show'), and 'lab_has_no_masakari' otherwise. The chart
+    attribute is what the operator sets, so it is read rather than the pods,
+    which can be missing for other reasons. Tests of the platform's own recovery
+    from unplanned host failure need 'lab_has_no_masakari': while Masakari is
+    enabled it owns that recovery.
+    'lab_has_masakari_host_monitor' is added when the Masakari host monitor
+    DaemonSet has at least one ready pod.
+
+    Args:
+        lab_config (LabConfig): The lab configuration object.
+        ssh_connection (SSHConnection): The SSH connection to the active controller.
+    """
+    if not is_masakari_chart_enabled(ssh_connection):
+        get_logger().log_info(f"'{lab_config.get_lab_name()}' does not have the masakari chart enabled")
+        lab_config.add_lab_capability("lab_has_no_masakari")
+        return
+    get_logger().log_info(f"'{lab_config.get_lab_name()}' has the masakari chart enabled")
+    lab_config.add_lab_capability("lab_has_masakari")
+
+    # The host monitor is part of the masakari chart, so it is only looked for when the chart is enabled.
+    daemonsets_output = KubectlGetDaemonsetsKeywords(ssh_connection).get_daemonsets(namespace=OPENSTACK_NAMESPACE)
+    if daemonsets_output.has_daemonset(MASAKARI_HOST_MONITOR_DAEMONSET) and daemonsets_output.get_daemonset(MASAKARI_HOST_MONITOR_DAEMONSET).get_ready() > 0:
+        get_logger().log_info(f"'{lab_config.get_lab_name()}' runs the Masakari host monitor")
+        lab_config.add_lab_capability("lab_has_masakari_host_monitor")
+
+
+def is_masakari_chart_enabled(ssh_connection: SSHConnection) -> bool:
+    """Check whether the OpenStack application has the masakari chart enabled.
+
+    Args:
+        ssh_connection (SSHConnection): The SSH connection to the active controller.
+
+    Returns:
+        bool: True if an OpenStack application is installed, it has the masakari chart, and the chart is enabled.
+    """
+    app_name = OpenStackAppDetector.find_openstack_app_name(ssh_connection)
+    if app_name is None:
+        return False
+    helm_override_keywords = SystemHelmOverrideKeywords(ssh_connection)
+    if not helm_override_keywords.get_system_helm_override_list(app_name).is_chart_present(MASAKARI_CHART):
+        return False
+    return helm_override_keywords.get_system_helm_override_show(app_name, MASAKARI_CHART, OPENSTACK_NAMESPACE).get_helm_override_show().is_enabled()
 
 
 def query_if_lab_is_virtual(ssh_connection: SSHConnection) -> bool:
@@ -844,17 +902,24 @@ def scan_hosts(lab_config: LabConfig, ssh_connection: SSHConnection) -> list[Nod
             node.append_node_capability("lab_has_ptp")
             lab_config.add_lab_capability("lab_has_ptp")
 
-        if host_show_output.has_host_bmc_ipmi(name):
+        has_bmc_ipmi = host_show_output.has_host_bmc_ipmi(name)
+        has_bmc_redfish = host_show_output.has_host_bmc_redfish(name)
+        has_bmc_dynamic = host_show_output.has_host_bmc_dynamic(name)
+        if has_bmc_ipmi:
             node.append_node_capability("lab_has_bmc_ipmi")
             lab_config.add_lab_capability("lab_has_bmc_ipmi")
 
-        elif host_show_output.has_host_bmc_redfish(name):
+        elif has_bmc_redfish:
             node.append_node_capability("lab_has_bmc_redfish")
             lab_config.add_lab_capability("lab_has_bmc_redfish")
 
-        elif host_show_output.has_host_bmc_dynamic(name):
+        elif has_bmc_dynamic:
             node.append_node_capability("lab_has_bmc_dynamic")
             lab_config.add_lab_capability("lab_has_bmc_dynamic")
+
+        if has_bmc_ipmi or has_bmc_redfish or has_bmc_dynamic:
+            node.append_node_capability("lab_has_bmc")
+            lab_config.add_lab_capability("lab_has_bmc")
 
         if has_host_bmc_sensor(ssh_connection):
             node.append_node_capability("lab_bmc_sensor")
