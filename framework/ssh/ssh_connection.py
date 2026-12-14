@@ -293,7 +293,8 @@ class SSHConnection:
                 # since we do not need prompts or to prepend sudo now, change Action to just 'SEND'
                 action = "SEND"
             else:
-                cmd = f"{self.get_ssh_pass_str()} '{cmd}'"
+                # Quote the command for the controller's shell, so single quotes in it reach the target host intact.
+                cmd = f"{self.get_ssh_pass_str()} {shlex.quote(cmd)}"
 
         while time.time() < timeout:
             try:
