@@ -511,13 +511,16 @@ def test_etcd_cluster_health_reflects_member_state(request: FixtureRequest) -> N
     endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
     EtcdDestructiveTestKeywords(active_ssh, endpoints).validate_preconditions()
     etcd_keywords = EtcdKeywords(active_ssh, endpoints=endpoints)
-    fixed_member_keywords = EtcdFixedMemberKeywords(active_ssh, endpoints=endpoints)
+    # Each fixed member runs on its own controller, so the keywords act through a connection to the controller that
+    # hosts fixed-1. That controller is read from the member list while the cluster is healthy.
+    fixed_1_host_name = etcd_keywords.get_member_list().get_fixed_member_host_name(1, EtcdAddressKeywords(active_ssh).get_cluster_host_addresses())
+    fixed_member_keywords = EtcdFixedMemberKeywords(LabConnectionKeywords().get_ssh_for_hostname(fixed_1_host_name))
 
     # Safety net: if the test fails before its explicit recovery step runs, make sure fixed-1 is
     # started again so the cluster is not left degraded on the lab.
     def _ensure_fixed_member_started() -> None:
         get_logger().log_teardown_step("Ensure etcd member fixed-1 is started")
-        fixed_member_keywords.start_fixed_member(1)
+        fixed_member_keywords.start_fixed_member()
         etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
 
     request.addfinalizer(_ensure_fixed_member_started)
@@ -526,7 +529,7 @@ def test_etcd_cluster_health_reflects_member_state(request: FixtureRequest) -> N
     validate_equals(etcd_keywords.get_healthy_endpoint_count(), ETCD_EXPECTED_MEMBER_COUNT, "Validate that all etcd members are healthy")
 
     get_logger().log_test_case_step("Stopping etcd member fixed-1 to degrade the cluster")
-    fixed_member_keywords.stop_fixed_member(1)
+    fixed_member_keywords.stop_fixed_member()
 
     get_logger().log_test_case_step("Confirming the etcd cluster reports exactly one member not healthy while the member is down")
     validate_equals_with_retry(
@@ -537,7 +540,7 @@ def test_etcd_cluster_health_reflects_member_state(request: FixtureRequest) -> N
     )
 
     get_logger().log_test_case_step("Recovering etcd member fixed-1")
-    fixed_member_keywords.start_fixed_member(1)
+    fixed_member_keywords.start_fixed_member()
     etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
 
     get_logger().log_test_case_step("Confirming the etcd cluster is healthy again after recovery")
@@ -577,7 +580,10 @@ def test_etcd_alarm_850003_raised_on_degraded_cluster(request: FixtureRequest):
     EtcdDestructiveTestKeywords(active_ssh, endpoints).validate_preconditions()
     alarm_keywords = AlarmListKeywords(active_ssh)
     etcd_keywords = EtcdKeywords(active_ssh, endpoints=endpoints)
-    fixed_member_keywords = EtcdFixedMemberKeywords(active_ssh, endpoints=endpoints)
+    # Each fixed member runs on its own controller, so the keywords act through a connection to the controller that
+    # hosts fixed-1. That controller is read from the member list while the cluster is healthy.
+    fixed_1_host_name = etcd_keywords.get_member_list().get_fixed_member_host_name(1, EtcdAddressKeywords(active_ssh).get_cluster_host_addresses())
+    fixed_member_keywords = EtcdFixedMemberKeywords(LabConnectionKeywords().get_ssh_for_hostname(fixed_1_host_name))
     expected_alarm = AlarmListObject()
     expected_alarm.set_alarm_id(ALARM_850_003)
 
@@ -586,7 +592,7 @@ def test_etcd_alarm_850003_raised_on_degraded_cluster(request: FixtureRequest):
     # already running is not an error, so this also runs after the explicit recovery step.
     def _ensure_fixed_member_started() -> None:
         get_logger().log_teardown_step("Ensure etcd member fixed-1 is started and the cluster is healthy")
-        fixed_member_keywords.start_fixed_member(1)
+        fixed_member_keywords.start_fixed_member()
         etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
 
     request.addfinalizer(_ensure_fixed_member_started)
@@ -599,7 +605,7 @@ def test_etcd_alarm_850003_raised_on_degraded_cluster(request: FixtureRequest):
     validate_equals(alarm_keywords.is_alarm_present(ALARM_850_003), False, "Validate that no 850.003 alarm is active at baseline")
 
     get_logger().log_test_case_step("Stopping etcd member fixed-1 and waiting for alarm 850.003 to be raised")
-    fixed_member_keywords.stop_fixed_member(1)
+    fixed_member_keywords.stop_fixed_member()
     raised_alarms = alarm_keywords.wait_for_alarms_to_appear([expected_alarm])
 
     get_logger().log_test_case_step("Verifying alarm severity is major")
@@ -607,7 +613,7 @@ def test_etcd_alarm_850003_raised_on_degraded_cluster(request: FixtureRequest):
     validate_equals(raised_alarms[0].get_severity().lower(), "major", "Validate that alarm 850.003 has major severity")
 
     get_logger().log_test_case_step("Recovering etcd member fixed-1")
-    fixed_member_keywords.start_fixed_member(1)
+    fixed_member_keywords.start_fixed_member()
 
     get_logger().log_test_case_step("Verifying alarm 850.003 clears after recovery")
     alarm_keywords.wait_for_alarms_cleared([expected_alarm])
@@ -643,7 +649,10 @@ def test_three_member_etcd_cluster_is_healthy_and_fault_tolerant(request: Fixtur
     endpoints = EtcdAddressKeywords(ssh_connection).get_all_etcd_endpoints()
     EtcdDestructiveTestKeywords(ssh_connection, endpoints).validate_preconditions()
     etcd_keywords = EtcdKeywords(ssh_connection, endpoints=endpoints)
-    fixed_member_keywords = EtcdFixedMemberKeywords(ssh_connection, endpoints=endpoints)
+    # Each fixed member runs on its own controller, so the keywords act through a connection to the controller that
+    # hosts fixed-1. That controller is read from the member list while the cluster is healthy.
+    fixed_1_host_name = etcd_keywords.get_member_list().get_fixed_member_host_name(1, EtcdAddressKeywords(ssh_connection).get_cluster_host_addresses())
+    fixed_member_keywords = EtcdFixedMemberKeywords(LabConnectionKeywords().get_ssh_for_hostname(fixed_1_host_name))
     test_key = "/ha-test/three-member-cluster"
     test_value = f"three-member-{int(time.time())}"
     fault_key = "/ha-test/fault-tolerance"
@@ -651,7 +660,7 @@ def test_three_member_etcd_cluster_is_healthy_and_fault_tolerant(request: Fixtur
 
     def _ensure_fixed_member_started() -> None:
         get_logger().log_teardown_step("Ensure fixed-1 is started")
-        fixed_member_keywords.start_fixed_member(1)
+        fixed_member_keywords.start_fixed_member()
         etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
 
     request.addfinalizer(_ensure_fixed_member_started)
@@ -684,7 +693,7 @@ def test_three_member_etcd_cluster_is_healthy_and_fault_tolerant(request: Fixtur
         )
 
     get_logger().log_test_case_step("Stopping fixed-1 and verifying fault tolerance")
-    fixed_member_keywords.stop_fixed_member(1)
+    fixed_member_keywords.stop_fixed_member()
     validate_equals_with_retry(
         etcd_keywords.get_healthy_endpoint_count,
         ETCD_QUORUM_MEMBER_COUNT,
@@ -699,7 +708,7 @@ def test_three_member_etcd_cluster_is_healthy_and_fault_tolerant(request: Fixtur
     validate_equals(api_ok, True, "Validate that Kubernetes API is functional with one etcd member stopped")
 
     get_logger().log_test_case_step("Restarting fixed-1 and verifying full recovery")
-    fixed_member_keywords.start_fixed_member(1)
+    fixed_member_keywords.start_fixed_member()
     etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
 
 
@@ -1164,9 +1173,9 @@ def test_kube_api_survives_loss_of_one_etcd_process(request: FixtureRequest) -> 
     endpoints = EtcdAddressKeywords(ssh_connection).get_all_etcd_endpoints()
     EtcdDestructiveTestKeywords(ssh_connection, endpoints).validate_preconditions()
     standby_name = SystemHostListKeywords(ssh_connection).get_standby_controller().get_host_name()
-    fixed_member_keywords = EtcdFixedMemberKeywords(ssh_connection, endpoints=endpoints)
-    fixed_index = fixed_member_keywords.get_fixed_index_for_host(standby_name)
     etcd_keywords = EtcdKeywords(ssh_connection, endpoints=endpoints)
+    fixed_index = etcd_keywords.get_member_list().get_fixed_member_index_for_host(standby_name, EtcdAddressKeywords(ssh_connection).get_cluster_host_addresses())
+    fixed_member_keywords = EtcdFixedMemberKeywords(LabConnectionKeywords().get_ssh_for_hostname(standby_name))
 
     def _wait_for_etcd_healthy() -> None:
         get_logger().log_teardown_step("Wait for every etcd member to be healthy again")
@@ -1179,9 +1188,9 @@ def test_kube_api_survives_loss_of_one_etcd_process(request: FixtureRequest) -> 
     validate_equals(api_ok_before, True, "Validate that the API is functional before killing an etcd process")
 
     get_logger().log_test_case_step(f"Killing fixed-{fixed_index} on {standby_name}")
-    pid_before_kill = fixed_member_keywords.get_fixed_member_pid(fixed_index)
+    pid_before_kill = fixed_member_keywords.get_fixed_member_pid()
     validate_not_equals(pid_before_kill, "0", f"Validate that fixed-{fixed_index} is running on {standby_name} before it is killed")
-    fixed_member_keywords.kill_fixed_member(fixed_index)
+    fixed_member_keywords.kill_fixed_member()
 
     get_logger().log_test_case_step("Verifying the Kubernetes API remains functional")
     api_ok_after = KubeApiHealthKeywords(ssh_connection).wait_for_api_functional(timeout=60)
@@ -1191,7 +1200,7 @@ def test_kube_api_survives_loss_of_one_etcd_process(request: FixtureRequest) -> 
     # proves the member was really killed and came back on its own.
     get_logger().log_test_case_step(f"Waiting for systemd to restart fixed-{fixed_index}")
     validate_equals_with_retry(
-        lambda: fixed_member_keywords.get_fixed_member_pid(fixed_index) not in ("0", pid_before_kill),
+        lambda: fixed_member_keywords.get_fixed_member_pid() not in ("0", pid_before_kill),
         True,
         f"Validate that fixed-{fixed_index} on {standby_name} was restarted with a new process id after the kill",
         timeout=ETCD_RECOVERY_TIMEOUT,
@@ -1598,7 +1607,12 @@ def test_etcd_quorum_lost_when_two_members_down(request: FixtureRequest) -> None
     endpoints = EtcdAddressKeywords(active_ssh).get_all_etcd_endpoints()
     EtcdDestructiveTestKeywords(active_ssh, endpoints).validate_preconditions()
     etcd_keywords = EtcdKeywords(active_ssh, endpoints=endpoints)
-    fixed_member_keywords = EtcdFixedMemberKeywords(active_ssh, endpoints=endpoints)
+    # Each fixed member is stopped and started through a connection to the controller that hosts it. Both controllers
+    # are read from the member list before anything is stopped, because the list cannot be read once quorum is lost.
+    member_list = etcd_keywords.get_member_list()
+    cluster_host_addresses = EtcdAddressKeywords(active_ssh).get_cluster_host_addresses()
+    fixed_0_keywords = EtcdFixedMemberKeywords(LabConnectionKeywords().get_ssh_for_hostname(member_list.get_fixed_member_host_name(0, cluster_host_addresses)))
+    fixed_1_keywords = EtcdFixedMemberKeywords(LabConnectionKeywords().get_ssh_for_hostname(member_list.get_fixed_member_host_name(1, cluster_host_addresses)))
     test_key = "/ha-test/quorum-two-down"
     test_value = "quorum-validation"
 
@@ -1610,8 +1624,8 @@ def test_etcd_quorum_lost_when_two_members_down(request: FixtureRequest) -> None
 
     def _restore_members_and_cleanup_key() -> None:
         get_logger().log_teardown_step("Ensure both fixed etcd members are started")
-        fixed_member_keywords.start_fixed_member(0)
-        fixed_member_keywords.start_fixed_member(1)
+        fixed_0_keywords.start_fixed_member()
+        fixed_1_keywords.start_fixed_member()
         etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_FULL_QUORUM_RECOVERY_TIMEOUT)
         for key in written_keys:
             cleanup_etcd_key(endpoints, key)
@@ -1622,7 +1636,7 @@ def test_etcd_quorum_lost_when_two_members_down(request: FixtureRequest) -> None
     etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
 
     get_logger().log_test_case_step("Stopping fixed-0; verifying quorum held (2/3)")
-    fixed_member_keywords.stop_fixed_member(0)
+    fixed_0_keywords.stop_fixed_member()
     validate_equals_with_retry(
         etcd_keywords.get_healthy_endpoint_count,
         ETCD_QUORUM_MEMBER_COUNT,
@@ -1635,7 +1649,7 @@ def test_etcd_quorum_lost_when_two_members_down(request: FixtureRequest) -> None
     written_keys.append(test_key)
 
     get_logger().log_test_case_step("Stopping fixed-1; verifying quorum lost")
-    fixed_member_keywords.stop_fixed_member(1)
+    fixed_1_keywords.stop_fixed_member()
     # The health check of an endpoint commits a proposal through the raft log, so once quorum is lost no endpoint
     # reports healthy, including the member that is still running. The failed write below shows that the lost quorum
     # is the reason.
@@ -1650,12 +1664,12 @@ def test_etcd_quorum_lost_when_two_members_down(request: FixtureRequest) -> None
     etcd_keywords.put_expecting_quorum_loss(test_key, "should-fail")
 
     get_logger().log_test_case_step("Restarting fixed-0; verifying quorum restored (2/3)")
-    fixed_member_keywords.start_fixed_member(0)
+    fixed_0_keywords.start_fixed_member()
     etcd_keywords.wait_for_healthy_endpoints(ETCD_QUORUM_MEMBER_COUNT, timeout=ETCD_FULL_QUORUM_RECOVERY_TIMEOUT)
     etcd_keywords.put(test_key, test_value)
 
     get_logger().log_test_case_step("Restarting fixed-1; verifying full cluster (3/3)")
-    fixed_member_keywords.start_fixed_member(1)
+    fixed_1_keywords.start_fixed_member()
     etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_FULL_QUORUM_RECOVERY_TIMEOUT)
 
 
@@ -1930,7 +1944,10 @@ def test_etcd_quorum_maintained_one_member_down(request: FixtureRequest) -> None
     endpoints = address_keywords.get_all_etcd_endpoints()
     EtcdDestructiveTestKeywords(active_ssh, endpoints).validate_preconditions()
     etcd_keywords = EtcdKeywords(active_ssh, endpoints=endpoints)
-    fixed_member_keywords = EtcdFixedMemberKeywords(active_ssh, endpoints=endpoints)
+    # Each fixed member runs on its own controller, so the keywords act through a connection to the controller that
+    # hosts fixed-1. That controller is read from the member list while the cluster is healthy.
+    fixed_1_host_name = etcd_keywords.get_member_list().get_fixed_member_host_name(1, address_keywords.get_cluster_host_addresses())
+    fixed_member_keywords = EtcdFixedMemberKeywords(LabConnectionKeywords().get_ssh_for_hostname(fixed_1_host_name))
     test_key = "/ha-test/quorum-one-down"
     test_value = f"quorum-one-down-{int(time.time())}"
 
@@ -1938,7 +1955,7 @@ def test_etcd_quorum_maintained_one_member_down(request: FixtureRequest) -> None
     # does not leave the cluster with a stopped member on the lab.
     def _restore_member() -> None:
         get_logger().log_teardown_step("Ensure fixed-1 etcd member is started")
-        fixed_member_keywords.start_fixed_member(1)
+        fixed_member_keywords.start_fixed_member()
         etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
 
     request.addfinalizer(_restore_member)
@@ -1947,7 +1964,7 @@ def test_etcd_quorum_maintained_one_member_down(request: FixtureRequest) -> None
     etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
 
     get_logger().log_test_case_step("Stopping fixed-1")
-    fixed_member_keywords.stop_fixed_member(1)
+    fixed_member_keywords.stop_fixed_member()
 
     get_logger().log_test_case_step("Verifying cluster operational with 2 healthy members")
     validate_equals_with_retry(
@@ -1968,17 +1985,16 @@ def test_etcd_quorum_maintained_one_member_down(request: FixtureRequest) -> None
     validate_equals(api_functional, True, "Validate that Kubernetes API is functional with one etcd member down")
 
     get_logger().log_test_case_step("Restarting fixed-1")
-    fixed_member_keywords.start_fixed_member(1)
+    fixed_member_keywords.start_fixed_member()
 
     get_logger().log_test_case_step("Verifying member rejoins as healthy voter")
     etcd_keywords.wait_for_healthy_endpoints(ETCD_EXPECTED_MEMBER_COUNT, timeout=ETCD_RECOVERY_TIMEOUT)
     voting_member_count = etcd_keywords.get_member_list().get_voting_member_count()
     validate_equals(voting_member_count, ETCD_EXPECTED_MEMBER_COUNT, f"Validate that all {ETCD_EXPECTED_MEMBER_COUNT} etcd members are voting members after the restart")
 
-    # The controller that hosts fixed-1 is read from the etcd member list, and the client url of the member is built
-    # from the unit address of that controller. A linearizable read served by that member only returns once the member
-    # has applied the write, which proves it caught up with the key that was written while it was down.
-    fixed_1_host_name = fixed_member_keywords.get_fixed_member_host_name(1)
+    # The client url of fixed-1 is built from the unit address of the controller that hosts it. A linearizable read
+    # served by that member only returns once the member has applied the write, which proves it caught up with the key
+    # that was written while it was down.
     fixed_1_unit_addresses = address_keywords.get_cluster_host_addresses().get_unit_addresses(fixed_1_host_name)
     fixed_1_endpoints = EtcdKeywords.build_endpoints(fixed_1_unit_addresses[:1])
     rejoined_member_value = EtcdKeywords(active_ssh, endpoints=fixed_1_endpoints).get(test_key)
