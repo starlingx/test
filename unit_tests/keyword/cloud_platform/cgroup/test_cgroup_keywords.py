@@ -1,13 +1,30 @@
 """Unit tests for the cgroup keywords that return parsed command output."""
 
 from collections.abc import Iterator
-from unittest.mock import NonCallableMagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, NonCallableMagicMock, patch
 
 import pytest
 
+from keywords.cloud_platform.cgroup import cgroup_keywords as module
 from keywords.cloud_platform.cgroup.cgroup_keywords import CgroupKeywords
 
 PROMPT = "sysadmin@controller-0:~$"
+
+
+def _parameter(service: str, section: str, name: str, value: str) -> SimpleNamespace:
+    """Build a stand-in service parameter object.
+
+    Args:
+        service (str): The service name.
+        section (str): The section name.
+        name (str): The parameter name.
+        value (str): The parameter value.
+
+    Returns:
+        SimpleNamespace: An object with the service parameter getters.
+    """
+    return SimpleNamespace(get_service=lambda: service, get_section=lambda: section, get_name=lambda: name, get_value=lambda: value)
 
 
 @pytest.fixture(autouse=True)
@@ -162,3 +179,22 @@ def test_get_pod_slices_combines_kubepods_and_qos_slices(keywords: CgroupKeyword
     ssh.send_as_sudo.side_effect = lambda command: listings[command]
     output = keywords.get_pod_slices("/k/kubepods.slice")
     assert output.get_pod_slice_names() == ["kubepods-pod1_a.slice", "kubepods-burstable-pod2_b.slice"]
+
+
+def test_get_cgroup_service_parameters_lists_every_parameter_and_keeps_the_cgroup_ones(keywords: CgroupKeywords) -> None:
+    """All service parameters are listed, with no service or section filter, and only the cgroup ones are kept.
+
+    Args:
+        keywords (CgroupKeywords): The keywords under test.
+    """
+    parameter_list = MagicMock()
+    parameter_list.get_parameters.return_value = [
+        _parameter("platform", "config", "cgroup_v2_enabled", "true"),
+        _parameter("platform", "config", "sctp_autoload", "enabled"),
+        _parameter("kubernetes", "kubelet", "cgroupRoot", "/k8sinfra"),
+    ]
+    with patch.object(module, "SystemServiceParameterKeywords") as service_parameter_keywords:
+        service_parameter_keywords.return_value.list_service_parameters.return_value = parameter_list
+        output = keywords.get_cgroup_service_parameters()
+        service_parameter_keywords.return_value.list_service_parameters.assert_called_once_with()
+    assert output.get_parameter_summaries() == ["kubernetes/kubelet/cgroupRoot = /k8sinfra", "platform/config/cgroup_v2_enabled = true"]

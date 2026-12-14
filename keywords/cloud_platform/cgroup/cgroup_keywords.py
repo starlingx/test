@@ -11,7 +11,9 @@ from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals, validate_list_contains, validate_str_contains
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.cgroup.object.cgroup_directory_listing_output import CgroupDirectoryListingOutput
+from keywords.cloud_platform.cgroup.object.cgroup_service_parameters_output import CgroupServiceParametersOutput
 from keywords.cloud_platform.cgroup.object.cgroup_subtree_control_output import CgroupSubtreeControlOutput
+from keywords.cloud_platform.system.service.system_service_parameter_keywords import SystemServiceParameterKeywords
 
 # Cgroup version constants. As of 27.03 only v2 is supported, but detection can
 # still report v1 so callers can detect it and fail with a clear message.
@@ -212,3 +214,13 @@ class CgroupKeywords(BaseKeyword):
         for qos_slice in kubepods_listing.get_qos_slice_names():
             names.extend(self.list_directory(f"{kubepods_slice_path}/{qos_slice}").get_names())
         return CgroupDirectoryListingOutput(names)
+
+    def get_cgroup_service_parameters(self) -> CgroupServiceParametersOutput:
+        """Get the cgroup related service parameters.
+
+        Runs: system service-parameter-list
+
+        Returns:
+            CgroupServiceParametersOutput: The service parameters whose name contains 'cgroup'.
+        """
+        return CgroupServiceParametersOutput(SystemServiceParameterKeywords(self.ssh_connection).list_service_parameters())
