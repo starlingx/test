@@ -7,6 +7,7 @@ from framework.ssh.prompt_response import PromptResponse
 from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals, validate_equals_with_retry
 from keywords.base_keyword import BaseKeyword
+from keywords.cloud_platform.backup_restore.system_restore_complete_keywords import SystemRestoreCompleteKeywords
 from keywords.cloud_platform.command_wrappers import oidc_auth_wrap, source_openrc
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_list_keywords import DcManagerSubcloudListKeywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_manager_keywords import DcManagerSubcloudManagerKeywords
@@ -15,6 +16,8 @@ from keywords.cloud_platform.dcmanager.dcmanager_subcloud_state_watcher_keywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_update_keywords import DcManagerSubcloudUpdateKeywords
 from keywords.cloud_platform.rest.dcmanager.get_subcloud_keywords import GetSubcloudKeywords
 from keywords.cloud_platform.ssh.lab_connection_keywords import LabConnectionKeywords
+from keywords.cloud_platform.system.host.system_host_lock_keywords import SystemHostLockKeywords
+from keywords.cloud_platform.system.host.system_host_reinstall_keywords import SystemHostReinstallKeywords
 from keywords.cloud_platform.kpi.dc_kpi_recorder_keywords import DcKpiRecorderKeywords
 from keywords.cloud_platform.version_info.cloud_platform_version_manager import CloudPlatformVersionManager, CloudPlatformVersionManagerClass
 from keywords.files.file_keywords import FileKeywords
@@ -34,6 +37,11 @@ RESTORE_COMPLETE_STATUS = "complete"
 # restore finished, not that it worked: dcmanager can report 'install-failed'
 # on a no-SEL BMC even when it succeeded, so the subcloud itself is checked.
 FACTORY_RESTORE_TERMINAL_STATES = ["factory-restore-complete", "install-failed", "restore-failed"]
+# A duplex install-based restore only brings back controller-0; controller-1 is reinstalled afterwards.
+DUPLEX_RESTORE_STANDBY_CONTROLLER = "controller-1"
+STANDBY_REINSTALL_TIMEOUT = 3600
+# 750.006: automatic configuration is pending during restore, which would otherwise block the unlock.
+RESTORE_UNLOCK_EXCLUDED_ALARMS = ["750.006"]
 
 
 class DcManagerSubcloudBackupKeywords(BaseKeyword):
@@ -921,6 +929,35 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
 
         DcManagerSubcloudStateWatcherKeywords(self.ssh_connection).watch_subclouds(subcloud_names=subcloud_names, field_to_watch="backup_status", in_progress_states=BACKUP_IN_PROGRESS_STATES, complete_state=COMPLETE_LOCAL_STATUS)
 
+    def _complete_duplex_restore(self, subcloud_name: str, with_install: bool) -> None:
+        """Finish a duplex subcloud restore: reinstall controller-1, unlock it, run restore-complete.
+
+        An install-based restore only reinstalls and restores controller-0. controller-1 stays
+        powered off until it is PXE-reinstalled, so the subcloud is not healthy until then.
+        No-op for simplex subclouds or when the restore does not reinstall.
+
+        Args:
+            subcloud_name (str): Restored subcloud.
+            with_install (bool): Whether the restore reinstalled the subcloud.
+        """
+        if not (with_install and self._is_duplex_subcloud(subcloud_name)):
+            return
+
+        standby_host = DUPLEX_RESTORE_STANDBY_CONTROLLER
+        subcloud_ssh = LabConnectionKeywords().get_subcloud_ssh(subcloud_name)
+        power_keywords = PowerKeywords(subcloud_ssh)
+
+        get_logger().log_info(f"Reinstalling {standby_host} of subcloud '{subcloud_name}' via PXE")
+        power_keywords.set_subcloud_boot_device_pxe(subcloud_name, standby_host)
+        power_keywords.power_on_subcloud_host(subcloud_name, standby_host)
+        validate_equals(SystemHostReinstallKeywords(subcloud_ssh).wait_for_host_reinstall(standby_host, STANDBY_REINSTALL_TIMEOUT), True, f"{standby_host} of subcloud '{subcloud_name}' reinstalled")
+
+        get_logger().log_info(f"Unlocking {standby_host} of subcloud '{subcloud_name}'")
+        validate_equals(SystemHostLockKeywords(subcloud_ssh).unlock_host(standby_host, exclude_alarm_ids=RESTORE_UNLOCK_EXCLUDED_ALARMS), True, f"{standby_host} of subcloud '{subcloud_name}' unlocked")
+
+        get_logger().log_info(f"Running system restore-complete on subcloud '{subcloud_name}'")
+        validate_equals(SystemRestoreCompleteKeywords(subcloud_ssh).system_restore_complete(), True, f"restore-complete on subcloud '{subcloud_name}' cleared the restore alarm")
+
     def restore_central_backup(self, subcloud_name: str, release: str, override_values: Optional[str] = None, with_install: bool = True) -> None:
         """Restore a subcloud from its central backup of the given release.
 
@@ -942,6 +979,7 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
         self.restore_subcloud_backup(password, self.ssh_connection, subcloud=subcloud_name, with_install=with_install, release=release, restore_values_path=override_values, wait=False)
 
         DcManagerSubcloudStateWatcherKeywords(self.ssh_connection).watch_single_subcloud(subcloud_name=subcloud_name, field_to_watch="deploy_status", in_progress_states=RESTORE_IN_PROGRESS_STATES, complete_state=RESTORE_COMPLETE_STATUS)
+        self._complete_duplex_restore(subcloud_name, with_install)
 
     def restore_local_backup(self, subcloud_name: str, release: str, override_values: Optional[str] = None, with_install: bool = True, registry: bool = False) -> None:
         """Restore a subcloud from its local backup of the given release.
@@ -966,6 +1004,7 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
         self.restore_subcloud_backup(password, self.ssh_connection, subcloud=subcloud_name, local_only=True, with_install=with_install, release=release, restore_values_path=override_values, registry=registry, wait=False)
 
         DcManagerSubcloudStateWatcherKeywords(self.ssh_connection).watch_single_subcloud(subcloud_name=subcloud_name, field_to_watch="deploy_status", in_progress_states=RESTORE_IN_PROGRESS_STATES, complete_state=RESTORE_COMPLETE_STATUS)
+        self._complete_duplex_restore(subcloud_name, with_install)
 
     def auto_restore_central_backup(self, subcloud_name: str, release: str) -> None:
         """Auto-restore a subcloud from its central backup of the given release.
@@ -1071,6 +1110,8 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
         self.restore_subcloud_backup(password, self.ssh_connection, group=group_name, subcloud_list=subcloud_names, release=release, with_install=with_install, wait=False)
 
         DcManagerSubcloudStateWatcherKeywords(self.ssh_connection).watch_subclouds(subcloud_names=subcloud_names, field_to_watch="deploy_status", in_progress_states=RESTORE_IN_PROGRESS_STATES, complete_state=RESTORE_COMPLETE_STATUS)
+        for subcloud_name in subcloud_names:
+            self._complete_duplex_restore(subcloud_name, with_install)
 
     def restore_group_local_backup(self, group_name: str, subcloud_names: List[str], release: str, with_install: bool = True) -> None:
         """Restore a subcloud group from local backups of the given release.
@@ -1094,6 +1135,8 @@ class DcManagerSubcloudBackupKeywords(BaseKeyword):
         self.restore_subcloud_backup(password, self.ssh_connection, group=group_name, subcloud_list=subcloud_names, local_only=True, release=release, with_install=with_install, wait=False)
 
         DcManagerSubcloudStateWatcherKeywords(self.ssh_connection).watch_subclouds(subcloud_names=subcloud_names, field_to_watch="deploy_status", in_progress_states=RESTORE_IN_PROGRESS_STATES, complete_state=RESTORE_COMPLETE_STATUS)
+        for subcloud_name in subcloud_names:
+            self._complete_duplex_restore(subcloud_name, with_install)
 
     def delete_central_backup(self, subcloud_name: str, release: str) -> None:
         """Delete a subcloud's central backup for the given release and wait for removal.
