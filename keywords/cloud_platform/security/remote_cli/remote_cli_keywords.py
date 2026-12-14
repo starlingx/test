@@ -47,6 +47,8 @@ class RemoteCliKeywords(BaseKeyword):
     TEMP_KUBECONFIG_NAME = "temp-kubeconfig"
     ADMIN_LOGIN_YAML = "admin-login.yaml"
     CA_CERT_NAME = "root-ca-secret.crt"
+    # File in install_dir that records where the extracted tarball came from.
+    TARBALL_SOURCE_MARKER = ".remote_cli_tarball_source"
 
     def __init__(self, ssh_connection: SSHConnection):
         """Constructor.
@@ -77,7 +79,7 @@ class RemoteCliKeywords(BaseKeyword):
         image and configure the working directory.
 
         Args:
-            oam_ip (str): OAM floating IP of the controller (bracket-wrapped for IPv6).
+            oam_ip (str): OAM floating IP of the controller. An IPv6 address is accepted with or without brackets.
             build_server_user (str): Username for the build server.
             build_server_password (str): Password for the build server.
             install_dir (str): Local directory to extract the tarball into.
@@ -98,9 +100,13 @@ class RemoteCliKeywords(BaseKeyword):
         validate_equals(bool(tarball_remote_path), True, "tarball_remote_path could not be resolved from /etc/build.info")
 
         configure_client_script = os.path.join(install_dir, "configure_client.sh")
-        if os.path.isfile(configure_client_script):
-            get_logger().log_info("Step 1: Tarball already extracted, skipping download")
+        tarball_source = f"{build_server_ip}:{tarball_remote_path}"
+        marker_file = os.path.join(install_dir, self.TARBALL_SOURCE_MARKER)
+        if os.path.isfile(configure_client_script) and self._read_tarball_source(marker_file) == tarball_source:
+            get_logger().log_info("Step 1: Tarball already extracted from the same source, skipping download")
         else:
+            if os.path.isfile(configure_client_script):
+                get_logger().log_info(f"Step 1: install_dir '{install_dir}' holds a client from a different or unknown source, downloading again")
             get_logger().log_info("Step 1: Download wrs-remote-clients tarball from build server")
             subprocess.run(["mkdir", "-p", install_dir], capture_output=True, text=True)
             local_tarball = self.download_file_from_build_server(
@@ -120,6 +126,8 @@ class RemoteCliKeywords(BaseKeyword):
             )
             validate_equals(result.returncode, 0, f"Tarball extraction should succeed: {result.stderr}")
             os.remove(local_tarball)
+            with open(marker_file, "w") as f:
+                f.write(tarball_source)
 
         validate_equals(os.path.isfile(configure_client_script), True, f"configure_client.sh should exist at '{configure_client_script}'")
 
@@ -145,7 +153,7 @@ class RemoteCliKeywords(BaseKeyword):
 
         get_logger().log_info("Step 5: Generate temp-kubeconfig with token")
         token = self.kubectl_token.create_token(self.SERVICE_ACCOUNT_NAMESPACE, self.SERVICE_ACCOUNT_NAME)
-        self.ssh_connection.send(f"kubectl config --kubeconfig {self.TEMP_KUBECONFIG_NAME} set-cluster wrcp-cluster --server=https://{oam_ip}:6443 --insecure-skip-tls-verify")
+        self.ssh_connection.send(f"kubectl config --kubeconfig {self.TEMP_KUBECONFIG_NAME} set-cluster wrcp-cluster --server=https://{self._format_host_for_url(oam_ip)}:6443 --insecure-skip-tls-verify")
         self.validate_success_return_code(self.ssh_connection)
         self.ssh_connection.send(f"kubectl config --kubeconfig {self.TEMP_KUBECONFIG_NAME} set-credentials {self.SERVICE_ACCOUNT_NAME} --token={token}")
         self.validate_success_return_code(self.ssh_connection)
@@ -170,10 +178,11 @@ class RemoteCliKeywords(BaseKeyword):
         self.validate_success_return_code(self.ssh_connection)
 
         get_logger().log_info("Step 8: Run configure_client.sh on test machine")
+        # Always regenerate it: it holds the address, password and region of this lab, so one
+        # left in install_dir by an earlier run could belong to another lab.
         openrc_file = os.path.join(install_dir, "admin-openrc.sh")
-        if not os.path.isfile(openrc_file):
-            with open(openrc_file, "w") as f:
-                f.write(self._build_admin_openrc(oam_ip))
+        with open(openrc_file, "w") as f:
+            f.write(self._build_admin_openrc(oam_ip))
         os.chmod(configure_client_script, 0o755)
         cfg_result = subprocess.run(
             [configure_client_script, "-k", local_kubeconfig, "-w", working_dir, "-p", docker_image],
@@ -202,6 +211,37 @@ class RemoteCliKeywords(BaseKeyword):
         validate_equals(pull_result.returncode, 0, f"Docker image pull should succeed: {pull_result.stderr}")
         get_logger().log_info("Remote CLI setup complete")
 
+    @staticmethod
+    def _format_host_for_url(host: str) -> str:
+        """Format a host address for use in a URL.
+
+        An IPv6 address needs brackets in a URL (https://[addr]:port). The address is accepted
+        with or without brackets, so callers do not have to agree on one form.
+
+        Args:
+            host (str): IPv4 address, IPv6 address (with or without brackets) or host name.
+
+        Returns:
+            str: The host, bracket-wrapped if it is an IPv6 address.
+        """
+        bare_host = host.strip().strip("[]")
+        return f"[{bare_host}]" if ":" in bare_host else bare_host
+
+    @staticmethod
+    def _read_tarball_source(marker_file: str) -> str:
+        """Read where the tarball extracted in install_dir came from.
+
+        Args:
+            marker_file (str): Path of the marker file written by setup().
+
+        Returns:
+            str: The recorded source, or an empty string if there is no marker file.
+        """
+        if not os.path.isfile(marker_file):
+            return ""
+        with open(marker_file) as f:
+            return f.read().strip()
+
     def _build_admin_openrc(self, oam_ip: str) -> str:
         """Build the admin-openrc.sh content for the remote CLI container.
 
@@ -212,16 +252,15 @@ class RemoteCliKeywords(BaseKeyword):
         platform openrc uses.
 
         Args:
-            oam_ip (str): OAM floating IP of the controller (bracket-wrapped for IPv6).
+            oam_ip (str): OAM floating IP of the controller. An IPv6 address is accepted with or without brackets.
 
         Returns:
             str: Content to write to admin-openrc.sh.
         """
         system_show = SystemShowKeywords(self.ssh_connection).system_show().get_system_show_object()
         protocol = "https" if str(system_show.get_https_enabled()).lower() == "true" else "http"
-        floating_ip = oam_ip.strip("[]")
         openrc_lines = [
-            f"export OS_AUTH_URL={protocol}://{floating_ip}:5000/v3",
+            f"export OS_AUTH_URL={protocol}://{self._format_host_for_url(oam_ip)}:5000/v3",
             "export OS_PROJECT_NAME=admin",
             "export OS_USER_DOMAIN_NAME=Default",
             "export OS_PROJECT_DOMAIN_NAME=Default",
@@ -536,7 +575,7 @@ class RemoteCliKeywords(BaseKeyword):
             raise KeywordException(f"Remote CLI command '{command}' did not finish within {timeout} seconds") from e
 
         if result.returncode != 0:
-            get_logger().log_warning(f"Remote CLI command '{command}' returned exit code {result.returncode}. stderr: {result.stderr}")
+            get_logger().log_warning(f"Remote CLI command '{command}' returned exit code {result.returncode}. stdout: {result.stdout} stderr: {result.stderr}")
         return result.returncode, result.stdout.splitlines(), result.stderr
 
     def teardown(self, install_dir: str = "", working_dir: str = "") -> None:
