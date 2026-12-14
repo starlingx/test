@@ -1,4 +1,5 @@
 import ipaddress
+from typing import Optional
 
 from config.configuration_manager import ConfigurationManager
 from framework.ssh.ssh_connection import SSHConnection
@@ -13,12 +14,14 @@ class IPMIToolChassisBootdevKeywords(BaseKeyword):
     Supports setting boot device to PXE, disk, CD/DVD, and other boot options.
     """
 
-    def __init__(self, ssh_connection: SSHConnection, host_name: str):
+    def __init__(self, ssh_connection: SSHConnection, host_name: str, subcloud_name: Optional[str] = None):
         """Initialize IPMIToolChassisBootdevKeywords with SSH connection and host details.
         
         Args:
             ssh_connection (SSHConnection): SSH connection to the system.
             host_name (str): Name of the host node to configure.
+            subcloud_name (Optional[str]): When set, host_name is looked up in this subcloud's
+                lab config (with the subcloud's BMC password) instead of the top-level lab.
             
         Raises:
             ValueError: If BMC IP is not configured or has invalid format.
@@ -28,6 +31,9 @@ class IPMIToolChassisBootdevKeywords(BaseKeyword):
         lab_config = ConfigurationManager.get_lab_config()
         self.bm_password = lab_config.get_bm_password()
         if host_name:
+            if subcloud_name:
+                lab_config = lab_config.get_subcloud(subcloud_name)
+                self.bm_password = lab_config.get_bm_password()
             node = lab_config.get_node(host_name)
             self.bm_ip = node.get_bm_ip()
             self.bm_username = node.get_bm_username()
