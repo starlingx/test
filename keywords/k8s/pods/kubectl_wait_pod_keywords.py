@@ -7,6 +7,7 @@ from framework.validation.validation_response import ValidationResponse
 from keywords.k8s.daemonsets.kubectl_get_daemonsets_keywords import KubectlGetDaemonsetsKeywords
 from keywords.k8s.k8s_base_keyword import K8sBaseKeyword
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
+from keywords.k8s.pods.object.kubectl_daemonset_ready_pods_output import KubectlDaemonSetReadyPodsOutput
 
 
 class KubectlWaitPodKeywords(K8sBaseKeyword):
@@ -81,5 +82,31 @@ class KubectlWaitPodKeywords(K8sBaseKeyword):
             pods = KubectlGetPodsKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).get_pods_json(namespace=namespace, label=workload.get_label_selector()).get_pod_records()
             ready_pods = workload.get_ready_pods(pods)
             return ValidationResponse(bool(ready_pods), ready_pods)
+
+        return validate_equals_with_retry(observe, True, "DaemonSet pods ready on every eligible node", timeout=timeout, polling_sleep_time=polling_sleep_time)
+
+    def wait_for_daemonset_pods_ready(self, namespace: str, daemonset_name: str | None = None, timeout: int = 300, polling_sleep_time: int = 5) -> KubectlDaemonSetReadyPodsOutput:
+        """Wait like wait_for_daemonset_ready, and return the ready pods as pod objects.
+
+        The readiness checks are those of wait_for_daemonset_ready. The pod objects come from the
+        same observation that found the pods ready, so their state (for example the restart count)
+        matches that observation.
+
+        Args:
+            namespace (str): Namespace containing the DaemonSet and its pods.
+            daemonset_name (str | None): DaemonSet name; None requires exactly one in the namespace.
+            timeout (int): Maximum polling duration in seconds.
+            polling_sleep_time (int): Delay between readiness observations in seconds.
+
+        Returns:
+            KubectlDaemonSetReadyPodsOutput: The current ready pods, one per eligible node.
+        """
+
+        def observe() -> ValidationResponse:
+            workload = KubectlGetDaemonsetsKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).get_daemonset_workload(namespace, daemonset_name)
+            pods_output = KubectlGetPodsKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).get_pods_json(namespace=namespace, label=workload.get_label_selector())
+            ready_pod_names = workload.get_ready_pod_names(pods_output)
+            ready_pods = KubectlDaemonSetReadyPodsOutput([pods_output.get_pod(name) for name in ready_pod_names])
+            return ValidationResponse(bool(ready_pod_names), ready_pods)
 
         return validate_equals_with_retry(observe, True, "DaemonSet pods ready on every eligible node", timeout=timeout, polling_sleep_time=polling_sleep_time)

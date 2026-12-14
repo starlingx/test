@@ -48,6 +48,38 @@ def test_wait_reads_named_or_unique_daemonset(daemonset_reader, daemonset_name):
     assert "app=test" in commands[-1]
 
 
+def test_daemonset_pods_ready_returns_an_output_object_of_pod_objects(daemonset_reader):
+    """The pod-object variant applies the same wait and returns named getters instead of a dict or raw records."""
+    keyword, _, _, _, _ = daemonset_reader
+    ready_pods = keyword.wait_for_daemonset_pods_ready("test", timeout=0)
+    assert ready_pods.get_node_names() == ["worker-0"]
+    pod = ready_pods.get_pod_on_node("worker-0")
+    assert (pod.get_name(), pod.get_node(), pod.is_ready(), pod.get_restart_count()) == ("test-1", "worker-0", True, 0)
+    assert [pod.get_name() for pod in ready_pods.get_pods()] == ["test-1"]
+
+
+def test_daemonset_pods_ready_keeps_the_restart_count_of_the_observation(daemonset_reader):
+    """The restart count comes from the same observation that found the pod ready."""
+    keyword, _, _, _, pod = daemonset_reader
+    pod["status"]["containerStatuses"][0]["restartCount"] = 3
+    assert keyword.wait_for_daemonset_pods_ready("test", timeout=0).get_pod_on_node("worker-0").get_restart_count() == 3
+
+
+def test_daemonset_pods_ready_reads_the_pods_once_per_observation(daemonset_reader):
+    """The pod objects come from the pod listing of the observation itself; no extra listing is made."""
+    keyword, connection, _, _, _ = daemonset_reader
+    keyword.wait_for_daemonset_pods_ready("test", timeout=0)
+    assert sum("get pods" in call.args[0] for call in connection.send.call_args_list) == 1
+
+
+def test_daemonset_pods_ready_does_not_pass_an_incomplete_rollout(daemonset_reader):
+    """An incomplete rollout times out, exactly as in wait_for_daemonset_ready."""
+    keyword, _, daemonset, _, _ = daemonset_reader
+    daemonset["status"]["updatedNumberScheduled"] = 0
+    with pytest.raises(TimeoutError):
+        keyword.wait_for_daemonset_pods_ready("test", timeout=0)
+
+
 @pytest.mark.parametrize("transition", ["unobserved_generation", "old_template", "missing_node", "unready_container"])
 def test_wait_refreshes_workload_until_current_rollout(daemonset_reader, transition):
     """Poll stale and incomplete evidence again instead of returning a false pass."""
