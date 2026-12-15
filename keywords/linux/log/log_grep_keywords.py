@@ -95,3 +95,50 @@ class LogGrepKeywords(BaseKeyword):
                 return int(stripped_line)
 
         raise KeywordException(f"Could not count occurrences of '{pattern}' in '{log_path}': the file is missing, unreadable, or the command returned no count. Output: {output!r}")
+
+    def count_pattern_occurrences_since(self, log_path: str, since_timestamp: str, pattern: str, secondary_pattern: Optional[str] = None, ignore_case: bool = False) -> int:
+        """Count the lines of a log file that match a pattern and were logged at or after a timestamp, using sudo.
+
+        Lines are selected from the first line whose timestamp (YYYY-MM-DD HH:MM:SS or
+        YYYY-MM-DDTHH:MM:SS, anywhere in the line) is at or after since_timestamp. Every
+        line after it is kept, including lines without a timestamp such as tracebacks.
+        The rotated file '<log_path>.1.gz' is read first when it exists, so a rotation
+        after since_timestamp does not hide lines. Get since_timestamp from the same host
+        with DateKeywords.get_current_datetime() so both use the same clock and timezone.
+
+        Patterns are matched as fixed strings and are shell-quoted.
+
+        Args:
+            log_path (str): Absolute path to the log file to search.
+            since_timestamp (str): Start time, 'YYYY-MM-DDTHH:MM:SS' or 'YYYY-MM-DD HH:MM:SS'.
+            pattern (str): Primary fixed-string pattern. A line must contain it to count.
+            secondary_pattern (Optional[str]): Optional fixed-string pattern that a line
+                must also contain to count. Defaults to None.
+            ignore_case (bool): Whether matching ignores case. Defaults to False.
+
+        Returns:
+            int: Number of matching lines logged at or after since_timestamp.
+
+        Raises:
+            KeywordException: If the log file does not exist or is not readable, or if
+                the command output does not contain a count.
+        """
+        grep_options = "-F -i" if ignore_case else "-F"
+        quoted_path = shlex.quote(log_path)
+        quoted_rotated_path = shlex.quote(f"{log_path}.1.gz")
+        since = since_timestamp.replace("T", " ")[:19]
+        timestamp_regex = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ T][0-9][0-9]:[0-9][0-9]:[0-9][0-9]"
+        awk_program = f'found {{ print; next }} match($0, /{timestamp_regex}/) {{ ts = substr($0, RSTART, 19); sub("T", " ", ts); if (ts >= since) {{ found = 1; print }} }}'
+        read_logs = f"{{ if [ -f {quoted_rotated_path} ]; then zcat {quoted_rotated_path}; fi; cat {quoted_path}; }}"
+        pipeline = f"{read_logs} | awk -v since={shlex.quote(since)} {shlex.quote(awk_program)} | grep {grep_options} -e {shlex.quote(pattern)}"
+        if secondary_pattern:
+            pipeline += f" | grep {grep_options} -e {shlex.quote(secondary_pattern)}"
+        # Same as count_pattern_occurrences(): a missing file produces no output, 'wc -l' always prints a number.
+        count_command = f"test -f {quoted_path} && {pipeline} | wc -l"
+        output = self.ssh_connection.send_as_sudo_non_interactive(f"sh -c {shlex.quote(count_command)}")
+        lines = output if isinstance(output, list) else str(output).splitlines()
+        for line in reversed(lines):
+            stripped_line = line.strip()
+            if stripped_line.isdigit():
+                return int(stripped_line)
+        raise KeywordException(f"Could not count occurrences of '{pattern}' since '{since_timestamp}' in '{log_path}': the file is missing, unreadable, or the command returned no count. Output: {output!r}")

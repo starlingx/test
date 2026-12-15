@@ -121,3 +121,15 @@ class SystemApplicationShowKeywords(BaseKeyword):
             return ValidationResponse(system_application_object.get_updated_at(), system_application_object)
 
         return validate_not_equals_with_retry(get_updated_at, previous_updated_at, f"Application '{app_name}' updated_at changed", timeout=timeout, polling_sleep_time=polling_sleep_time)
+
+    def get_app_version(self, app_name: str) -> str:
+        """
+        Get the current version of an application.
+
+        Args:
+            app_name (str): Name of the application
+
+        Returns:
+            str: Application version
+        """
+        return self.get_system_application_show(app_name).get_system_application_object().get_version()
