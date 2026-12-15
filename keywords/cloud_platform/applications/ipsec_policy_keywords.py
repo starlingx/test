@@ -29,6 +29,7 @@ DEFAULT_READINESS_TIMEOUT = 300
 DEFAULT_POLL_INTERVAL = 5
 APPLICATION_NAME = "ipsec-policy-operator"
 POLICY_RESOURCE = "ipsecpolicies.starlingx.io"
+AGENT_NODE_LABEL = "ipsec-policy-agent-operator"
 
 
 class IPsecPolicyKeywords(K8sBaseKeyword):
@@ -104,6 +105,32 @@ class IPsecPolicyKeywords(K8sBaseKeyword):
 
         validate_equals_with_retry(has_scheduled_nodes, True, "Policy agent scheduling labels propagated", timeout=timeout, polling_sleep_time=DEFAULT_POLL_INTERVAL)
         return KubectlWaitPodKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).wait_for_daemonset_ready(APPLICATION_NAME, timeout=timeout)
+
+    def get_agent_node_labels(self) -> dict[str, str | None]:
+        """Read the policy-agent scheduling label of every node.
+
+        Returns:
+            dict[str, str | None]: Node names mapped to the label value, or None when absent.
+        """
+        nodes = KubernetesResourceListOutput(KubectlGetResourceKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).get_resource_field("nodes", "", "{@}"))
+        return nodes.get_labels(AGENT_NODE_LABEL)
+
+    def wait_for_agent_labels_removed(self, timeout: int = DEFAULT_READINESS_TIMEOUT) -> None:
+        """Wait until the asynchronously removed agent node labels are gone from every node.
+
+        Args:
+            timeout (int): Maximum wait in seconds.
+        """
+
+        def labels_cleared() -> bool:
+            """Observe asynchronous label removal across the node inventory.
+
+            Returns:
+                bool: Whether no node still carries the agent label.
+            """
+            return all(value is None for value in self.get_agent_node_labels().values())
+
+        validate_equals_with_retry(labels_cleared, True, "Policy agent node labels removed", timeout=timeout, polling_sleep_time=DEFAULT_POLL_INTERVAL)
 
     def read_policy_security_associations(self, node_connection: SSHConnection) -> IPsecPolicySAOutput:
         """Read policy SAs on the explicitly connected host without modifying them.
