@@ -2,6 +2,7 @@ import time
 
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.base_keyword import BaseKeyword
+from keywords.cloud_platform.sm.object.sm_dump_output import SMDumpOutput
 
 
 class SMKeywords(BaseKeyword):
@@ -34,6 +35,16 @@ class SMKeywords(BaseKeyword):
         """
         self.ssh_connection.send_as_sudo(f"sm-restart-safe service {service_name}")
         self.validate_success_return_code(self.ssh_connection)
+
+    def get_sm_dump(self) -> SMDumpOutput:
+        """Runs sm-dump and returns the parsed service groups and services.
+
+        Returns:
+            SMDumpOutput: Parsed sm-dump output.
+        """
+        output = self.ssh_connection.send_as_sudo("sm-dump")
+        self.validate_success_return_code(self.ssh_connection)
+        return SMDumpOutput(output)
 
     def sm_query(self, service_name: str) -> str:
         """
