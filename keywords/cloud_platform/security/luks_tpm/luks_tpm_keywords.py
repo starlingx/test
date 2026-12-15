@@ -33,6 +33,8 @@ class LuksTpmKeywords(BaseKeyword):
     PASSPHRASE_SIZE = 32
     TCTI = "tabrmd:"
     TPM_TOOLS = ("tpm2_nvread", "tpm2_nvreadpublic", "tpm2_getcap", "tpm2_dictionarylockout")
+    NV_DESIGN_RANGE_START = 0x01800000  # LUKS passphrase NV handle range from the design, confirm with dev
+    NV_DESIGN_RANGE_END = 0x018000FF
     WRONG_OWNER_AUTH = "00" * 32
     TPM_GROUP = "tss"
 
@@ -121,6 +123,15 @@ class LuksTpmKeywords(BaseKeyword):
         result = self._run_as_user(f"ls {self.TPM_DEVICE_NODE} {self.TPM_RESOURCE_MANAGER_NODE} 2>&1")
         return result.get_return_code() == 0
 
+    def is_tpm_device_node_present(self) -> bool:
+        """Check whether the TPM device node exists.
+
+        Returns:
+            bool: True if /dev/tpm0 exists.
+        """
+        result = self._run_as_user(f"ls {self.TPM_DEVICE_NODE} 2>&1")
+        return result.get_return_code() == 0
+
     def are_tpm_tools_installed(self) -> bool:
         """Check whether the tpm2 command line tools used by the tests are installed.
 
@@ -189,6 +200,52 @@ class LuksTpmKeywords(BaseKeyword):
             get_logger().log_info(f"tpm2_nvreadpublic failed: {result.get_output()}")
             return None
         return TpmNvPublicOutput(result.get_output()).get_index_info(self.NV_INDEX)
+
+    def get_nv_indexes_in_design_range(self) -> list[TpmNvIndexInfo]:
+        """List the NV indexes of the TPM whose handle is in the LUKS passphrase design range.
+
+        Returns:
+            list[TpmNvIndexInfo]: The NV indexes with a handle from 0x01800000 to 0x018000FF.
+
+        Raises:
+            KeywordException: If the NV indexes cannot be listed.
+        """
+        result = self._run_as_root(f"tpm2_nvreadpublic -T {self.TCTI} 2>&1")
+        if result.get_return_code() != 0:
+            raise KeywordException(f"Cannot list the NV indexes: {result.get_output()}")
+        indexes = TpmNvPublicOutput(result.get_output()).get_indexes()
+        return [index for index in indexes if self.NV_DESIGN_RANGE_START <= index.get_index() <= self.NV_DESIGN_RANGE_END]
+
+    def is_luks_volume_active(self) -> bool:
+        """Check whether the LUKS volume is open.
+
+        Returns:
+            bool: True if cryptsetup reports the volume as active.
+        """
+        result = self._run_as_root(f"cryptsetup status {self.LUKS_MAPPER_NAME} 2>&1")
+        return result.get_return_code() == 0 and re.search(r"\bis active\b", result.get_output()) is not None
+
+    def is_hwid_passphrase_type(self) -> bool:
+        """Check whether the host records a hardware ID based passphrase type.
+
+        Returns:
+            bool: True if the recorded type is HWID or HWID_V2.
+        """
+        return self.get_passphrase_type().upper() in ("HWID", "HWID_V2")
+
+    def count_tpm_commands_in_journal(self) -> int:
+        """Count the lines of the luks-fs-mgr journal that show a tpm2 command being run.
+
+        A host without a TPM must never run one. Lines that only say the TPM was skipped do not count.
+
+        Returns:
+            int: Number of journal lines that name a tpm2 tool.
+        """
+        result = self._run_as_root(f"journalctl -u {self.SERVICE_NAME} --no-pager 2>&1 | grep -ci tpm2_")
+        digits = re.findall(r"^\s*(\d+)\s*$", result.get_output(), re.MULTILINE)
+        if not digits:
+            raise KeywordException(f"Cannot read the {self.SERVICE_NAME} journal: {result.get_output()}")
+        return int(digits[-1])
 
     def get_passphrase_length(self) -> int:
         """Read the passphrase from the NV index with the platform owner auth and return its length.
