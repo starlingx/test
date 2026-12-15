@@ -2,9 +2,11 @@
 
 import time
 
+from config.configuration_manager import ConfigurationManager
 from framework.logging.automation_logger import get_logger
 from framework.ssh.prompt_response import PromptResponse
 from framework.ssh.ssh_connection import SSHConnection
+from framework.ssh.ssh_connection_manager import SSHConnectionManager
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.command_wrappers import source_openrc
 from keywords.linux.keyring.keyring_keywords import KeyringKeywords
@@ -302,3 +304,76 @@ class LdapKeywords(BaseKeyword):
         is_reachable = "result: 0" in raw or "namingcontexts" in raw.lower()
         get_logger().log_info(f"LDAP connectivity to {host}: {'OK' if is_reachable else 'FAILED'}")
         return is_reachable
+
+    def change_own_password(self, username: str, old_password: str, new_password: str) -> bool:
+        """Change the password of an LDAP user as the user itself, binding with the old password.
+
+        A password changed by the user is not marked for a forced change, unlike a password reset by the administrator.
+
+        Args:
+            username (str): LDAP username.
+            old_password (str): The current password.
+            new_password (str): The new password.
+
+        Returns:
+            bool: True if LDAP accepted the change.
+        """
+        user_dn = f"uid={username},{self.USER_BASE_DN}"
+        self.ssh_connection.send(f"ldappasswd -x -D '{user_dn}' -w '{old_password}' -s '{new_password}' '{user_dn}' > /dev/null 2>&1")
+        is_changed = self.ssh_connection.get_return_code() == 0
+        self.ssh_connection.send_as_sudo("sss_cache -E")
+        return is_changed
+
+    def is_password_valid(self, username: str, password: str) -> bool:
+        """Check whether LDAP accepts a password for a user, with a simple bind (ldapwhoami).
+
+        Args:
+            username (str): LDAP username.
+            password (str): The password to try.
+
+        Returns:
+            bool: True if the bind succeeded.
+        """
+        user_dn = f"uid={username},{self.USER_BASE_DN}"
+        self.ssh_connection.send(f"ldapwhoami -x -D '{user_dn}' -w '{password}' > /dev/null 2>&1")
+        return self.ssh_connection.get_return_code() == 0
+
+    def is_user_resolvable(self, username: str) -> bool:
+        """Check whether the system resolves an LDAP user (the 'id' command), after the SSSD cache is cleared.
+
+        Args:
+            username (str): LDAP username.
+
+        Returns:
+            bool: True if 'id' finds the user.
+        """
+        self.ssh_connection.send_as_sudo("sss_cache -E")
+        self.ssh_connection.send(f"id {username} > /dev/null 2>&1")
+        return self.ssh_connection.get_return_code() == 0
+
+    def remove_home_directory(self, username: str) -> None:
+        """Remove the home directory that the system created for an LDAP user at its first login.
+
+        Args:
+            username (str): LDAP username.
+        """
+        self.ssh_connection.send_as_sudo(f"rm -rf /home/{username}")
+
+    def can_log_in_over_ssh(self, username: str, password: str) -> bool:
+        """Check whether an LDAP user can log in over SSH to the active controller (floating address).
+
+        Args:
+            username (str): LDAP username.
+            password (str): The password to log in with.
+
+        Returns:
+            bool: True if the login succeeded and the session runs as that user.
+        """
+        lab_config = ConfigurationManager.get_lab_config()
+        jump_host = lab_config.get_jump_host_configuration() if lab_config.is_use_jump_server() else None
+        session = SSHConnectionManager.create_ssh_connection(lab_config.get_floating_ip(), username, password, ssh_port=lab_config.get_ssh_port(), jump_host=jump_host)
+        if not session.is_connected:
+            return False
+        output = session.send("whoami")
+        lines = output.splitlines() if isinstance(output, str) else output
+        return username in [line.strip() for line in lines]

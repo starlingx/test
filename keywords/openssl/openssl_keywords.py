@@ -1,7 +1,6 @@
 """OpenSSLKeywords keywords."""
 
 import base64
-
 from datetime import datetime, timezone
 
 from framework.exceptions.keyword_exception import KeywordException
@@ -333,6 +332,33 @@ class OpenSSLKeywords(BaseKeyword):
             cmd = f"openssl req -x509 -nodes -newkey rsa:{rsa_size} -keyout {key_path} -out {cert_path} -days {days} -subj '{subj}'"
         self.ssh_connection.send(cmd)
         self.validate_success_return_code(self.ssh_connection)
+
+    def generate_self_signed_ca_certificate_expiring_in(self, key_path: str, cert_path: str, subj: str, seconds: int) -> None:
+        """Generate a self-signed CA certificate that became valid a day ago and expires after the given number of seconds.
+
+        Args:
+            key_path (str): Path to write the RSA private key.
+            cert_path (str): Path to write the certificate.
+            subj (str): Certificate subject string.
+            seconds (int): Seconds from now until the certificate expires.
+        """
+        not_before = "$(date -u -d '-1 day' +%Y%m%d%H%M%SZ)"
+        not_after = f"$(date -u -d '+{seconds} seconds' +%Y%m%d%H%M%SZ)"
+        cmd = f"openssl req -x509 -nodes -newkey rsa:2048 -keyout {key_path} -out {cert_path} -subj '{subj}' -not_before {not_before} -not_after {not_after} -addext 'basicConstraints=critical,CA:TRUE'"
+        self.ssh_connection.send(cmd)
+        self.validate_success_return_code(self.ssh_connection)
+
+    def is_certificate_expired(self, cert_path: str) -> bool:
+        """Check whether a certificate file has expired.
+
+        Args:
+            cert_path (str): Path of the certificate.
+
+        Returns:
+            bool: True if the certificate is no longer valid now.
+        """
+        self.ssh_connection.send(f"openssl x509 -in {cert_path} -noout -checkend 0 > /dev/null")
+        return self.ssh_connection.get_return_code() != 0
 
     def get_cert_text_from_file(self, cert_path: str) -> str:
         """Get full openssl x509 -text output from a certificate file.

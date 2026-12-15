@@ -88,3 +88,35 @@ class OpenstackUserListKeywords(BaseKeyword):
 
         # Join all output lines to capture complete error message
         return "\n".join(output) if isinstance(output, list) else str(output)
+
+    def set_password(self, username: str, password: str) -> None:
+        """Set the password of an OpenStack user.
+
+        Args:
+            username (str): The username or ID.
+            password (str): The new password.
+        """
+        self.ssh_connection.send(source_openrc(f"openstack user set --password {shlex.quote(password)} {shlex.quote(username)}"), get_pty=True)
+        self.validate_success_return_code(self.ssh_connection)
+
+    def add_role(self, username: str, project_name: str, role_name: str) -> None:
+        """Give an OpenStack user a role on a project.
+
+        Args:
+            username (str): The username or ID.
+            project_name (str): The project name (for example 'admin').
+            role_name (str): The role name (for example 'admin').
+        """
+        self.ssh_connection.send(source_openrc(f"openstack role add --project {shlex.quote(project_name)} --user {shlex.quote(username)} {shlex.quote(role_name)}"), get_pty=True)
+        self.validate_success_return_code(self.ssh_connection)
+
+    def is_user_present(self, username: str) -> bool:
+        """Check whether an OpenStack user exists.
+
+        Args:
+            username (str): The username.
+
+        Returns:
+            bool: True if the user is listed.
+        """
+        return username in self.get_openstack_user_list().get_user_names()
