@@ -24,26 +24,12 @@ class IPMIToolChassisPowerKeywords(BaseKeyword):
     Class for IMPITool Chassis Power Keywords
     """
 
-    def __init__(self, ssh_connection: SSHConnection, host_name: str, subcloud_name: Optional[str] = None):
-        """Constructor.
-
-        Args:
-            ssh_connection (SSHConnection): SSH connection used to run the IPMI commands.
-            host_name (str): Name of the host whose BMC is targeted. May be None.
-            subcloud_name (Optional[str]): When set, host_name is looked up in this subcloud's
-                lab config (with the subcloud's BMC password) instead of the top-level lab.
-        """
+    def __init__(self, ssh_connection: SSHConnection, host_name: str):
         self.ssh_connection = ssh_connection
 
         lab_config = ConfigurationManager.get_lab_config()
         self.bm_password = lab_config.get_bm_password()
-        if host_name and subcloud_name:
-            sc_config = lab_config.get_subcloud(subcloud_name)
-            bmc = resolve_bmc_credentials(sc_config.get_node(host_name), password_fallback_config=sc_config)
-            self.bm_ip = bmc.get_bm_ip()
-            self.bm_username = bmc.get_bm_username()
-            self.bm_password = bmc.get_bm_password()
-        elif host_name:
+        if host_name:
             node = lab_config.get_node(host_name)
             # Reuse the shared BMC credential resolver for the node's BMC IP /
             # username and the BMC IP validation, so this logic is not

@@ -341,30 +341,6 @@ class PowerKeywordsImplementation:
         """
         IPMIToolChassisPowerKeywords(self.ssh_connection, None).power_off_subcloud(subcloud_name)
 
-    def set_subcloud_boot_device_pxe(self, subcloud_name: str, host_name: str) -> bool:
-        """Set the next boot device of a subcloud host to PXE (network boot).
-
-        Args:
-            subcloud_name (str): The name of the subcloud.
-            host_name (str): The name of the host in the subcloud.
-
-        Returns:
-            bool: True if the boot device was successfully set to PXE.
-        """
-        return IPMIToolChassisBootdevKeywords(self.ssh_connection, host_name, subcloud_name).set_chassis_bootdev_pxe()
-
-    def power_on_subcloud_host(self, subcloud_name: str, host_name: str) -> None:
-        """Send an IPMI chassis power on to a subcloud host without waiting for it to be healthy.
-
-        Unlike power_on(), this does not check host health or alarms, since the host is
-        expected to be reinstalling and is not yet part of the system.
-
-        Args:
-            subcloud_name (str): The name of the subcloud.
-            host_name (str): The name of the host in the subcloud.
-        """
-        IPMIToolChassisPowerKeywords(self.ssh_connection, host_name, subcloud_name).power_on()
-
     def set_boot_device_pxe(self, host_name: str) -> bool:
         """Set the next boot device of the host to PXE (network boot).
 

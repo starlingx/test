@@ -217,27 +217,6 @@ class PowerKeywords(BaseKeyword):
         """
         self.implementation.power_off_subcloud(subcloud_name)
 
-    def set_subcloud_boot_device_pxe(self, subcloud_name: str, host_name: str) -> bool:
-        """Set the next boot device of a subcloud host to PXE (network boot).
-
-        Args:
-            subcloud_name (str): The name of the subcloud.
-            host_name (str): The name of the host in the subcloud.
-
-        Returns:
-            bool: True if the boot device was successfully set to PXE.
-        """
-        return self.implementation.set_subcloud_boot_device_pxe(subcloud_name, host_name)
-
-    def power_on_subcloud_host(self, subcloud_name: str, host_name: str) -> None:
-        """Send an IPMI chassis power on to a subcloud host without waiting for it to be healthy.
-
-        Args:
-            subcloud_name (str): The name of the subcloud.
-            host_name (str): The name of the host in the subcloud.
-        """
-        self.implementation.power_on_subcloud_host(subcloud_name, host_name)
-
     def set_boot_device_pxe(self, host_name: str) -> bool:
         """Set the next boot device of the host to PXE (network boot).
 
