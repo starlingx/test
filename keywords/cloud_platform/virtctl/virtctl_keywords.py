@@ -90,7 +90,7 @@ class VirtctlKeywords(BaseKeyword):
         password: str,
         namespace: str = "default",
     ) -> None:
-        """Login to a cirros VM via virtctl console and verify it is accessible.
+        """Login to a VM via virtctl console and verify it is accessible.
 
         Attaches to the VM console over this keyword's SSH connection, logs in, and once the
         guest shell prompt appears detaches with Ctrl+] back to the controller shell. The
@@ -120,7 +120,7 @@ class VirtctlKeywords(BaseKeyword):
         namespace_flag = f" -n {namespace}" if namespace != "default" else ""
         detach_prompts = self._detach_console_prompts("$")
         prompts = [
-            PromptResponse(f"{vm_name}", None),
+            self._attach_console_prompt(),
             PromptResponse("login:", username),
             PromptResponse("assword:", password),
             *detach_prompts,
@@ -158,7 +158,9 @@ class VirtctlKeywords(BaseKeyword):
         def reached_login_prompt() -> bool:
             """Attach the console once (bounded) and report whether 'login:' appeared."""
             get_logger().log_info(f"Checking whether VM {vm_name} has reached the login prompt")
-            prompts = self._detach_console_prompts("login:")
+            # Press Enter on attach so a guest that already booted redraws its 'login:'
+            # prompt; a serial console prints nothing on attach.
+            prompts = [self._attach_console_prompt(), *self._detach_console_prompts("login:")]
             result = self._ssh_connection.send_expect_prompts(f"virtctl console {vm_name}{namespace_flag}", prompts, command_timeout=poll_interval, reconnect_timeout=poll_interval)
             output = ""
             if isinstance(result, list):
@@ -272,8 +274,10 @@ class VirtctlKeywords(BaseKeyword):
         get_logger().log_info(f"Checking CPU count for VM {vm_name}, expecting {expected_cpus}")
 
         namespace_flag = f" -n {namespace}" if namespace != "default" else ""
+        # Press Enter on attach so an already-booted guest redraws 'login:', and detach at the
+        # 'login:' shown after 'exit' so the exit-status probe runs on the controller shell.
         prompts = [
-            PromptResponse(f"{vm_name}", ""),
+            self._attach_console_prompt(),
             PromptResponse("login:", username),
             PromptResponse("assword:", password),
             PromptResponse("$", "lscpu | grep 'CPU(s):'"),
@@ -318,8 +322,9 @@ class VirtctlKeywords(BaseKeyword):
         get_logger().log_info(f"Checking memory for VM {vm_name}, expecting {expected_memory_mb}MB")
 
         namespace_flag = f" -n {namespace}" if namespace != "default" else ""
+        # Same attach and detach as check_vm_cpu_count.
         prompts = [
-            PromptResponse(f"{vm_name}", ""),
+            self._attach_console_prompt(),
             PromptResponse("login:", username),
             PromptResponse("assword:", password),
             PromptResponse("$", "free -m | grep Mem"),

@@ -12,6 +12,7 @@ from keywords.cloud_platform.system.application.system_application_apply_keyword
 from keywords.cloud_platform.system.application.system_application_list_keywords import SystemApplicationListKeywords
 from keywords.cloud_platform.system.application.system_application_remove_keywords import SystemApplicationRemoveKeywords
 from keywords.cloud_platform.system.application.system_application_upload_keywords import SystemApplicationUploadKeywords
+from keywords.cloud_platform.system.helm.system_helm_override_keywords import SystemHelmOverrideKeywords
 from keywords.cloud_platform.system.host.system_host_label_keywords import SystemHostLabelKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
 from keywords.cloud_platform.system.host.system_host_lock_keywords import SystemHostLockKeywords
@@ -33,6 +34,7 @@ from keywords.k8s.patch.kubectl_apply_patch_keywords import KubectlApplyPatchKey
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
 from keywords.k8s.pods.kubectl_wait_pod_keywords import KubectlWaitPodKeywords
 from keywords.k8s.rollout.kubectl_rollout_restart_keywords import KubectlRolloutRestartKeywords
+from keywords.k8s.rollout.kubectl_rollout_status_keywords import KubectlRolloutStatusKeywords
 from keywords.k8s.secret.kubectl_create_secret_keywords import KubectlCreateSecretsKeywords
 from keywords.k8s.secret.kubectl_delete_secret_keywords import KubectlDeleteSecretsKeywords
 from keywords.k8s.secret.kubectl_get_secret_keywords import KubectlGetSecretsKeywords
@@ -56,12 +58,20 @@ CHART_PATH = "/usr/local/share/applications/helm/kubevirt-app-[0-9]*"
 CHART_NAME = "kube-system-kubevirt-app"
 KUBE_SYSTEM_NAMESPACE = "kube-system"
 
+# Helm user override target for the kubevirt chart (see 'system helm-override-list kubevirt-app')
+KUBEVIRT_HELM_CHART = "kubevirt-app"
+# Feature gates needed by VMs with dedicatedCpuPlacement. Snapshot is the application default and
+# must stay in the list because the override replaces the whole featureGates list.
+CPU_MANAGER_FEATURE_GATES = ["Snapshot", "CPUManager"]
+
 # Expected pod name patterns
 KUBEVIRT_EXPECTED_PODS = ["virt-api", "virt-operator", "kubevirt-daemonset"]
 CDI_EXPECTED_PODS = ["cdi-apiserver", "cdi-deployment", "cdi-operator", "cdi-uploadproxy"]
 # Seconds to wait for the CDI and KubeVirt pods and the kv CR to become ready. Observed
 # startup across lab runs: pods Running within 44 s, kv CR Available within 66 s.
 KUBEVIRT_READY_TIMEOUT = 120
+# Wait for the kubevirt and CDI pods to be Running right after the apply.
+KUBEVIRT_PODS_RUNNING_TIMEOUT = 180
 
 # Windows Server VM; these must match resources/cloud_platform/containers/kubevirt/winserv2019.yaml.
 WINDOWS_VM_NAME = "winserv2019"
@@ -147,35 +157,53 @@ def remove_virtctl(ssh_connection: SSHConnection) -> None:
         file_keywords.delete_directory(PATH_VARIABLE)
 
 
-def setup_kubevirt_environment(ssh_connection: SSHConnection) -> None:
+def setup_kubevirt_environment(ssh_connection: SSHConnection, feature_gates: list[str] = None) -> None:
     """
     Setup kubevirt application.
 
     Args:
         ssh_connection (SSHConnection): SSH connection to active controller.
+        feature_gates (list[str]): KubeVirt feature gates to enable through a helm user override
+            before the apply. The list replaces the default one, so it must also keep the default
+            gates (e.g. Snapshot). None keeps the application defaults.
     """
     get_logger().log_info(f"Uploading {APP_NAME} application")
     apply_keywords = SystemApplicationApplyKeywords(ssh_connection)
     actual_chart = LsKeywords(ssh_connection).get_first_matching_file(CHART_PATH)
     SystemApplicationUploadKeywords(ssh_connection).upload_app_if_needed(APP_NAME, actual_chart)
 
+    if feature_gates:
+        enable_kubevirt_feature_gates(ssh_connection, feature_gates)
+
     get_logger().log_info(f"Applying {APP_NAME} application")
     if apply_keywords.is_already_applied(APP_NAME):
         get_logger().log_info(f"{APP_NAME} already applied; skipping apply")
     else:
-        apply_keywords.system_application_apply(APP_NAME)
+        # The first apply pulls the images into registry.local and can take longer than
+        # the default 300 seconds.
+        apply_keywords.system_application_apply(APP_NAME, timeout=1800)
 
     # Verify all kubevirt and cdi pods are running
     get_logger().log_info("Verifying kubevirt pods are running")
     kubectl_pods = KubectlGetPodsKeywords(ssh_connection)
-    kubectl_pods.wait_for_pods_to_reach_status(expected_status="Running", pod_names=CDI_EXPECTED_PODS, namespace=CDI_NAMESPACE, timeout=KUBEVIRT_READY_TIMEOUT)
-    kubectl_pods.wait_for_pods_to_reach_status(expected_status="Running", pod_names=KUBEVIRT_EXPECTED_PODS, namespace=KUBEVIRT_NAMESPACE, timeout=KUBEVIRT_READY_TIMEOUT)
+    # virt-operator creates virt-api only after its install strategy job completes, about a
+    # minute after the app reports applied, so the wait must cover that delay.
+    kubectl_pods.wait_for_pods_to_reach_status(expected_status="Running", pod_names=CDI_EXPECTED_PODS, namespace=CDI_NAMESPACE, timeout=KUBEVIRT_PODS_RUNNING_TIMEOUT)
+    kubectl_pods.wait_for_pods_to_reach_status(expected_status="Running", pod_names=KUBEVIRT_EXPECTED_PODS, namespace=KUBEVIRT_NAMESPACE, timeout=KUBEVIRT_PODS_RUNNING_TIMEOUT)
 
     # Wait for kubevirt to be fully ready (virt-api pods ready + KubeVirt CR available)
     get_logger().log_info("Waiting for kubevirt to be fully ready")
     kubectl_wait = KubectlWaitPodKeywords(ssh_connection)
     kubectl_wait.wait_for_pods_ready(label="kubevirt.io=virt-api", namespace=KUBEVIRT_NAMESPACE, timeout=KUBEVIRT_READY_TIMEOUT)
     KubectlWaitCrdKeywords(ssh_connection).wait_for_condition(resource="kv", resource_name="kubevirt", condition="Available", namespace=KUBEVIRT_NAMESPACE, timeout=KUBEVIRT_READY_TIMEOUT)
+
+    # The CDI operator can replace its deployments a second time right after the
+    # apply, so a Running pod may still be an old replica being terminated. Wait for
+    # each rollout to finish before a test uses CDI (DataVolume upload).
+    get_logger().log_info("Waiting for the CDI deployments rollout to complete")
+    kubectl_rollout = KubectlRolloutStatusKeywords(ssh_connection)
+    for deployment in CDI_EXPECTED_PODS:
+        kubectl_rollout.wait_for_deployment_rollout(namespace=CDI_NAMESPACE, deployment=deployment, timeout=300)
 
     # setting up virtctl
     get_logger().log_info("Setting up virtctl on all controllers")
@@ -279,6 +307,59 @@ def setup_registry_secret(ssh_connection: SSHConnection, request: Optional[Fixtu
         "default",
         namespace,
         args_sa,
+    )
+
+
+def setup_platform_registry_secret(ssh_connection: SSHConnection, request: FixtureRequest, namespace: str = "default") -> None:
+    """Copy the platform registry pull secret into the namespace that pulls from registry.local.
+
+    CDI starts its upload pod in the DataVolume namespace and pulls cdi-uploadserver from
+    registry.local with the default-registry-key secret. The secret created by
+    setup_registry_secret uses the framework docker credentials, which registry.local
+    does not accept on every lab, so the pull fails with 'insufficient_scope'. The
+    platform's own kube-system/default-registry-key holds a credential that
+    registry.local accepts. Registers a finalizer to delete the copy on teardown.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to active controller.
+        request (FixtureRequest): Pytest request object for registering teardown.
+        namespace (str): Namespace to copy the secret into. Defaults to 'default'.
+    """
+    secret_names = KubectlGetSecretsKeywords(ssh_connection).get_secret_names(namespace=namespace)
+    if KUBEVIRT_REGISTRY_SECRET in secret_names:
+        get_logger().log_info(f"Registry secret {KUBEVIRT_REGISTRY_SECRET} already exists in namespace {namespace}")
+        return
+
+    get_logger().log_info(f"Copying registry secret {KUBEVIRT_REGISTRY_SECRET} from {KUBE_SYSTEM_NAMESPACE} to {namespace}")
+    KubectlCreateSecretsKeywords(ssh_connection).copy_secret_between_namespaces(KUBEVIRT_REGISTRY_SECRET, KUBE_SYSTEM_NAMESPACE, namespace)
+
+    def teardown_secret():
+        get_logger().log_teardown_step(f"Deleting registry secret {KUBEVIRT_REGISTRY_SECRET}")
+        KubectlDeleteSecretsKeywords(ssh_connection).cleanup_secret(KUBEVIRT_REGISTRY_SECRET, namespace)
+
+    request.addfinalizer(teardown_secret)
+
+
+def enable_kubevirt_feature_gates(ssh_connection: SSHConnection, feature_gates: list[str]) -> None:
+    """Enable KubeVirt feature gates through a helm user override on the kubevirt chart.
+
+    The KubeVirt CR is owned by the kubevirt-app HelmRelease (FluxCD drift detection is
+    enabled), so changes applied directly to the CR are reverted. Setting the gates as a
+    helm user override makes them part of the chart. Must be called after the upload and
+    before the apply. The override is removed together with the application on delete.
+
+    Args:
+        ssh_connection (SSHConnection): SSH connection to active controller.
+        feature_gates (list[str]): Full list of feature gates to enable.
+    """
+    get_logger().log_info(f"Enabling KubeVirt feature gates via helm override: {feature_gates}")
+    set_override = [f"featureGates[{index}]={gate}" for index, gate in enumerate(feature_gates)]
+    SystemHelmOverrideKeywords(ssh_connection).helm_override_update_with_list_of_values(
+        app_name=APP_NAME,
+        chart_name=KUBEVIRT_HELM_CHART,
+        namespace=KUBEVIRT_NAMESPACE,
+        reuse_values=False,
+        set_override=set_override,
     )
 
 
@@ -693,6 +774,7 @@ def test_launch_vm_after_lock_unlock_multinode(request: FixtureRequest):
     validate_equals(vm_host, standby_name, f"VM should be running on {standby_name}")
 
     get_logger().log_test_case_step(f"Logging into VM {vm_name} via virtctl console")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
     VirtctlKeywords(ssh_connection).login_to_vm(vm_name, "cirros", "gocubsgo")
 
     get_logger().log_test_case_step(f"Locking standby controller {standby_name}")
@@ -709,6 +791,7 @@ def test_launch_vm_after_lock_unlock_multinode(request: FixtureRequest):
     kubectl_vmi.wait_for_vmi_status(vm_name, "Running", timeout=60)
 
     get_logger().log_test_case_step(f"Logging into VM {vm_name} via virtctl console after unlock")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
     VirtctlKeywords(ssh_connection).login_to_vm(vm_name, "cirros", "gocubsgo")
 
 
@@ -1239,11 +1322,16 @@ def test_launch_vm_after_reboot(request: FixtureRequest):
     validate_equals(vm_host, target_node, f"VM should be running on {target_node}")
 
     get_logger().log_test_case_step(f"Logging into VM {vm_name} via virtctl console")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
     VirtctlKeywords(ssh_connection).login_to_vm(vm_name, "cirros", "gocubsgo")
 
     get_logger().log_test_case_step(f"Rebooting node {target_node}")
     pre_uptime = SystemHostListKeywords(ssh_connection).get_uptime(target_node)
-    SystemHostRebootKeywords(ssh_connection).host_force_reboot()
+    # The connection goes through the floating OAM IP to the active controller. The
+    # interactive host_force_reboot() leaves a prompt thread that re-sends 'reboot -f'
+    # on reconnect, which reached the new active controller and then this node again
+    # during the console check. Send the reboot once over a non-interactive channel.
+    SystemHostRebootKeywords(ssh_connection).host_force_reboot_no_wait_non_interactive()
 
     get_logger().log_test_case_step(f"Waiting for {target_node} to come back online after reboot")
     reboot_success = SystemHostRebootKeywords(ssh_connection).wait_for_force_reboot(target_node, pre_uptime)
@@ -1262,6 +1350,7 @@ def test_launch_vm_after_reboot(request: FixtureRequest):
     kubectl_vmi.wait_for_vmi_status(vm_name, "Running", timeout=120)
 
     get_logger().log_test_case_step(f"Verifying VM {vm_name} console is accessible after reboot")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
     VirtctlKeywords(ssh_connection).login_to_vm(vm_name, "cirros", "gocubsgo")
 
 
@@ -1463,6 +1552,7 @@ def test_launch_vm_with_nodeselector(request: FixtureRequest):
     validate_equals(vm_host, target_node, f"VM should be scheduled on labelled node {target_node}")
 
     get_logger().log_test_case_step(f"Logging into VM {vm_name} via virtctl console")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
     VirtctlKeywords(ssh_connection).login_to_vm(vm_name, "cirros", "gocubsgo")
 
 
@@ -1569,7 +1659,7 @@ def test_launch_vm_with_two_cpu(request: FixtureRequest):
     """
     Test launching a VM with 2 dedicated CPUs using KubeVirt.
 
-    Enables the CPUManager feature gate via KubeVirt CR, ensures at least
+    Enables the CPUManager feature gate via a helm override on install, ensures at least
     one node has cpumanager=true, then deploys a VM with dedicatedCpuPlacement.
     Verifies the VM reaches Running state, checks CPU count via lscpu inside
     the VM, and verifies dedicated CPU pinning on the host.
@@ -1578,13 +1668,13 @@ def test_launch_vm_with_two_cpu(request: FixtureRequest):
         request (FixtureRequest): Pytest fixture request for teardown registration.
 
     Test Steps:
-        - Cleanup and setup kubevirt environment
+        - Cleanup and setup kubevirt environment with CPUManager feature gate
         - Create registry secret for image pulls
-        - Apply KubeVirt CR with CPUManager feature gate
         - Verify cpumanager=true label on at least one node
         - Deploy VM with 2 dedicated CPUs
         - Verify VM reaches Running state
         - Verify VMI is ready with IP assignment
+        - Wait for the guest OS to reach the console login prompt
         - Verify CPU count via lscpu inside the VM
         - Verify dedicated CPU pinning on the host
     """
@@ -1610,14 +1700,11 @@ def test_launch_vm_with_two_cpu(request: FixtureRequest):
 
     request.addfinalizer(cleanup)
 
-    get_logger().log_setup_step("Setting up kubevirt environment")
-    setup_kubevirt_environment(ssh_connection)
+    get_logger().log_setup_step("Setting up kubevirt environment with CPUManager feature gate")
+    setup_kubevirt_environment(ssh_connection, feature_gates=CPU_MANAGER_FEATURE_GATES)
 
     get_logger().log_setup_step("Creating registry secret for image pulls")
     setup_registry_secret(ssh_connection, request, vm_namespace)
-
-    get_logger().log_test_case_step("Applying KubeVirt CR with feature gates")
-    override_helm_with_feature_gates(ssh_connection)
 
     get_logger().log_test_case_step("Verifying cpumanager=true label on at least one node")
     ensure_cpumanager_enabled(ssh_connection)
@@ -1639,6 +1726,9 @@ def test_launch_vm_with_two_cpu(request: FixtureRequest):
     get_logger().log_test_case_step(f"Verifying VMI {vm_name} is ready with IP assignment")
     kubectl_vmi.wait_for_vmi_ready(vm_name, timeout=60)
 
+    get_logger().log_test_case_step(f"Waiting for VM {vm_name} guest OS to reach the login prompt")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
+
     get_logger().log_test_case_step(f"Verifying VM {vm_name} has 2 CPUs via console")
     VirtctlKeywords(ssh_connection).check_vm_cpu_count(vm_name, expected_cpus=2)
 
@@ -1655,7 +1745,7 @@ def test_launch_vm_with_dedicated_cpu(request: FixtureRequest):
     under the CPU spec together with dedicatedCpuPlacement, the system assigns
     that many dedicated CPUs from the shared (application) pool on the WRCP host.
 
-    Enables the CPUManager feature gate via KubeVirt CR, ensures at least
+    Enables the CPUManager feature gate via a helm override on install, ensures at least
     one node has cpumanager=true, then deploys a VM with dedicatedCpuPlacement
     and cores: 6. Verifies the VM reaches Running state, checks CPU count via
     lscpu inside the VM, and verifies dedicated CPU pinning on the host.
@@ -1664,13 +1754,13 @@ def test_launch_vm_with_dedicated_cpu(request: FixtureRequest):
         request (FixtureRequest): Pytest fixture request for teardown registration.
 
     Test Steps:
-        - Cleanup and setup kubevirt environment
+        - Cleanup and setup kubevirt environment with CPUManager feature gate
         - Create registry secret for image pulls
-        - Apply KubeVirt CR with CPUManager feature gate
         - Verify cpumanager=true label on at least one node
         - Deploy VM with 6 dedicated CPUs
         - Verify VM reaches Running state
         - Verify VMI is ready with IP assignment
+        - Wait for the guest OS to reach the console login prompt
         - Verify CPU count via lscpu inside the VM
         - Verify dedicated CPU pinning on the host
     """
@@ -1696,14 +1786,11 @@ def test_launch_vm_with_dedicated_cpu(request: FixtureRequest):
 
     request.addfinalizer(cleanup)
 
-    get_logger().log_setup_step("Setting up kubevirt environment")
-    setup_kubevirt_environment(ssh_connection)
+    get_logger().log_setup_step("Setting up kubevirt environment with CPUManager feature gate")
+    setup_kubevirt_environment(ssh_connection, feature_gates=CPU_MANAGER_FEATURE_GATES)
 
     get_logger().log_setup_step("Creating registry secret for image pulls")
     setup_registry_secret(ssh_connection, request, vm_namespace)
-
-    get_logger().log_test_case_step("Applying KubeVirt CR with feature gates")
-    override_helm_with_feature_gates(ssh_connection)
 
     get_logger().log_test_case_step("Verifying cpumanager=true label on at least one node")
     ensure_cpumanager_enabled(ssh_connection)
@@ -1724,6 +1811,9 @@ def test_launch_vm_with_dedicated_cpu(request: FixtureRequest):
 
     get_logger().log_test_case_step(f"Verifying VMI {vm_name} is ready with IP assignment")
     kubectl_vmi.wait_for_vmi_ready(vm_name, timeout=60)
+
+    get_logger().log_test_case_step(f"Waiting for VM {vm_name} guest OS to reach the login prompt")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
 
     get_logger().log_test_case_step(f"Verifying VM {vm_name} has 6 CPUs via console")
     VirtctlKeywords(ssh_connection).check_vm_cpu_count(vm_name, expected_cpus=6)
@@ -1789,8 +1879,11 @@ def test_launch_debian11_vm_with_cdi_upload(request: FixtureRequest):
     get_logger().log_setup_step("Setting up kubevirt environment")
     setup_kubevirt_environment(ssh_connection)
 
-    get_logger().log_setup_step("Setting up registry secret for image pulls in default namespace")
-    setup_registry_secret(ssh_connection, request, namespace="default")
+    # The CDI upload pod runs in the VM namespace and pulls cdi-uploadserver from
+    # registry.local with the default-registry-key secret, so it needs the
+    # platform credential (see setup_platform_registry_secret).
+    get_logger().log_setup_step("Copying platform registry secret for image pulls")
+    setup_platform_registry_secret(ssh_connection, request)
 
     get_logger().log_test_case_step("Copy VM yaml file to controller")
     FileKeywords(ssh_connection).create_directory(KUBEVIRT_VM_DIR)
@@ -1899,8 +1992,11 @@ def test_launch_debian12_vm_with_cdi_upload(request: FixtureRequest):
     get_logger().log_setup_step("Setting up kubevirt environment")
     setup_kubevirt_environment(ssh_connection)
 
-    get_logger().log_setup_step("Setting up registry secret for image pulls in default namespace")
-    setup_registry_secret(ssh_connection, request, namespace="default")
+    # The CDI upload pod runs in the VM namespace and pulls cdi-uploadserver from
+    # registry.local with the default-registry-key secret, so it needs the
+    # platform credential (see setup_platform_registry_secret).
+    get_logger().log_setup_step("Copying platform registry secret for image pulls")
+    setup_platform_registry_secret(ssh_connection, request)
 
     get_logger().log_test_case_step("Copy VM yaml file to controller")
     FileKeywords(ssh_connection).create_directory(KUBEVIRT_VM_DIR)
@@ -2008,8 +2104,11 @@ def test_launch_ubuntu_lunar_vm_with_cdi_upload(request: FixtureRequest) -> None
     get_logger().log_setup_step("Setting up kubevirt environment")
     setup_kubevirt_environment(ssh_connection)
 
-    get_logger().log_setup_step("Setting up registry secret for image pulls in default namespace")
-    setup_registry_secret(ssh_connection, request, namespace="default")
+    # The CDI upload pod runs in the VM namespace and pulls cdi-uploadserver from
+    # registry.local with the default-registry-key secret, so it needs the
+    # platform credential (see setup_platform_registry_secret).
+    get_logger().log_setup_step("Copying platform registry secret for image pulls")
+    setup_platform_registry_secret(ssh_connection, request)
 
     get_logger().log_test_case_step("Copy VM yaml file to controller")
     FileKeywords(ssh_connection).create_directory(KUBEVIRT_VM_DIR)
@@ -2129,6 +2228,9 @@ def test_launch_vm_with_configured_memory_512m(request: FixtureRequest) -> None:
     kubectl_vmi = KubectlGetVmiKeywords(ssh_connection)
     kubectl_vmi.wait_for_vmi_ready(vm_name, timeout=60)
 
+    get_logger().log_test_case_step(f"Waiting for VM {vm_name} guest OS to reach the login prompt")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
+
     get_logger().log_test_case_step(f"Verify memory allocation on VM {vm_name}")
     VirtctlKeywords(ssh_connection).check_vm_memory(vm_name, expected_memory_mb=512)
 
@@ -2200,6 +2302,9 @@ def test_launch_vm_with_configured_memory_1gi(request: FixtureRequest):
     get_logger().log_test_case_step(f"Verify the IP and controller of VM {vm_name}")
     kubectl_vmi = KubectlGetVmiKeywords(ssh_connection)
     kubectl_vmi.wait_for_vmi_ready(vm_name, timeout=60)
+
+    get_logger().log_test_case_step(f"Waiting for VM {vm_name} guest OS to reach the login prompt")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
 
     get_logger().log_test_case_step(f"Verify memory allocation on VM {vm_name}")
     VirtctlKeywords(ssh_connection).check_vm_memory(vm_name, expected_memory_mb=1024)
@@ -2273,6 +2378,9 @@ def test_launch_vm_with_configured_memory_8gi(request: FixtureRequest):
     kubectl_vmi = KubectlGetVmiKeywords(ssh_connection)
     kubectl_vmi.wait_for_vmi_ready(vm_name, timeout=60)
 
+    get_logger().log_test_case_step(f"Waiting for VM {vm_name} guest OS to reach the login prompt")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
+
     get_logger().log_test_case_step(f"Verify memory allocation on VM {vm_name}")
     VirtctlKeywords(ssh_connection).check_vm_memory(vm_name, expected_memory_mb=8192)
 
@@ -2344,6 +2452,9 @@ def test_launch_vm_with_configured_memory_16gi(request: FixtureRequest):
     get_logger().log_test_case_step(f"Verify the IP and controller of VM {vm_name}")
     kubectl_vmi = KubectlGetVmiKeywords(ssh_connection)
     kubectl_vmi.wait_for_vmi_ready(vm_name, timeout=60)
+
+    get_logger().log_test_case_step(f"Waiting for VM {vm_name} guest OS to reach the login prompt")
+    VirtctlKeywords(ssh_connection).wait_for_login_prompt(vm_name)
 
     get_logger().log_test_case_step(f"Verify memory allocation on VM {vm_name}")
     VirtctlKeywords(ssh_connection).check_vm_memory(vm_name, expected_memory_mb=16384)
