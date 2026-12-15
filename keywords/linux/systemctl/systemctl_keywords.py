@@ -63,3 +63,14 @@ class SystemCTLKeywords(BaseKeyword):
         Returns: None
         """
         self.ssh_connection.send_as_sudo(f"systemctl restart {self._build_unit_name(service_name, instance_name)}")
+
+    def systemctl_reload(self, service_name: str, instance_name: str = None) -> None:
+        """Reload the configuration of a systemd service remotely using systemctl, without restarting it.
+
+        Args:
+            service_name (str): The base name of the service (e.g., 'cert-mon').
+            instance_name (str, optional): The instance name for a templated unit
+                (e.g., 'ptp1'). Omit for a plain (non-templated) service.
+        """
+        self.ssh_connection.send_as_sudo(f"systemctl reload {self._build_unit_name(service_name, instance_name)}")
+        self.validate_success_return_code(self.ssh_connection)
