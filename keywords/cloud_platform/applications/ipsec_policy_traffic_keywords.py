@@ -148,7 +148,36 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
 
     def create_service_policy(self) -> None:
         """Create a policy targeting only this run's service and selected port."""
-        self.state.apply_owned_resource(self._render_template("ipsec_policy_policy.yaml", metadata=self._get_metadata(f"{self.state.get_run_id()}-policy", False), name=self.state.get_run_id(), service=f"{self.state.get_run_id()}-service", namespace=self.state.get_run_id(), ports=f"{self.traffic_input.get_protocol()}/{self.traffic_input.get_port()}"))
+        self.state.apply_owned_resource(self._build_policy_manifest(f"{self.traffic_input.get_protocol()}/{self.traffic_input.get_port()}", "policy", f"{self.state.get_run_id()}-service"))
+
+    def apply_service_policy_with_error(self, ports: str, suffix: str, service: str) -> str:
+        """Apply an owned policy request and return the admission outcome instead of raising.
+
+        Reusing a suffix updates that owned policy; a new suffix creates another.
+
+        Args:
+            ports (str): Policy serviceports value, for example "tcp/18080".
+            suffix (str): Owned policy name suffix.
+            service (str): Target Service name in the owned namespace.
+
+        Returns:
+            str: Output message from kubectl apply.
+        """
+        return self.state.apply_owned_resource_with_error(self._build_policy_manifest(ports, suffix, service))
+
+    def _build_policy_manifest(self, ports: str, suffix: str, service: str) -> dict:
+        """Render an owned cluster-scoped policy manifest.
+
+        Args:
+            ports (str): Policy serviceports value.
+            suffix (str): Owned policy name suffix.
+            service (str): Target Service name in the owned namespace.
+
+        Returns:
+            dict: IPsecPolicy resource manifest.
+        """
+        run_id = self.state.get_run_id()
+        return self._render_template("ipsec_policy_policy.yaml", metadata=self._get_metadata(f"{run_id}-{suffix}", False), name=run_id, service=service, namespace=run_id, ports=ports)
 
     def wait_for_endpoint(self, timeout: int = ENDPOINT_TIMEOUT) -> str:
         """Resolve one current ready service endpoint with independent pod identity.

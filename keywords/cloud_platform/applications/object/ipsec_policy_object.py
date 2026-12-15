@@ -1,6 +1,7 @@
 """Typed IPsec application evidence."""
 
 import copy
+import json
 
 
 class IPsecPolicyObject:
@@ -39,3 +40,24 @@ class IPsecPolicyObject:
             dict: Kubernetes API policy spec.
         """
         return copy.deepcopy(self.spec)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare policy identity and desired state.
+
+        Args:
+            other (object): Object to compare with.
+
+        Returns:
+            bool: Whether name, UID and spec are identical.
+        """
+        if not isinstance(other, IPsecPolicyObject):
+            return NotImplemented
+        return (self.name, self.uid, self.spec) == (other.name, other.uid, other.spec)
+
+    def __str__(self) -> str:
+        """Describe the policy for validation and execution logs.
+
+        Returns:
+            str: Name, UID and desired spec.
+        """
+        return f"IPsecPolicy(name={self.name}, uid={self.uid}, spec={json.dumps(self.spec, sort_keys=True)})"
