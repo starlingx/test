@@ -446,6 +446,48 @@ class FileKeywords(BaseKeyword):
         pipeline += " || true"
         return self.ssh_connection.send(pipeline)
 
+    def get_file_line_count_with_sudo(self, file_path: str) -> int:
+        """Return the current number of lines in a root-only file.
+
+        Sudo counterpart of get_file_line_count, for files that sysadmin cannot
+        read directly (for example logs under /var/log/dcmanager).
+
+        Args:
+            file_path (str): Absolute path to the file.
+
+        Returns:
+            int: Number of lines currently in the file, or 0 if it is empty or absent.
+        """
+        count_command = f"wc -l < {shlex.quote(file_path)} 2>/dev/null || echo 0"
+        output = self.ssh_connection.send_as_sudo_non_interactive(f"sh -c {shlex.quote(count_command)}")
+        for line in output:
+            stripped = line.strip()
+            if stripped.isdigit():
+                return int(stripped)
+        return 0
+
+    def read_file_from_line_with_sudo(self, file_path: str, start_line: int, grep_pattern: str = None) -> list[str]:
+        """Read lines of a root-only file starting after a given line number.
+
+        Sudo counterpart of read_file_from_line. Pair it with
+        get_file_line_count_with_sudo taken before an operation to read only the
+        lines appended afterwards. The grep, when given, is a fixed-string match.
+
+        Args:
+            file_path (str): Absolute path to the file.
+            start_line (int): Number of pre-existing lines to skip; reading begins at the next line.
+            grep_pattern (str): Optional literal string to filter matching lines.
+
+        Returns:
+            list[str]: The matching lines appended after start_line, or an empty list if none.
+        """
+        pipeline = f"tail -n +{start_line + 1} {shlex.quote(file_path)} 2>/dev/null"
+        if grep_pattern:
+            pipeline += f" | grep -F -- {shlex.quote(grep_pattern)}"
+        pipeline += " || true"
+        output = self.ssh_connection.send_as_sudo_non_interactive(f"sh -c {shlex.quote(pipeline)}")
+        return [line for line in output if line.strip()]
+
     def find_in_tgz(self, file_path: str, grep_pattern: str, is_sudo: bool = False) -> int:
         """
         Searches for a string in tgz file
