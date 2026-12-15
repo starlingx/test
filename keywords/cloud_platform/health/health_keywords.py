@@ -192,7 +192,10 @@ class HealthKeywords(BaseKeyword):
 
     def validate_no_alarms(self):
         """Function to validate no alarms are present in the cluster"""
-        AlarmListKeywords(self.ssh_connection).wait_for_all_alarms_cleared()
+        alarm_list_keywords = AlarmListKeywords(self.ssh_connection)
+        # A rook-ceph (re)apply on a freshly deployed subcloud can hold alarm 750.004 for ~13 minutes.
+        alarm_list_keywords.set_timeout_in_seconds(1800)
+        alarm_list_keywords.wait_for_all_alarms_cleared()
 
     def validate_apps_health_and_applied(self):
         """Function to validate all apps are healthy and applied.
@@ -234,7 +237,7 @@ class HealthKeywords(BaseKeyword):
 
         # Now validate every app is in a healthy end state. Poll rather than checking once so any
         # remaining app still finishing its transition is waited out instead of failing immediately.
-        app_list_keywords.validate_all_apps_status(healthy_status, timeout=300, polling_sleep_time=15)
+        app_list_keywords.validate_all_apps_status(healthy_status, timeout=1800, polling_sleep_time=15)
 
     def _is_platform_integ_apps_expected(self) -> bool:
         """Determine whether platform-integ-apps should be present on this system.
