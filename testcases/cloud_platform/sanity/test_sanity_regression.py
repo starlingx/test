@@ -1,6 +1,6 @@
 import time
 
-from pytest import mark
+from pytest import FixtureRequest, mark
 
 from config.configuration_manager import ConfigurationManager
 from framework.logging.automation_logger import get_logger
@@ -236,7 +236,7 @@ def test_host_operations_with_custom_kubectl_app_standby(request):
 
 @mark.p0
 @mark.lab_is_simplex
-def test_upload_charts_via_helm_upload_simplex():
+def test_upload_charts_via_helm_upload_simplex(request: FixtureRequest):
     """
     Test upload helm charts via helm-upload cmd directly.
 
@@ -245,6 +245,11 @@ def test_upload_charts_via_helm_upload_simplex():
         - Upload helm charts via 'helm-upload <tar_file>'
         - Verify the charts appear at /var/www/pages/helm_charts/starlingx
 
+    Teardown:
+        - Delete the uploaded file from /var/www/pages/helm_charts/starlingx and reindex the repo
+
+    Args:
+        request (FixtureRequest): pytest request fixture, used to register the teardown.
     """
     helm_chart_location = "/var/www/pages/helm_charts/starlingx"
     helm_file = "hello-kitty-min-k8s-version.tgz"
@@ -253,12 +258,19 @@ def test_upload_charts_via_helm_upload_simplex():
 
     # Delete file tar file if it exists
     file_keywords = FileKeywords(ssh_connection)
-    if file_keywords.file_exists(f"{helm_chart_location}/{helm_file}"):
-        file_keywords.delete_file(f"{helm_chart_location}/{helm_file}")
-        HelmKeywords(ssh_connection).helm_repo_index(f"{helm_chart_location}")
+    HelmKeywords(ssh_connection).remove_file_from_helm_repos(helm_file, [helm_chart_location])
 
     # upload file to lab
     file_keywords.upload_file(get_stx_resource_path(f"resources/cloud_platform/containers/{helm_file}"), f"/home/sysadmin/{helm_file}", overwrite=True)
+
+    # The app tarball has a top-level Chart.yaml (hello-kitty 0.1.0), so helm-upload indexes it as
+    # chart hello-kitty-0.1.0. If left in the repo, a later 'system application-upload' of the same
+    # app fails because its hello-kitty-0.1.0 chart has different content.
+    def remove_helm_file():
+        get_logger().log_teardown_step(f"Delete {helm_file} from {helm_chart_location} and reindex the repo")
+        HelmKeywords(ssh_connection).remove_file_from_helm_repos(helm_file, [helm_chart_location])
+
+    request.addfinalizer(remove_helm_file)
 
     # run helm-upload command
     HelmKeywords(ssh_connection).helm_upload("starlingx", f"/home/sysadmin/{helm_file}")
@@ -268,7 +280,7 @@ def test_upload_charts_via_helm_upload_simplex():
 
 @mark.p0
 @mark.lab_has_standby_controller
-def test_upload_charts_via_helm_upload_standby_controller(request):
+def test_upload_charts_via_helm_upload_standby_controller(request: FixtureRequest):
     """
     Test upload helm charts via helm-upload cmd directly.
 
@@ -279,6 +291,12 @@ def test_upload_charts_via_helm_upload_standby_controller(request):
         - swact to standby controller
         - Validate that charts appear at /var/www/pages/helm-charts/starlingx
 
+    Teardown:
+        - Swact back to the original controller
+        - Delete the uploaded file from /var/www/pages/helm_charts/starlingx and reindex the repo
+
+    Args:
+        request (FixtureRequest): pytest request fixture, used to register the teardown.
     """
     helm_chart_location = "/var/www/pages/helm_charts/starlingx"
     helm_file = "hello-kitty-min-k8s-version.tgz"
@@ -287,12 +305,19 @@ def test_upload_charts_via_helm_upload_standby_controller(request):
 
     # Delete file tar file if it exists
     file_keywords = FileKeywords(ssh_connection)
-    if file_keywords.file_exists(f"{helm_chart_location}/{helm_file}"):
-        file_keywords.delete_file(f"{helm_chart_location}/{helm_file}")
-        HelmKeywords(ssh_connection).helm_repo_index(f"{helm_chart_location}")
+    HelmKeywords(ssh_connection).remove_file_from_helm_repos(helm_file, [helm_chart_location])
 
     # upload file to lab
     file_keywords.upload_file(get_stx_resource_path(f"resources/cloud_platform/containers/{helm_file}"), f"/home/sysadmin/{helm_file}", overwrite=True)
+
+    # The app tarball has a top-level Chart.yaml (hello-kitty 0.1.0), so helm-upload indexes it as
+    # chart hello-kitty-0.1.0. If left in the repo, a later 'system application-upload' of the same
+    # app fails because its hello-kitty-0.1.0 chart has different content.
+    def remove_helm_file():
+        get_logger().log_teardown_step(f"Delete {helm_file} from {helm_chart_location} and reindex the repo")
+        HelmKeywords(ssh_connection).remove_file_from_helm_repos(helm_file, [helm_chart_location])
+
+    request.addfinalizer(remove_helm_file)
 
     # run helm-upload command
     HelmKeywords(ssh_connection).helm_upload("starlingx", f"/home/sysadmin/{helm_file}")
