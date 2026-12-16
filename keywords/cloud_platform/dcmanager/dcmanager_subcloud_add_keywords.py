@@ -2,6 +2,7 @@ import shlex
 from typing import Optional
 
 from config.configuration_manager import ConfigurationManager
+from config.lab.objects.lab_type_enum import LabTypeEnum
 from framework.ssh.ssh_connection import SSHConnection
 from keywords.base_keyword import BaseKeyword
 from keywords.cloud_platform.command_wrappers import source_openrc
@@ -22,6 +23,31 @@ class DcManagerSubcloudAddKeywords(BaseKeyword):
             ssh_connection (SSHConnection): ssh for the active controller
         """
         self.ssh_connection = ssh_connection
+
+    def _get_bootstrap_address(self, subcloud_name: str) -> str:
+        """Get the address dcmanager uses to bootstrap a subcloud.
+
+        A simplex subcloud is bootstrapped on its floating IP. A duplex subcloud
+        has no floating address until bootstrap configures it, so only controller-0
+        is reachable, on its own address.
+
+        Args:
+            subcloud_name (str): Subcloud name.
+
+        Returns:
+            str: Bootstrap address for the subcloud.
+
+        Raises:
+            ValueError: If the subcloud is duplex and has no 'controller-0' node in the lab config.
+        """
+        sc_config = ConfigurationManager.get_lab_config().get_subcloud(subcloud_name)
+        if sc_config.get_lab_type() != LabTypeEnum.DUPLEX.value:
+            return sc_config.get_floating_ip()
+
+        controller_0 = sc_config.get_node("controller-0")
+        if controller_0 is None:
+            raise ValueError(f"Duplex subcloud '{subcloud_name}' has no 'controller-0' node in the lab config, cannot determine the bootstrap address.")
+        return controller_0.get_ip()
 
     def dcmanager_subcloud_add(self, subcloud_name: str, release_id: str = None, wait_for_status: bool = True, bootstrap_file: Optional[str] = None, deploy_config_file: Optional[str] = None, install_file: Optional[str] = None):
         """Adds the subcloud using 'dcmanager subcloud add '.
@@ -46,7 +72,7 @@ class DcManagerSubcloudAddKeywords(BaseKeyword):
         install_file = install_file or sc_assets.get_install_file()
 
         # Get the subcloud bootstrap address
-        boot_add = sc_config.get_floating_ip()
+        boot_add = self._get_bootstrap_address(subcloud_name)
         admin_creds = sc_config.get_admin_credentials()
         release = "" if release_id is None else f"--release {release_id}"
 
