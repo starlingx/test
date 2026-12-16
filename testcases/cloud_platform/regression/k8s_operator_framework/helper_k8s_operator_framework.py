@@ -1,5 +1,7 @@
 """Shared helper functions for k8s_operator_framework test suites."""
 
+import time
+
 from pytest import FixtureRequest
 
 from config.configuration_manager import ConfigurationManager
@@ -69,6 +71,38 @@ def download_docker_images_to_local_registry(request: FixtureRequest, ssh_connec
     request.addfinalizer(teardown)
 
 
+def is_app_present_with_retry(app_name: str, ssh_connection: SSHConnection, timeout: int = 120, polling_sleep_time: int = 10) -> bool:
+    """Check whether an application is present, retrying while the sysinv API is unreachable.
+
+    The sysinv API can briefly refuse connections (e.g. right after an
+    application-delete), which makes 'system application-list' return a
+    non-zero code. Retry until the list can be read or the timeout expires.
+
+    Args:
+        app_name (str): Application name.
+        ssh_connection (SSHConnection): ssh connection object.
+        timeout (int): Maximum time in seconds to keep retrying.
+        polling_sleep_time (int): Time in seconds between attempts.
+
+    Returns:
+        bool: True if the application is in the application list, False otherwise.
+
+    Raises:
+        AssertionError: If the application list cannot be read before the timeout.
+    """
+    system_app_list = SystemApplicationListKeywords(ssh_connection)
+    end_time = time.time() + timeout
+    while True:
+        try:
+            return system_app_list.get_system_application_list().application_exists(app_name)
+        except AssertionError:
+            if time.time() >= end_time:
+                get_logger().log_error(f"Unable to read the application list after {timeout}s")
+                raise
+            get_logger().log_info(f"Failed to read the application list, retrying in {polling_sleep_time}s")
+            time.sleep(polling_sleep_time)
+
+
 def cleanup_app(app_name: str, ssh_connection: SSHConnection) -> None:
     """Remove/delete applications and files.
 
@@ -76,8 +110,7 @@ def cleanup_app(app_name: str, ssh_connection: SSHConnection) -> None:
         app_name (str): Application name.
         ssh_connection (SSHConnection): ssh connection object.
     """
-    system_app_list = SystemApplicationListKeywords(ssh_connection)
-    if system_app_list.is_app_present(app_name):
+    if is_app_present_with_retry(app_name, ssh_connection):
         get_logger().log_info(f"Removing {app_name} application")
         system_app_apply = SystemApplicationApplyKeywords(ssh_connection)
         if system_app_apply.is_applied_or_failed(app_name):
@@ -94,6 +127,60 @@ def cleanup_app(app_name: str, ssh_connection: SSHConnection) -> None:
 
     file_keywords = FileKeywords(ssh_connection)
     file_keywords.delete_file(f"{OSTREE_DIR}{app_name}*")
+
+
+def cleanup_apps(app_names: list[str], ssh_connection: SSHConnection) -> None:
+    """Remove/delete several applications, attempting every one even if a previous cleanup fails.
+
+    Args:
+        app_names (list[str]): Application names.
+        ssh_connection (SSHConnection): ssh connection object.
+
+    Raises:
+        Exception: If the cleanup of one or more applications failed.
+    """
+    failed_apps = []
+    for app_name in app_names:
+        try:
+            cleanup_app(app_name, ssh_connection)
+        except Exception as e:
+            get_logger().log_error(f"Cleanup of application {app_name} failed: {e}")
+            failed_apps.append(app_name)
+
+    if failed_apps:
+        raise Exception(f"Cleanup failed for applications: {failed_apps}")
+
+
+def cleanup_leftover_apps(app_names: list[str], ssh_connection: SSHConnection) -> None:
+    """Remove applications left behind by a previous test before this test starts.
+
+    Must be called before the test creates its namespaces and transfers its app files.
+
+    Args:
+        app_names (list[str]): Application names used by the test.
+        ssh_connection (SSHConnection): ssh connection object.
+    """
+    leftover_apps = [app_name for app_name in app_names if is_app_present_with_retry(app_name, ssh_connection)]
+    if leftover_apps:
+        get_logger().log_warning(f"Applications left behind by a previous test, removing them: {leftover_apps}")
+        cleanup_apps(leftover_apps, ssh_connection)
+        refresh_ostree_and_sysinv(ssh_connection)
+
+
+def cleanup_apps_and_refresh(app_names: list[str], ssh_connection: SSHConnection) -> None:
+    """Remove the test applications, then refresh ostree and sysinv even if a removal failed.
+
+    Meant for test teardowns. Register the teardown before the applications are
+    uploaded, so that they are removed even if the upload or apply fails.
+
+    Args:
+        app_names (list[str]): Application names used by the test.
+        ssh_connection (SSHConnection): ssh connection object.
+    """
+    try:
+        cleanup_apps(app_names, ssh_connection)
+    finally:
+        refresh_ostree_and_sysinv(ssh_connection)
 
 
 def transfer_app_file_to_active_controller(app_name: str, app_version: str, ssh_connection: SSHConnection, resource_subdir: str = "on-demand-reapply") -> None:

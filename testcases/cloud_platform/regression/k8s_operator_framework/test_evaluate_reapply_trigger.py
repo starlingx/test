@@ -10,7 +10,8 @@ from keywords.cloud_platform.system.helm.system_helm_override_keywords import Sy
 from keywords.files.file_keywords import FileKeywords
 from keywords.linux.date.date_keywords import DateKeywords
 from testcases.cloud_platform.regression.k8s_operator_framework.helper_k8s_operator_framework import (
-    cleanup_app,
+    cleanup_apps_and_refresh,
+    cleanup_leftover_apps,
     download_docker_images_to_local_registry,
     refresh_ostree_and_sysinv,
     setup_input_object_and_upload,
@@ -42,8 +43,17 @@ def test_evaluate_reapply_trigger(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[namespace])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the app file to the active controller
     get_logger().log_test_case_step(f"Copy app {app_name} to active controller")
@@ -73,12 +83,6 @@ def test_evaluate_reapply_trigger(request: FixtureRequest):
     file_keywords = FileKeywords(ssh_connection)
     override_content = "test=1"
     SystemHelmOverrideKeywords(ssh_connection).update_helm_override_via_set(override_content, app_name, chart_name, namespace, reuse_values=True, reapply="--reapply")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Wait for the app to be reapplied by polling updated_at
     get_logger().log_test_case_step(f"Wait for app {app_name} to be reapplied (updated_at changes)")
@@ -121,8 +125,17 @@ def test_evaluate_reapply_all_trigger(request: FixtureRequest):
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_name], ssh_connection)
+
     # Download docker images
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[namespace])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer the app file to the active controller
     get_logger().log_test_case_step(f"Copy app {app_name} to active controller")
@@ -152,12 +165,6 @@ def test_evaluate_reapply_all_trigger(request: FixtureRequest):
     file_keywords = FileKeywords(ssh_connection)
     override_content = "test=1"
     SystemHelmOverrideKeywords(ssh_connection).update_helm_override_via_set(override_content, app_name, chart_name, namespace, reuse_values=True, reapply="--reapply-all")
-
-    def remove_apps():
-        cleanup_app(app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Wait for the app to be reapplied by polling updated_at
     get_logger().log_test_case_step(f"Wait for app {app_name} to be reapplied (updated_at changes)")
@@ -208,8 +215,17 @@ def test_evaluate_reapply_all_triggers_reapply_for_all_apps(request: FixtureRequ
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_1_name, app_2_name], ssh_connection)
+
     # Download docker images for both apps
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_1_namespace, app_2_namespace])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_1_name}, {app_2_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_1_name, app_2_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer both app files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_1_name} and {app_2_name} to active controller")
@@ -254,13 +270,6 @@ def test_evaluate_reapply_all_triggers_reapply_for_all_apps(request: FixtureRequ
     # Perform helm-override-update on second app WITH --reapply-all flag
     get_logger().log_test_case_step(f"Perform helm-override-update with --reapply-all for app {app_2_name}")
     SystemHelmOverrideKeywords(ssh_connection).update_helm_override_via_set(override_content, app_2_name, app_2_chart_name, app_2_namespace, reuse_values=True, reapply="--reapply-all")
-
-    def remove_apps():
-        cleanup_app(app_1_name, ssh_connection)
-        cleanup_app(app_2_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Wait for both apps to be reapplied by polling updated_at
     get_logger().log_test_case_step(f"Wait for app {app_1_name} to be reapplied (updated_at changes)")
@@ -321,8 +330,17 @@ def test_reapply_all_does_not_reapply_already_reapplied_app(request: FixtureRequ
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([app_1_name, app_2_name], ssh_connection)
+
     # Download docker images for both apps
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[app_1_namespace, app_2_namespace])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {app_1_name}, {app_2_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([app_1_name, app_2_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer both app files to the active controller
     get_logger().log_test_case_step(f"Copy apps {app_1_name} and {app_2_name} to active controller")
@@ -375,13 +393,6 @@ def test_reapply_all_does_not_reapply_already_reapplied_app(request: FixtureRequ
     start_date_time_reapply_all = DateKeywords(ssh_connection).get_current_datetime()
 
     SystemHelmOverrideKeywords(ssh_connection).update_helm_override_via_set(override_content, app_2_name, app_2_chart_name, app_2_namespace, reuse_values=True, reapply="--reapply-all")
-
-    def remove_apps():
-        cleanup_app(app_1_name, ssh_connection)
-        cleanup_app(app_2_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Wait for app 2 to be reapplied
     get_logger().log_test_case_step(f"Wait for app {app_2_name} to be reapplied (updated_at changes)")
@@ -437,8 +448,17 @@ def test_reapply_all_does_not_reapply_app_without_trigger(request: FixtureReques
 
     ssh_connection = LabConnectionKeywords().get_active_controller_ssh()
 
+    cleanup_leftover_apps([no_trigger_app_name, trigger_app_name], ssh_connection)
+
     # Download docker images for both apps
     download_docker_images_to_local_registry(request, ssh_connection, namespaces=[no_trigger_namespace, trigger_namespace])
+
+    def teardown() -> None:
+        """Remove the test applications and refresh ostree and sysinv."""
+        get_logger().log_teardown_step(f"Removing {no_trigger_app_name}, {trigger_app_name} and refreshing ostree and sysinv")
+        cleanup_apps_and_refresh([no_trigger_app_name, trigger_app_name], ssh_connection)
+
+    request.addfinalizer(teardown)
 
     # Transfer both app files to the active controller
     get_logger().log_test_case_step(f"Copy apps {no_trigger_app_name} and {trigger_app_name} to active controller")
@@ -484,13 +504,6 @@ def test_reapply_all_does_not_reapply_app_without_trigger(request: FixtureReques
     start_date_time = DateKeywords(ssh_connection).get_current_datetime()
     get_logger().log_test_case_step(f"Perform helm-override-update with --reapply-all for app {trigger_app_name}")
     SystemHelmOverrideKeywords(ssh_connection).update_helm_override_via_set(override_content, trigger_app_name, trigger_chart_name, trigger_namespace, reuse_values=True, reapply="--reapply-all")
-
-    def remove_apps():
-        cleanup_app(no_trigger_app_name, ssh_connection)
-        cleanup_app(trigger_app_name, ssh_connection)
-        refresh_ostree_and_sysinv(ssh_connection)
-
-    request.addfinalizer(remove_apps)
 
     # Wait for on-demand-reapply-app to be reapplied
     get_logger().log_test_case_step(f"Wait for app {trigger_app_name} to be reapplied (updated_at changes)")
