@@ -83,6 +83,15 @@ class ACEOpenStackConnection:
         """
         return self._get_service_proxy("orchestration")
 
+    def get_instance_ha(self) -> ServiceProxy:
+        """Get the instance HA (Masakari) service proxy.
+
+        Returns:
+            ServiceProxy: Logging proxy for instance HA operations
+                (failover segments, hosts and notifications).
+        """
+        return self._get_service_proxy("instance_ha")
+
     def get_auth_details(self) -> dict:
         """Delegate auth details to the real connection.
 
