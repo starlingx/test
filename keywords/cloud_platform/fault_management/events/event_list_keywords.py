@@ -1,5 +1,6 @@
 """Keywords for fm event-list command."""
 
+import shlex
 import time
 from typing import Optional
 
@@ -22,11 +23,13 @@ class EventListKeywords(BaseKeyword):
         """
         self.ssh_connection = ssh_connection
 
-    def get_event_list(self, limit: Optional[int] = None) -> EventListOutput:
+    def get_event_list(self, limit: Optional[int] = None, event_log_id: Optional[str] = None) -> EventListOutput:
         """Get events from fm event-list.
 
         Args:
             limit (Optional[int]): Maximum number of events to retrieve. If None, retrieves all events.
+            event_log_id (Optional[str]): Only return events with this event log ID (e.g. '700.001').
+                fm filters on the server, which is much faster than reading a long unfiltered list.
 
         Returns:
             EventListOutput: Parsed event list output object.
@@ -34,6 +37,8 @@ class EventListKeywords(BaseKeyword):
         cmd = "fm event-list --nowrap"
         if limit is not None:
             cmd += f" -l {limit}"
+        if event_log_id is not None:
+            cmd += f" -q {shlex.quote(f'event_log_id={event_log_id}')}"
         output = self.ssh_connection.send(source_openrc(cmd))
         self.validate_success_return_code(self.ssh_connection)
         return EventListOutput(output)
