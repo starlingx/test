@@ -99,7 +99,8 @@ class ImageListOutput:
             raise RuntimeError("No active images found in Glance")
 
         for img in active_images:
-            if "cirros" in img.get_name().lower():
+            # Glance allows an image without a name; treat it as no match instead of failing.
+            if "cirros" in (img.get_name() or "").lower():
                 get_logger().log_info(f"Discovered image: {img.get_name()} ({img.get_id()})")
                 return img
 
