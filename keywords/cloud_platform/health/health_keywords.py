@@ -1,3 +1,5 @@
+from typing import Optional
+
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
 from framework.validation.validation import validate_equals_with_retry
@@ -18,6 +20,8 @@ PLATFORM_INTEG_APPS_NAME = "platform-integ-apps"
 
 # Alarm raised when an IPSec connection between hosts cannot be established.
 IPSEC_CONNECTION_FAILURE_ALARM_ID = "400.100"
+# Name of the 'system health-query' check that fails while any alarm is raised.
+HEALTH_QUERY_NO_ALARMS = "No alarms"
 # systemd unit providing IPSec certificate authentication. Its unit description is
 # "IPSec Authentication Service"; there is no separate authentication client unit.
 IPSEC_AUTHENTICATION_SERVICE_NAME = "ipsec-server"
@@ -37,15 +41,20 @@ class HealthKeywords(BaseKeyword):
         """
         self.ssh_connection = ssh_connection
 
-    def validate_healty_cluster(self):
+    def validate_healty_cluster(self, excluded_alarm_ids: Optional[list[str]] = None) -> None:
         """Function to validate the health of the cluster
 
         This function checks the health of the cluster which consists of
             1. validate all hosts are healty
             2. validate all apps are healty and applied
             3. validate all pods are healty
-            4. validate no alarms are present
-            5. validate system health-query reports all checks OK
+            4. validate no alarms are present, apart from the excluded alarm IDs
+            5. validate system health-query reports all checks OK. When alarms are excluded,
+               its 'No alarms' check is skipped, because step 4 already checked the alarms.
+
+        Args:
+            excluded_alarm_ids (Optional[list[str]]): Alarm IDs that are expected and do not fail the check,
+                e.g. NTP alarms on a system whose clock was moved. Defaults to None (no alarm is expected).
         """
         # Validate all hosts are healthy first so pods are only evaluated after their hosts are ready
         self.validate_hosts_health()
@@ -54,10 +63,10 @@ class HealthKeywords(BaseKeyword):
         # Validate all pods are healthy
         self.validate_pods_health()
         # Validate no alarms are present
-        self.validate_no_alarms()
+        self.validate_no_alarms(excluded_alarm_ids)
         # Validate system health-query is fully OK last (e.g. host configurations are current). An
         # alarm can clear before health-query reports current configurations, so check this too.
-        self.validate_system_health()
+        self.validate_system_health(ignored_check_names=[HEALTH_QUERY_NO_ALARMS] if excluded_alarm_ids else None)
 
     def validate_service_health(self, timeout: int = 300, polling_sleep_time: int = 15):
         """Validate the IPSec service stack on the system this connection points at.
@@ -148,7 +157,7 @@ class HealthKeywords(BaseKeyword):
             polling_sleep_time=polling_sleep_time,
         )
 
-    def validate_system_health(self, timeout: int = 600, polling_sleep_time: int = 15):
+    def validate_system_health(self, timeout: int = 600, polling_sleep_time: int = 15, ignored_check_names: Optional[list[str]] = None) -> None:
         """Wait for 'system health-query' to report all checks OK.
 
         Polls 'system health-query' until every check passes. This catches conditions the alarm list
@@ -159,14 +168,16 @@ class HealthKeywords(BaseKeyword):
         Args:
             timeout (int): Maximum time in seconds to wait for all checks to pass. Defaults to 600.
             polling_sleep_time (int): Seconds between polls. Defaults to 15.
+            ignored_check_names (Optional[list[str]]): health-query check names whose failure is ignored. Defaults to None.
         """
         health_query_keywords = SystemHealthQueryKeywords(self.ssh_connection)
+        ignored = ignored_check_names or []
 
         def is_system_health_all_ok() -> bool:
-            health_status = health_query_keywords.get_health_status()
-            if health_status.is_all_healthy():
+            failed_checks = [check for check in health_query_keywords.get_health_status().get_failed_checks() if check.get_check_name() not in ignored]
+            if not failed_checks:
                 return True
-            failed = ", ".join(f"{check.get_check_name()} ({check.get_status()})" for check in health_status.get_failed_checks())
+            failed = ", ".join(f"{check.get_check_name()} ({check.get_status()})" for check in failed_checks)
             get_logger().log_info(f"System health-query not fully OK yet. Failing checks: {failed}.")
             return False
 
@@ -190,12 +201,16 @@ class HealthKeywords(BaseKeyword):
         healthy_status = ["Running", "Succeeded", "Completed"]
         return KubectlGetPodsKeywords(self.ssh_connection).wait_for_pods_to_reach_status(expected_status=healthy_status, namespace=namespace, timeout=300)
 
-    def validate_no_alarms(self):
-        """Function to validate no alarms are present in the cluster"""
+    def validate_no_alarms(self, excluded_alarm_ids: Optional[list[str]] = None) -> None:
+        """Function to validate no alarms are present in the cluster
+
+        Args:
+            excluded_alarm_ids (Optional[list[str]]): Alarm IDs that are expected and do not fail the check. Defaults to None.
+        """
         alarm_list_keywords = AlarmListKeywords(self.ssh_connection)
         # A rook-ceph (re)apply on a freshly deployed subcloud can hold alarm 750.004 for ~13 minutes.
         alarm_list_keywords.set_timeout_in_seconds(1800)
-        alarm_list_keywords.wait_for_all_alarms_cleared()
+        alarm_list_keywords.wait_for_all_alarms_cleared(transient_alarm_ids=excluded_alarm_ids)
 
     def validate_apps_health_and_applied(self):
         """Function to validate all apps are healthy and applied.

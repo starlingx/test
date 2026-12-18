@@ -17,6 +17,8 @@ REHOME_IN_PROGRESS_STATES = ["pre-rehome", "rehoming"]
 
 # Enroll operation in-progress states (dcmanager subcloud add --enroll / deploy enroll)
 ENROLL_IN_PROGRESS_STATES = ["pre-enroll", "start-enroll-init", "initiating-enroll", "enrolling"]
+# Deploy statuses that end a subcloud enroll as failed.
+ENROLL_FAILED_STATES = ["pre-enroll-failed", "enroll-failed", "pre-init-enroll-failed", "init-enroll-failed", "config-failed"]
 
 # Backup operation in-progress states (dcmanager subcloud-backup create)
 BACKUP_IN_PROGRESS_STATES = ["validating", "pre-backup", "backing-up"]
@@ -191,6 +193,21 @@ class DcManagerSubcloudStateWatcherKeywords(BaseKeyword):
             timeout=timeout,
             polling_interval=polling_interval,
         )
+
+    def wait_for_enroll_complete_and_online(self, subcloud_name: str, complete_timeout: int = 4800, online_timeout: int = 900) -> None:
+        """Wait for a subcloud enroll to complete, then for the subcloud to be online.
+
+        Logs one line per state change. Fails as soon as the deploy status reaches an
+        enroll failure state. After the enroll completes, an 'offline' subcloud is waited
+        on, not failed, because it can be offline for a while before it comes online.
+
+        Args:
+            subcloud_name (str): Name of the subcloud being enrolled.
+            complete_timeout (int): Maximum seconds to wait for the deploy status to be 'complete'. Defaults to 4800.
+            online_timeout (int): Maximum seconds to wait for the availability to be 'online'. Defaults to 900.
+        """
+        self.watch_single_subcloud_log_on_change(subcloud_name, field_to_watch="deploy_status", complete_state="complete", failed_states=ENROLL_FAILED_STATES, timeout=complete_timeout)
+        self.watch_single_subcloud_log_on_change(subcloud_name, field_to_watch="availability", complete_state="online", failed_states=[], timeout=online_timeout)
 
     def watch_single_subcloud_log_on_change(
         self,
