@@ -77,6 +77,19 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
         Args:
             traffic_input (IPsecPolicyTrafficInput): Image, topology and flow input.
         """
+        self.begin_fixture(traffic_input)
+        self.create_workloads()
+        self.create_service()
+
+    def begin_fixture(self, traffic_input: IPsecPolicyTrafficInput) -> None:
+        """Validate and record a scenario input without creating any resource.
+
+        Call capture_state first. A policy may be created after this call and before
+        the workloads or the Service exist.
+
+        Args:
+            traffic_input (IPsecPolicyTrafficInput): Image, topology and flow input.
+        """
         image = traffic_input.get_image()
         client_node = traffic_input.get_client_node()
         server_node = traffic_input.get_server_node()
@@ -101,28 +114,76 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
         self.traffic_input = traffic_input
         self.cluster_addresses = addresses
 
-        self.state.apply_owned_resource({"apiVersion": "v1", "kind": "Namespace", "metadata": self._get_metadata(self.state.get_run_id(), False)})
+    def create_workloads(self) -> None:
+        """Create the owned namespace, probe script, server and client, and wait until they are ready."""
+        run_id = self.state.get_run_id()
+        self.state.apply_owned_resource({"apiVersion": "v1", "kind": "Namespace", "metadata": self._get_metadata(run_id, False)})
         script = Path(__file__).with_name("resources").joinpath("ipsec_policy_traffic.py").read_text()
-        self.state.apply_owned_resource({"apiVersion": "v1", "kind": "ConfigMap", "metadata": self._get_metadata(f"{self.state.get_run_id()}-script"), "data": {"traffic.py": script}})
-        for role, node in (("server", server_node), ("client", client_node)):
-            name = f"{self.state.get_run_id()}-{role}"
-            command = ["python3", "/probe/traffic.py", "server", "--family", str(family), "--protocol", protocol, "--port", str(port), "--identity", self.state.get_run_id()] if role == "server" else ["python3", "-c", f"import time; time.sleep({WORKLOAD_LIFETIME})"]
-            manifest = self._render_template("ipsec_policy_pod.yaml", metadata=self._get_metadata(name), node=node, lifetime=WORKLOAD_LIFETIME, role=role, image=image, command=command, script_name=f"{self.state.get_run_id()}-script")
-            spec = manifest["spec"]
-            if role == "server":
-                spec["containers"][0]["readinessProbe"] = self._build_readiness_probe(protocol, port)
-                # Each additional listener runs in its own container of the same pod, so it answers on the
-                # same pod address as the scenario's own flow.
-                for listener_protocol, listener_port in listeners:
-                    container = copy.deepcopy(spec["containers"][0])
-                    container["name"] = f"listener-{listener_protocol}-{listener_port}"
-                    container["command"] = ["python3", "/probe/traffic.py", "server", "--family", str(family), "--protocol", listener_protocol, "--port", str(listener_port), "--identity", self.state.get_run_id()]
-                    container["readinessProbe"] = self._build_readiness_probe(listener_protocol, listener_port)
-                    spec["containers"].append(container)
-            self.state.apply_owned_resource(manifest)
-        self.state.apply_owned_resource(self._render_template("ipsec_policy_service.yaml", metadata=self._get_metadata(f"{self.state.get_run_id()}-service"), family=f"IPv{family}", server_name=f"{self.state.get_run_id()}-server", protocol=protocol, transport=protocol.upper(), port=port))
-        KubectlWaitPodKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).wait_for_pods_ready(quote(f"{OWNER_LABEL}={self.state.get_run_id()}"), quote(self.state.get_run_id()))
-        self.wait_for_endpoint()
+        self.state.apply_owned_resource({"apiVersion": "v1", "kind": "ConfigMap", "metadata": self._get_metadata(f"{run_id}-script"), "data": {"traffic.py": script}})
+        for role in ("server", "client"):
+            self.state.apply_owned_resource(self._build_pod_manifest(role))
+        KubectlWaitPodKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).wait_for_pods_ready(quote(f"{OWNER_LABEL}={run_id}"), quote(run_id))
+
+    def create_service(self) -> str:
+        """Create the owned Service and wait for its ready endpoint.
+
+        Returns:
+            str: Server pod IP published as the Service endpoint.
+        """
+        self.state.apply_owned_resource(self._build_service_manifest())
+        return self.wait_for_endpoint()
+
+    def delete_service(self) -> None:
+        """Delete the owned Service, which removes its endpoints, and keep the workloads."""
+        self.state.delete_owned_resource(self._build_service_manifest())
+
+    def recreate_server(self) -> None:
+        """Replace the server pod with a new one, which gets a new IP, and wait until it is ready."""
+        run_id = self.state.get_run_id()
+        manifest = self._build_pod_manifest("server")
+        self.state.delete_owned_resource(manifest)
+        self.state.apply_owned_resource(manifest)
+        KubectlWaitPodKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).wait_for_pods_ready(quote(f"{OWNER_LABEL}={run_id}"), quote(run_id))
+
+    def _build_pod_manifest(self, role: str) -> dict:
+        """Render the owned server or client pod of this scenario.
+
+        Args:
+            role (str): server or client.
+
+        Returns:
+            dict: Pod manifest pinned to the role's node.
+        """
+        run_id = self.state.get_run_id()
+        image = self.traffic_input.get_image()
+        protocol = self.traffic_input.get_protocol()
+        port = self.traffic_input.get_port()
+        family = self.traffic_input.get_family()
+        node = self.traffic_input.get_server_node() if role == "server" else self.traffic_input.get_client_node()
+        command = ["python3", "/probe/traffic.py", "server", "--family", str(family), "--protocol", protocol, "--port", str(port), "--identity", run_id] if role == "server" else ["python3", "-c", f"import time; time.sleep({WORKLOAD_LIFETIME})"]
+        manifest = self._render_template("ipsec_policy_pod.yaml", metadata=self._get_metadata(f"{run_id}-{role}"), node=node, lifetime=WORKLOAD_LIFETIME, role=role, image=image, command=command, script_name=f"{run_id}-script")
+        if role == "server":
+            containers = manifest["spec"]["containers"]
+            containers[0]["readinessProbe"] = self._build_readiness_probe(protocol, port)
+            # Each additional listener runs in its own container of the same pod, so it answers on the
+            # same pod address as the scenario's own flow.
+            for listener_protocol, listener_port in self.traffic_input.get_additional_listeners():
+                container = copy.deepcopy(containers[0])
+                container["name"] = f"listener-{listener_protocol}-{listener_port}"
+                container["command"] = ["python3", "/probe/traffic.py", "server", "--family", str(family), "--protocol", listener_protocol, "--port", str(listener_port), "--identity", run_id]
+                container["readinessProbe"] = self._build_readiness_probe(listener_protocol, listener_port)
+                containers.append(container)
+        return manifest
+
+    def _build_service_manifest(self) -> dict:
+        """Render the owned Service of this scenario.
+
+        Returns:
+            dict: Service manifest selecting the server pod.
+        """
+        run_id = self.state.get_run_id()
+        protocol = self.traffic_input.get_protocol()
+        return self._render_template("ipsec_policy_service.yaml", metadata=self._get_metadata(self.get_service_name()), family=f"IPv{self.traffic_input.get_family()}", server_name=f"{run_id}-server", protocol=protocol, transport=protocol.upper(), port=self.traffic_input.get_port())
 
     def _build_readiness_probe(self, protocol: str, port: int) -> dict:
         """Build a readiness probe that sends one request to a local listener of the server pod.
@@ -185,9 +246,36 @@ class IPsecPolicyTrafficKeywords(K8sBaseKeyword):
             metadata["namespace"] = self.state.get_run_id()
         return metadata
 
+    def get_service_name(self) -> str:
+        """Return the name of this scenario's Service, which exists only once created.
+
+        Returns:
+            str: Owned Service name.
+        """
+        return f"{self.state.get_run_id()}-service"
+
+    def get_policy_name(self) -> str:
+        """Return the name of this scenario's policy resource.
+
+        Returns:
+            str: Owned policy name.
+        """
+        return f"{self.state.get_run_id()}-policy"
+
+    def get_endpoint_selector(self, address: str) -> str:
+        """Return the selector the operator publishes for an endpoint of this scenario.
+
+        Args:
+            address (str): Server pod IP.
+
+        Returns:
+            str: Selector such as 10.1.2.3[tcp/18080].
+        """
+        return f"{address}[{self.traffic_input.get_protocol()}/{self.traffic_input.get_port()}]"
+
     def create_service_policy(self) -> None:
         """Create a policy targeting only this run's service and selected port."""
-        self.state.apply_owned_resource(self._build_policy_manifest(f"{self.traffic_input.get_protocol()}/{self.traffic_input.get_port()}", "policy", f"{self.state.get_run_id()}-service"))
+        self.state.apply_owned_resource(self._build_policy_manifest(f"{self.traffic_input.get_protocol()}/{self.traffic_input.get_port()}", "policy", self.get_service_name()))
 
     def apply_service_policy_with_error(self, ports: str, suffix: str, service: str) -> str:
         """Apply an owned policy request and return the admission outcome instead of raising.

@@ -13,6 +13,7 @@ from keywords.cloud_platform.applications.object.ipsec_policy_configuration_outp
 from keywords.cloud_platform.applications.object.ipsec_policy_images_output import IPsecPolicyImagesOutput
 from keywords.cloud_platform.applications.object.ipsec_policy_list_output import IPsecPolicyListOutput
 from keywords.cloud_platform.applications.object.ipsec_policy_nodes_output import IPsecPolicyNodesOutput
+from keywords.cloud_platform.applications.object.ipsec_policy_selector_output import IPsecPolicySelectorOutput
 from keywords.cloud_platform.security.objects.ipsec_policy_sa_output import IPsecPolicySAOutput
 from keywords.cloud_platform.system.application.system_application_list_keywords import SystemApplicationListKeywords
 from keywords.cloud_platform.system.host.system_host_list_keywords import SystemHostListKeywords
@@ -44,6 +45,14 @@ class IPsecPolicyKeywords(K8sBaseKeyword):
         content = KubectlGetResourceKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).get_resource_field(POLICY_RESOURCE, "", "{@}")
         return IPsecPolicyListOutput(content)
 
+    def get_policy_snapshot(self) -> dict[str, tuple[str, dict]]:
+        """Return the identity and content of every IPsecPolicy, to detect a changed or removed one.
+
+        Returns:
+            dict[str, tuple[str, dict]]: UID and spec of each policy, by name.
+        """
+        return {policy.get_name(): (policy.get_uid(), policy.get_spec()) for policy in self.get_policies().get_policies()}
+
     def has_policy_crd(self) -> bool:
         """Check CRD existence without treating failed reads as absence.
 
@@ -65,6 +74,19 @@ class IPsecPolicyKeywords(K8sBaseKeyword):
         """
         content = KubectlGetResourceKeywords(self.ssh_connection, self.k8s_config.get_kubeconfig_path()).get_resource_field("configmaps", quote(f"system-ipsec-configmap-{node}"), "{@}", APPLICATION_NAME)
         return IPsecPolicyConfigurationOutput(content)
+
+    def read_policy_selectors(self, node: str, node_connection: SSHConnection, service_name: str) -> IPsecPolicySelectorOutput:
+        """Read what one node publishes for one Service in its ConfigMap, file and loaded connections.
+
+        Args:
+            node (str): Independently discovered node name.
+            node_connection (SSHConnection): Connection to that node.
+            service_name (str): Name of the Service selected by the policy.
+
+        Returns:
+            IPsecPolicySelectorOutput: The three readings of the Service's selectors.
+        """
+        return IPsecPolicySelectorOutput(service_name, self.get_node_configuration(node), self.read_node_configuration_file(node_connection), self.read_loaded_connections(node_connection))
 
     def get_eligible_nodes(self, family: int = 4) -> IPsecPolicyNodesOutput:
         """Resolve ready non-storage nodes and cluster-host IPs independently.

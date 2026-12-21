@@ -18,7 +18,8 @@ class IPsecPolicyConfigurationOutput:
         configmap = json.loads(content)
         data = configmap.get("data", {})
         if "connections" in data and "local_conn" in data:
-            decoded = {key: json.loads(data[key]) for key in ("connections", "local_conn")}
+            # The operator marshals an empty list as "null".
+            decoded = {key: [] if data[key].strip() == "null" else json.loads(data[key]) for key in ("connections", "local_conn")}
             if any(not isinstance(value, list) for value in decoded.values()):
                 raise KeywordException("Invalid policy ConfigMap connection arrays")
             self.values = decoded

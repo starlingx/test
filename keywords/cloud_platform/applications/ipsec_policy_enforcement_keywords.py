@@ -14,6 +14,7 @@ from keywords.cloud_platform.applications.ipsec_policy_scenario import IPsecPoli
 from keywords.cloud_platform.applications.ipsec_policy_traffic_keywords import COUNTER_TIMEOUT, POLL_INTERVAL, IPsecPolicyTrafficKeywords
 from keywords.cloud_platform.applications.object.ipsec_policy_bypass_evidence import IPsecPolicyBypassEvidence
 from keywords.cloud_platform.applications.object.ipsec_policy_enforcement_evidence import IPsecPolicyEnforcementEvidence
+from keywords.cloud_platform.applications.object.ipsec_policy_selector_output import IPsecPolicySelectorOutput
 from keywords.cloud_platform.applications.object.ipsec_policy_traffic_input import IPsecPolicyTrafficInput
 from keywords.cloud_platform.applications.object.ipsec_policy_wire_evidence import IPsecPolicyWireEvidence
 from keywords.cloud_platform.security.ipsec_xfrm_keywords import IPsecXfrmKeywords
@@ -24,6 +25,7 @@ from keywords.linux.ip.ip_route_keywords import IPRouteKeywords
 from keywords.linux.tcpdump.tcpdump_keywords import TcpdumpKeywords
 
 CAPTURE_DIR = "/tmp"
+SELECTOR_TIMEOUT = 180
 
 
 class IPsecPolicyEnforcementKeywords(BaseKeyword):
@@ -88,6 +90,82 @@ class IPsecPolicyEnforcementKeywords(BaseKeyword):
         if with_policy:
             traffic.create_service_policy()
         return scenario
+
+    def create_deferred_scenario(self, addfinalizer: Callable, traffic_input: IPsecPolicyTrafficInput, exclusive: bool) -> IPsecPolicyScenario:
+        """Create a policy for a Service that does not exist yet.
+
+        Only the policy is created. The workloads and the Service follow with bind_service.
+        Recovery is registered before any resource is created.
+
+        Args:
+            addfinalizer (Callable): Pytest finalizer registration function.
+            traffic_input (IPsecPolicyTrafficInput): Image, placement and flow of the scenario.
+            exclusive (bool): Whether the caller holds the lab exclusively, which lets the cleanup delete the
+                last policy of the lab.
+
+        Returns:
+            IPsecPolicyScenario: Scenario holding the fixture and its cleanup.
+        """
+        scenario = IPsecPolicyScenario(IPsecPolicyTrafficKeywords(self.ssh_connection, self.kubeconfig_path))
+        addfinalizer(lambda: self.restore_scenario(scenario))
+        traffic = scenario.get_traffic()
+        traffic.capture_state(scenario.get_pending_cleanup().append, exclusive=exclusive)
+        traffic.begin_fixture(traffic_input)
+        traffic.create_service_policy()
+        return scenario
+
+    def bind_service(self, scenario: IPsecPolicyScenario) -> str:
+        """Create the workloads and the Service that an existing policy selects.
+
+        Args:
+            scenario (IPsecPolicyScenario): Scenario made by create_deferred_scenario.
+
+        Returns:
+            str: Server pod IP published as the Service endpoint.
+        """
+        traffic = scenario.get_traffic()
+        traffic.create_workloads()
+        return traffic.create_service()
+
+    def wait_for_selectors(self, scenario: IPsecPolicyScenario, node_connections: dict[str, SSHConnection], present: str | None, absent: str | None) -> dict[str, IPsecPolicySelectorOutput]:
+        """Wait until every node publishes the expected endpoint of the Service and not the old one.
+
+        With present set, the ConfigMap, the generated file and the loaded connections of every
+        node must select that endpoint. With present unset, no node may have any child of the Service.
+        The endpoint in absent must be in none of them.
+
+        Args:
+            scenario (IPsecPolicyScenario): Scenario whose Service is observed.
+            node_connections (dict[str, SSHConnection]): Connection to each policy node, by node name.
+            present (str | None): Server pod IP expected in the selectors, or None for none.
+            absent (str | None): Server pod IP that must no longer be in the selectors, or None.
+
+        Returns:
+            dict[str, IPsecPolicySelectorOutput]: The settled readings of every node.
+        """
+        traffic = scenario.get_traffic()
+        service_name = traffic.get_service_name()
+        wanted = traffic.get_endpoint_selector(present) if present else None
+        old = traffic.get_endpoint_selector(absent) if absent else None
+
+        def observe_selectors() -> ValidationResponse:
+            """Read every node and judge whether the selectors have settled.
+
+            Returns:
+                ValidationResponse: Whether all nodes match, with their readings.
+            """
+            readings = {node: self.policy_keywords.read_policy_selectors(node, connection, service_name) for node, connection in node_connections.items()}
+            settled = True
+            for reading in readings.values():
+                if wanted:
+                    settled = settled and wanted in reading.get_configmap_endpoints() and reading.has_endpoint_in_file(wanted) and reading.has_endpoint_loaded(wanted)
+                else:
+                    settled = settled and not reading.get_configmap_child_names() and not reading.has_child_in_file() and not reading.has_child_loaded()
+                if old:
+                    settled = settled and old not in reading.get_configmap_endpoints() and not reading.has_endpoint_in_file(old) and not reading.has_endpoint_loaded(old)
+            return ValidationResponse(settled, readings)
+
+        return validate_equals_with_retry(observe_selectors, True, f"Selectors of {service_name} settled on every node", timeout=SELECTOR_TIMEOUT, polling_sleep_time=POLL_INTERVAL)
 
     def restore_scenario(self, scenario: IPsecPolicyScenario) -> None:
         """Run a scenario's cleanup in reverse order, keeping any step that fails.
