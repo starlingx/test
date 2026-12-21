@@ -342,6 +342,34 @@ def test_invalid_candidate_images_fail_before_override_mutation(connection):
     connection.send.assert_not_called()
 
 
+def test_uploaded_application_is_recorded_for_restoration(connection):
+    """The uploaded application is recorded as the state that restore_application returns to."""
+    state = IPsecPolicyStateKeywords(connection, "/config")
+    with patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.SystemApplicationListKeywords") as applications:
+        applications.return_value.get_application_state.return_value = ("v", "uploaded")
+        state.record_uploaded_application()
+    assert state.original_application == ("v", "uploaded")
+
+
+@pytest.mark.parametrize("current", [None, ("v", "applied"), ("v", "apply-failed")])
+def test_recording_requires_an_uploaded_application(connection, current):
+    """An absent or already applied application is refused before anything is recorded."""
+    state = IPsecPolicyStateKeywords(connection, "/config")
+    with patch("keywords.cloud_platform.applications.ipsec_policy_state_keywords.SystemApplicationListKeywords") as applications:
+        applications.return_value.get_application_state.return_value = current
+        with pytest.raises(KeywordException, match="must be uploaded"):
+            state.record_uploaded_application()
+    assert state.original_application is None
+
+
+def test_uploaded_application_is_recorded_only_once(connection):
+    """A second recording would overwrite the recorded original state."""
+    state = IPsecPolicyStateKeywords(connection, "/config")
+    state.application_prepared = True
+    with pytest.raises(KeywordException, match="once"):
+        state.record_uploaded_application()
+
+
 def test_application_recovery_waits_for_transition(connection):
     """Recovery rereads the state after the shared bounded transition wait."""
     state = IPsecPolicyStateKeywords(connection, "/config")
