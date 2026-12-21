@@ -30,6 +30,12 @@ class IPsecPolicyChildSA:
                 if not isinstance(value, str) or not value.isdecimal():
                     raise ValueError(f"Invalid CHILD_SA counter: {field}")
                 self.counters[field] = int(value)
+        self.spi_out = None
+        value = child.get("spi-out")
+        if value is not None:
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{1,8}", value):
+                raise ValueError("Invalid CHILD_SA SPI: spi-out")
+            self.spi_out = int(value, 16)
         if not self.name or not self.unique_id or not self.local_selectors or not self.remote_selectors:
             raise ValueError("Missing CHILD_SA identity or selectors")
         for selector in self.local_selectors + self.remote_selectors:
@@ -154,3 +160,17 @@ class IPsecPolicyChildSA:
             list[str]: Captured association identity.
         """
         return list(self.remote_selectors)
+
+    def get_spi_out(self) -> int:
+        """Return the outbound security parameter index.
+
+        Returns:
+            int: Outbound SPI that identifies the kernel state on the sender and, as its
+                inbound SPI, on the receiver.
+
+        Raises:
+            ValueError: If the daemon output did not include the SPI.
+        """
+        if self.spi_out is None:
+            raise ValueError("CHILD_SA output lacks an outbound SPI")
+        return self.spi_out
