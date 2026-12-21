@@ -15,10 +15,15 @@ from keywords.cloud_platform.applications.ipsec_policy_traffic_keywords import C
 from keywords.cloud_platform.applications.object.ipsec_policy_bypass_evidence import IPsecPolicyBypassEvidence
 from keywords.cloud_platform.applications.object.ipsec_policy_enforcement_evidence import IPsecPolicyEnforcementEvidence
 from keywords.cloud_platform.applications.object.ipsec_policy_traffic_input import IPsecPolicyTrafficInput
+from keywords.cloud_platform.applications.object.ipsec_policy_wire_evidence import IPsecPolicyWireEvidence
 from keywords.cloud_platform.security.ipsec_xfrm_keywords import IPsecXfrmKeywords
 from keywords.cloud_platform.security.objects.ipsec_xfrm_state import IPsecXfrmState
 from keywords.k8s.daemonsets.kubectl_get_daemonsets_keywords import KubectlGetDaemonsetsKeywords
 from keywords.k8s.node.kubectl_nodes_keywords import KubectlNodesKeywords
+from keywords.linux.ip.ip_route_keywords import IPRouteKeywords
+from keywords.linux.tcpdump.tcpdump_keywords import TcpdumpKeywords
+
+CAPTURE_DIR = "/tmp"
 
 
 class IPsecPolicyEnforcementKeywords(BaseKeyword):
@@ -170,6 +175,60 @@ class IPsecPolicyEnforcementKeywords(BaseKeyword):
         client_after = self.read_selected_states(client_connection, spis)
         server_after = self.read_selected_states(server_connection, spis)
         return IPsecPolicyBypassEvidence(response, flow, matching, client_before, client_after, server_before, server_after)
+
+    def capture_flow(self, addfinalizer: Callable, scenario: IPsecPolicyScenario, spis: list[int], client_connection: SSHConnection) -> IPsecPolicyWireEvidence:
+        """Capture what the client node emits for a scenario's flow while it is sent.
+
+        The capture records only the client's egress on the cluster-host interface,
+        so the kernel's decrypted copies of inbound ESP packets, which never cross
+        the wire between the hosts, are not counted. It holds the ESP the client
+        sends to the server host and the pod packets the client sends in clear,
+        which carry the pod addresses, so one capture shows whether the flow left
+        encrypted. A capture of an unselected flow, which must leave in clear, is
+        the positive control that proves the capture can see cleartext.
+
+        Args:
+            addfinalizer (Callable): Pytest finalizer registration function.
+            scenario (IPsecPolicyScenario): Cross-node scenario whose flow is sent during the capture.
+            spis (list[int]): Outbound SPIs of the selected tunnels.
+            client_connection (SSHConnection): Connection to the client node, which also runs the capture.
+
+        Returns:
+            IPsecPolicyWireEvidence: Interface, ESP the client sent for the selected tunnels and cleartext the client sent for the flow.
+
+        Raises:
+            KeywordException: If the server host is an address of the client host, so no packet leaves it.
+        """
+        traffic = scenario.get_traffic()
+        flow = traffic.get_flow()
+        route = IPRouteKeywords(client_connection).get_route(flow.get_server_host())
+        if route.is_local():
+            raise KeywordException(f"{flow.get_server_host()} is an address of the client host, so there is no wire to capture ({route})")
+        interface = route.get_interface()
+        capture_path = f"{CAPTURE_DIR}/{traffic.get_state_keywords().get_run_id()}-wire"
+        tcpdump = TcpdumpKeywords(client_connection)
+        addfinalizer(lambda: self.cleanup_capture(tcpdump, capture_path))
+        capture_filter = f"(esp and host {flow.get_client_host()} and host {flow.get_server_host()}) or (host {flow.get_client_address()} and host {flow.get_server_address()})"
+        kernel_before = self.read_selected_states(client_connection, spis)
+        tcpdump.start_capture(interface, capture_filter, capture_path, direction="out")
+        traffic.send_traffic()
+        tcpdump.stop_capture(capture_path)
+        kernel_after = self.read_selected_states(client_connection, spis)
+        output = tcpdump.read_capture(capture_path)
+        esp = output.get_esp_packets(flow.get_client_host(), flow.get_server_host())
+        selected = output.get_esp_packets(flow.get_client_host(), flow.get_server_host(), spis)
+        cleartext = output.get_flow_packets(flow.get_client_address(), flow.get_server_address(), flow.get_protocol(), flow.get_port())
+        return IPsecPolicyWireEvidence(interface, len(output.get_packets()), len(selected), len(esp) - len(selected), len(cleartext), kernel_before, kernel_after, tcpdump.read_capture_summary(capture_path))
+
+    def cleanup_capture(self, tcpdump: TcpdumpKeywords, capture_path: str) -> None:
+        """Stop a capture and remove its files.
+
+        Args:
+            tcpdump (TcpdumpKeywords): Keywords bound to the host that runs the capture.
+            capture_path (str): Path prefix of the capture files on that host.
+        """
+        get_logger().log_teardown_step(f"Remove packet capture {capture_path}")
+        tcpdump.cleanup_capture(capture_path)
 
     def read_selected_states(self, connection: SSHConnection, spis: list[int]) -> dict[int, IPsecXfrmState]:
         """Read the tunnel-mode kernel states carrying exact SPIs.
