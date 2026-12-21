@@ -1,0 +1,210 @@
+"""Reusable fresh-policy assertions for policy-selected and bypassed traffic."""
+
+import ipaddress
+from collections.abc import Callable
+
+from framework.exceptions.keyword_exception import KeywordException
+from framework.logging.automation_logger import get_logger
+from framework.ssh.ssh_connection import SSHConnection
+from framework.validation.validation import validate_equals_with_retry
+from framework.validation.validation_response import ValidationResponse
+from keywords.base_keyword import BaseKeyword
+from keywords.cloud_platform.applications.ipsec_policy_keywords import APPLICATION_NAME, IPsecPolicyKeywords
+from keywords.cloud_platform.applications.ipsec_policy_scenario import IPsecPolicyScenario
+from keywords.cloud_platform.applications.ipsec_policy_traffic_keywords import COUNTER_TIMEOUT, POLL_INTERVAL, IPsecPolicyTrafficKeywords
+from keywords.cloud_platform.applications.object.ipsec_policy_bypass_evidence import IPsecPolicyBypassEvidence
+from keywords.cloud_platform.applications.object.ipsec_policy_enforcement_evidence import IPsecPolicyEnforcementEvidence
+from keywords.cloud_platform.applications.object.ipsec_policy_traffic_input import IPsecPolicyTrafficInput
+from keywords.cloud_platform.security.ipsec_xfrm_keywords import IPsecXfrmKeywords
+from keywords.cloud_platform.security.objects.ipsec_xfrm_state import IPsecXfrmState
+from keywords.k8s.daemonsets.kubectl_get_daemonsets_keywords import KubectlGetDaemonsetsKeywords
+from keywords.k8s.node.kubectl_nodes_keywords import KubectlNodesKeywords
+
+
+class IPsecPolicyEnforcementKeywords(BaseKeyword):
+    """Create owned traffic scenarios and prove which tunnel carried which flow."""
+
+    def __init__(self, ssh_connection: SSHConnection, kubeconfig_path: str | None = None):
+        """Compose policy readers and kernel state readers.
+
+        Args:
+            ssh_connection (SSHConnection): Active controller connection.
+            kubeconfig_path (str | None): Optional kubeconfig path.
+        """
+        self.ssh_connection = ssh_connection
+        self.kubeconfig_path = kubeconfig_path
+        self.policy_keywords = IPsecPolicyKeywords(ssh_connection, kubeconfig_path)
+        self.xfrm_keywords = IPsecXfrmKeywords()
+
+    def get_cluster_host_family(self) -> int:
+        """Return the primary IP family of the cluster-host network of the policy nodes.
+
+        The policy tunnels use the cluster-host addresses of the nodes, which are
+        their Kubernetes InternalIPs, so this family, not the family of the OAM
+        network, decides which tunnels a flow uses. The first InternalIP of a node
+        is its primary cluster-host address, so on a dual-stack lab the primary
+        family is returned.
+
+        Returns:
+            int: 4 or 6.
+        """
+        eligible = set(KubectlGetDaemonsetsKeywords(self.ssh_connection, self.kubeconfig_path).get_daemonset_workload(APPLICATION_NAME).get_eligible_nodes())
+        nodes = [node for node in KubectlNodesKeywords(self.ssh_connection, self.kubeconfig_path).get_nodes_allocatable_resources().get_node_objects() if node.get_name() in eligible]
+        if not nodes or len(nodes) != len(eligible):
+            raise KeywordException(f"Could not read every policy node: eligible {sorted(eligible)}, read {sorted(node.get_name() for node in nodes)}")
+        if not all(node.get_internal_ips() for node in nodes):
+            raise KeywordException("A policy node has no InternalIP")
+        families = {node.get_name(): ipaddress.ip_address(node.get_internal_ips()[0]).version for node in nodes}
+        if len(set(families.values())) != 1:
+            raise KeywordException(f"The policy nodes disagree on the primary cluster-host IP family: {families}")
+        return next(iter(families.values()))
+
+    def create_scenario(self, addfinalizer: Callable, traffic_input: IPsecPolicyTrafficInput, with_policy: bool, exclusive: bool) -> IPsecPolicyScenario:
+        """Create an owned traffic fixture, optionally selecting its Service by policy.
+
+        Recovery is registered before any resource is created. Each scenario owns
+        a separate fixture, so any number can coexist in one test.
+
+        Args:
+            addfinalizer (Callable): Pytest finalizer registration function.
+            traffic_input (IPsecPolicyTrafficInput): Image, placement and flow of the scenario.
+            with_policy (bool): Whether to create a policy for the scenario's Service.
+            exclusive (bool): Whether the caller holds the lab exclusively, which lets the cleanup delete the
+                last policy of the lab.
+
+        Returns:
+            IPsecPolicyScenario: Scenario holding the fixture and its cleanup.
+        """
+        scenario = IPsecPolicyScenario(IPsecPolicyTrafficKeywords(self.ssh_connection, self.kubeconfig_path))
+        addfinalizer(lambda: self.restore_scenario(scenario))
+        traffic = scenario.get_traffic()
+        traffic.capture_state(scenario.get_pending_cleanup().append, exclusive=exclusive)
+        traffic.create_traffic_fixture(traffic_input)
+        if with_policy:
+            traffic.create_service_policy()
+        return scenario
+
+    def restore_scenario(self, scenario: IPsecPolicyScenario) -> None:
+        """Run a scenario's cleanup in reverse order, keeping any step that fails.
+
+        Safe to call repeatedly; only callbacks that have not completed remain.
+
+        Args:
+            scenario (IPsecPolicyScenario): Scenario to clean up.
+        """
+        pending = scenario.get_pending_cleanup()
+        if pending:
+            get_logger().log_teardown_step("Remove policy traffic scenario resources")
+        while pending:
+            pending[-1]()
+            pending.pop()
+
+    def verify_selected_flow(self, scenario: IPsecPolicyScenario, client_connection: SSHConnection, server_connection: SSHConnection) -> IPsecPolicyEnforcementEvidence:
+        """Require fresh traffic on a policy tunnel whose kernel counters advance on both hosts.
+
+        The sender's outbound SPI is also the receiver's inbound SPI, so one SPI
+        selects the tunnel's kernel state on both hosts.
+
+        Args:
+            scenario (IPsecPolicyScenario): Cross-node scenario with a policy.
+            client_connection (SSHConnection): Connection to the client node.
+            server_connection (SSHConnection): Connection to the server node.
+
+        Returns:
+            IPsecPolicyEnforcementEvidence: Response, CHILD_SA and kernel counter evidence.
+        """
+        traffic = scenario.get_traffic()
+        tunnel = traffic.verify_policy_traffic(client_connection)
+        spis = self._get_outbound_spis(client_connection, tunnel.get_associations())
+        client_before = self.read_selected_states(client_connection, spis)
+        server_before = self.read_selected_states(server_connection, spis)
+        traffic.send_traffic()
+
+        def observe_progress() -> ValidationResponse:
+            """Read both hosts until every selected state processed more traffic.
+
+            Returns:
+                ValidationResponse: Whether both hosts advanced, with their states.
+            """
+            client_after = self.read_selected_states(client_connection, spis)
+            server_after = self.read_selected_states(server_connection, spis)
+            advanced = all(after[spi].get_byte_count() > before[spi].get_byte_count() and after[spi].get_packet_count() > before[spi].get_packet_count() for before, after in ((client_before, client_after), (server_before, server_after)) for spi in spis)
+            return ValidationResponse(advanced, {"client": client_after, "server": server_after})
+
+        after = validate_equals_with_retry(observe_progress, True, "Selected tunnel kernel counters advanced on both hosts", timeout=COUNTER_TIMEOUT, polling_sleep_time=POLL_INTERVAL)
+        return IPsecPolicyEnforcementEvidence(tunnel, spis, client_before, after["client"], server_before, after["server"])
+
+    def observe_control_flow(self, scenario: IPsecPolicyScenario, selected: IPsecPolicyEnforcementEvidence, client_connection: SSHConnection, server_connection: SSHConnection, protocol: str | None = None, port: int | None = None) -> IPsecPolicyBypassEvidence:
+        """Send a control flow and observe the tunnels and the selected tunnel, without judging them.
+
+        The selected tunnel must still be installed, so that an empty match cannot
+        come from an empty or stale read. A tunnel covers the flow if its selectors
+        include it, even when they are wider than the policy asked for. The caller
+        validates that no tunnel covers the flow and that the selected tunnel's
+        counters did not change.
+
+        Args:
+            scenario (IPsecPolicyScenario): Scenario whose flow is not selected by the tested policy.
+            selected (IPsecPolicyEnforcementEvidence): Evidence of the selected tunnel to watch.
+            client_connection (SSHConnection): Connection to the control client node.
+            server_connection (SSHConnection): Connection to the control server node.
+            protocol (str | None): Protocol of an additional listener of the scenario's server, or None for the
+                scenario's own flow.
+            port (int | None): Port of that listener, or None for the scenario's own flow.
+
+        Returns:
+            IPsecPolicyBypassEvidence: Control response, covering tunnels and selected counters.
+        """
+        traffic = scenario.get_traffic()
+        spis = selected.get_spis()
+        client_before = self.read_selected_states(client_connection, spis)
+        server_before = self.read_selected_states(server_connection, spis)
+        response = traffic.send_traffic(protocol=protocol, port=port)
+        flow = traffic.get_flow(protocol=protocol, port=port)
+        tunnels = self.policy_keywords.read_policy_security_associations(client_connection).get_installed_tunnels()
+        installed = {tunnel.get_identity() for tunnel in tunnels}
+        missing = [identity for identity in selected.get_tunnel().get_associations() if identity not in installed]
+        if missing:
+            raise KeywordException(f"The selected policy tunnels {missing} are not installed, so an empty match would prove nothing")
+        matching = [tunnel.get_identity() for tunnel in tunnels if tunnel.covers(flow)]
+        client_after = self.read_selected_states(client_connection, spis)
+        server_after = self.read_selected_states(server_connection, spis)
+        return IPsecPolicyBypassEvidence(response, flow, matching, client_before, client_after, server_before, server_after)
+
+    def read_selected_states(self, connection: SSHConnection, spis: list[int]) -> dict[int, IPsecXfrmState]:
+        """Read the tunnel-mode kernel states carrying exact SPIs.
+
+        Args:
+            connection (SSHConnection): Connection to the host to read.
+            spis (list[int]): Security parameter indexes to read.
+
+        Returns:
+            dict[int, IPsecXfrmState]: Kernel state by SPI.
+        """
+        states = self.xfrm_keywords.read_states(connection)
+        selected = {}
+        for spi in spis:
+            if not states.has_spi(spi):
+                raise KeywordException(f"The selected tunnel state 0x{spi:08x} is missing; it may have been rekeyed or removed")
+            state = states.get_state_by_spi(spi)
+            if state.get_protocol() != "esp" or state.get_mode() != "tunnel":
+                raise KeywordException(f"State 0x{spi:08x} is not an ESP tunnel state: {state}")
+            selected[spi] = state
+        return selected
+
+    def _get_outbound_spis(self, client_connection: SSHConnection, associations: list) -> list[int]:
+        """Resolve the outbound SPIs of matched CHILD_SA identities.
+
+        Args:
+            client_connection (SSHConnection): Connection to the client node.
+            associations (list): CHILD_SA identities with advancing counters.
+
+        Returns:
+            list[int]: Sorted outbound SPIs.
+        """
+        identities = set(associations)
+        tunnels = self.policy_keywords.read_policy_security_associations(client_connection).get_installed_tunnels()
+        spis = sorted({tunnel.get_spi_out() for tunnel in tunnels if tunnel.get_identity() in identities})
+        if not spis:
+            raise KeywordException("The matched policy tunnels are no longer installed")
+        return spis

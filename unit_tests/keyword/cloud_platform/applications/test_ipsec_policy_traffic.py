@@ -135,6 +135,61 @@ def test_template_fixture_preserves_workload_contract(fixture, monkeypatch, prot
     assert policy["spec"]["policies"][0]["serviceports"] == f"{protocol}/18080"
 
 
+def test_additional_listeners_answer_on_the_server_pod(fixture, monkeypatch):
+    """Each additional listener is a container of the server pod, with its own server command and readiness probe."""
+    keyword, _ = fixture
+    addresses = NonCallableMock()
+    addresses.get_node_names.return_value = ("node-a", "node-b")
+    monkeypatch.setattr(keyword.policy_keywords, "get_eligible_nodes", lambda value: addresses)
+    manifests = []
+    monkeypatch.setattr(keyword.get_state_keywords(), "apply_owned_resource", lambda manifest: manifests.append(manifest))
+    monkeypatch.setattr(keyword, "wait_for_endpoint", lambda: "192.0.2.1")
+    with patch("keywords.cloud_platform.applications.ipsec_policy_traffic_keywords.KubectlWaitPodKeywords"):
+        keyword.create_traffic_fixture(IPsecPolicyTrafficInput("image@sha256:" + "a" * 64, "node-a", "node-b", additional_listeners=[("tcp", 18081), ("udp", 18080)]))
+    server, client = [item for item in manifests if item["kind"] == "Pod"]
+    assert [container["name"] for container in server["spec"]["containers"]] == ["server", "listener-tcp-18081", "listener-udp-18080"]
+    assert len(client["spec"]["containers"]) == 1
+    for container, protocol, port in zip(server["spec"]["containers"], ("tcp", "tcp", "udp"), (18080, 18081, 18080)):
+        for command in (container["command"], container["readinessProbe"]["exec"]["command"]):
+            assert command[command.index("--protocol") + 1] == protocol
+            assert command[command.index("--port") + 1] == str(port)
+
+
+@pytest.mark.parametrize("listeners", [[("tcp", 18080)], [("icmp", 1)], [("tcp", 0)], [("udp", 18080), ("udp", 18080)]])
+def test_additional_listeners_must_be_distinct_valid_ports(fixture, monkeypatch, listeners):
+    """A listener that repeats the scenario's flow, or is not a valid TCP/UDP port, is refused before any resource."""
+    keyword, connection = fixture
+    addresses = NonCallableMock()
+    addresses.get_node_names.return_value = ("node-a", "node-b")
+    monkeypatch.setattr(keyword.policy_keywords, "get_eligible_nodes", lambda value: addresses)
+    with pytest.raises(KeywordException, match="Additional listeners"):
+        keyword.create_traffic_fixture(IPsecPolicyTrafficInput("image@sha256:" + "a" * 64, "node-a", "node-b", additional_listeners=listeners))
+    connection.send.assert_not_called()
+
+
+def test_traffic_to_an_additional_listener_uses_its_protocol_and_port(fixture, monkeypatch):
+    """The client sends to the listener's port and requires that listener's answer."""
+    keyword, _ = fixture
+    keyword.traffic_input = IPsecPolicyTrafficInput("image", "node-a", "node-b", additional_listeners=[("udp", 18080)])
+    monkeypatch.setattr(keyword, "wait_for_endpoint", lambda: "192.0.2.1")
+    response = {"nonce": "fresh", "server": keyword.get_state_keywords().get_run_id(), "protocol": "udp", "port": 18080, "count": 3, "address": "192.0.2.1"}
+    with patch("keywords.cloud_platform.applications.ipsec_policy_traffic_keywords.uuid4") as nonce, patch("keywords.cloud_platform.applications.ipsec_policy_traffic_keywords.KubectlExecInPodsKeywords") as execute:
+        nonce.return_value.hex = "fresh"
+        execute.return_value.run_pod_exec_cmd.return_value = [json.dumps(response)]
+        output = keyword.send_traffic(protocol="udp", port=18080)
+    command = execute.return_value.run_pod_exec_cmd.call_args.args[1]
+    assert "--protocol udp --port 18080" in command
+    assert (output.get_protocol(), output.get_port()) == ("udp", 18080)
+
+
+def test_traffic_to_a_port_the_server_does_not_listen_on_is_refused(fixture):
+    """A control flow cannot be sent to a port with no listener, which would only time out."""
+    keyword, _ = fixture
+    keyword.traffic_input = IPsecPolicyTrafficInput("image", "node-a", "node-b", additional_listeners=[("udp", 18080)])
+    with pytest.raises(KeywordException, match="does not listen on tcp/18081"):
+        keyword.send_traffic(protocol="tcp", port=18081)
+
+
 def test_typed_traffic_response_preserves_correlated_fields(fixture, monkeypatch):
     """The real client-response path returns validated getter-based evidence."""
     keyword, _ = fixture

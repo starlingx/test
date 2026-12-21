@@ -4,6 +4,7 @@ metadata: $metadata
 spec:
   nodeName: $node
   restartPolicy: Never
+  terminationGracePeriodSeconds: 1
   activeDeadlineSeconds: $lifetime
   automountServiceAccountToken: false
   containers:
