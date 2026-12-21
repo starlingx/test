@@ -211,7 +211,7 @@ def test_policy_verification_returns_typed_counter_evidence(fixture, monkeypatch
     addresses.get_address.side_effect = lambda node: {"node-a": "192.0.2.1", "node-b": "192.0.2.2"}[node]
     keyword.cluster_addresses = addresses
     monkeypatch.setattr(keyword, "wait_for_endpoint", lambda: "10.2.0.3")
-    monkeypatch.setattr(keyword, "send_traffic", lambda: IPsecPolicyTrafficOutput(json.dumps({"nonce": "fresh"}), {"nonce": "fresh"}))
+    monkeypatch.setattr(keyword, "send_traffic", lambda address=None: IPsecPolicyTrafficOutput(json.dumps({"nonce": "fresh"}), {"nonce": "fresh"}))
     connection.send.return_value = json.dumps({"spec": {"nodeName": "node-a"}, "status": {"podIPs": [{"ip": "10.1.0.7"}]}})
     before = "list-sa event {k8s-node-node-b {state=ESTABLISHED local-host=192.0.2.1 remote-host=192.0.2.2 child-sas {flow {name=tcp_service uniqueid=1 state=INSTALLED mode=TUNNEL local-ts=[10.1.0.0/24[tcp]] remote-ts=[10.2.0.3/32[tcp/18080]] bytes-in=0 packets-in=0 bytes-out=10 packets-out=1}}}}"
     observations = iter([IPsecPolicySAOutput(before), IPsecPolicySAOutput(before.replace("bytes-out=10 packets-out=1", "bytes-out=20 packets-out=2"))])

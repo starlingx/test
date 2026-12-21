@@ -134,8 +134,8 @@ def test_selected_flow_requires_kernel_counters_to_advance_on_both_hosts(monkeyp
         else:
             with pytest.raises(KeywordException, match="not reached"):
                 keyword.verify_selected_flow(scenario_with(traffic), client, server)
-    traffic.verify_policy_traffic.assert_called_once_with(client)
-    traffic.send_traffic.assert_called_once_with()
+    traffic.verify_policy_traffic.assert_called_once_with(client, address=None)
+    traffic.send_traffic.assert_called_once_with(address=None)
 
 
 def test_selected_flow_requires_the_matched_tunnels_to_remain_installed(monkeypatch, keyword):

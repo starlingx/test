@@ -194,12 +194,12 @@ def wait_once(function: Callable, *args: object, **kwargs: object) -> object:
 @pytest.mark.parametrize(
     "readings,present,absent,settles",
     [
-        ({"a": reading("10.2.0.3"), "b": reading("10.2.0.3")}, "10.2.0.3", None, True),
-        ({"a": reading("10.2.0.3"), "b": reading(None)}, "10.2.0.3", None, False),
-        ({"a": reading("10.2.0.3"), "b": reading("10.2.0.3")}, "10.2.0.4", "10.2.0.3", False),
-        ({"a": reading("10.2.0.4"), "b": reading("10.2.0.4")}, "10.2.0.4", "10.2.0.3", True),
-        ({"a": reading(None, other=True), "b": reading(None)}, None, "10.2.0.3", True),
-        ({"a": reading("10.2.0.3"), "b": reading(None)}, None, None, False),
+        ({"a": reading("10.2.0.3"), "b": reading("10.2.0.3")}, ["10.2.0.3"], [], True),
+        ({"a": reading("10.2.0.3"), "b": reading(None)}, ["10.2.0.3"], [], False),
+        ({"a": reading("10.2.0.3"), "b": reading("10.2.0.3")}, ["10.2.0.4"], ["10.2.0.3"], False),
+        ({"a": reading("10.2.0.4"), "b": reading("10.2.0.4")}, ["10.2.0.4"], ["10.2.0.3"], True),
+        ({"a": reading(None, other=True), "b": reading(None)}, [], ["10.2.0.3"], True),
+        ({"a": reading("10.2.0.3"), "b": reading(None)}, [], [], False),
     ],
 )
 def test_selectors_settle_only_when_every_node_agrees(monkeypatch, readings, present, absent, settles):
@@ -220,7 +220,7 @@ def test_file_or_loaded_lag_keeps_the_wait_pending(monkeypatch, in_file, in_load
     lagging = IPsecPolicySelectorOutput(SERVICE, configmap({f"tcp_{SERVICE}_egress": (["10.1.0.0/24[tcp]"], ["10.2.0.3[tcp/18080]"])}), in_file, in_loaded)
     keyword, scenario = settled_keyword(monkeypatch, {"a": lagging})
     with patch(f"{ENFORCEMENT}.validate_equals_with_retry", wait_once), pytest.raises(KeywordException, match="not reached"):
-        keyword.wait_for_selectors(scenario, {"a": object()}, "10.2.0.3", None)
+        keyword.wait_for_selectors(scenario, {"a": object()}, ["10.2.0.3"], [])
 
 
 @pytest.mark.parametrize("where", ["configmap", "file", "loaded"])
@@ -234,4 +234,4 @@ def test_old_endpoint_lingering_anywhere_keeps_the_wait_pending(monkeypatch, whe
     output = IPsecPolicySelectorOutput(SERVICE, configmap(children), stale if where == "file" else text, stale if where == "loaded" else text)
     keyword, scenario = settled_keyword(monkeypatch, {"a": output})
     with patch(f"{ENFORCEMENT}.validate_equals_with_retry", wait_once), pytest.raises(KeywordException, match="not reached"):
-        keyword.wait_for_selectors(scenario, {"a": object()}, "10.2.0.4", "10.2.0.3")
+        keyword.wait_for_selectors(scenario, {"a": object()}, ["10.2.0.4"], ["10.2.0.3"])

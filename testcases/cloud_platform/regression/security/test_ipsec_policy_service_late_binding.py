@@ -88,13 +88,13 @@ def test_ipsec_policy_service_late_binding(request: FixtureRequest) -> None:
     get_logger().log_setup_step("Create an unrelated policy with an existing Service and wait for its selectors")
     unrelated = enforcement.create_scenario(request.addfinalizer, IPsecPolicyTrafficInput(image, client_node, server_node, "tcp", unrelated_port, family), True, exclusive)
     unrelated_address = unrelated.get_traffic().wait_for_endpoint()
-    unrelated_before = enforcement.wait_for_selectors(unrelated, node_connections, unrelated_address, None)
+    unrelated_before = enforcement.wait_for_selectors(unrelated, node_connections, [unrelated_address], [])
 
     get_logger().log_test_case_step("Create a policy for a Service that does not exist and verify no node publishes it")
     late = enforcement.create_deferred_scenario(request.addfinalizer, IPsecPolicyTrafficInput(image, client_node, server_node, "tcp", late_port, family), exclusive)
     late_traffic = late.get_traffic()
     validate_equals(late_traffic.get_policy_name() in policy_keywords.get_policy_snapshot(), True, "The policy of the absent Service was accepted")
-    for node, reading in enforcement.wait_for_selectors(late, node_connections, None, None).items():
+    for node, reading in enforcement.wait_for_selectors(late, node_connections, [], []).items():
         get_logger().log_info(f"Selectors on {node} before the Service exists: {reading}")
         validate_equals(reading.get_configmap_child_names(), [], f"ConfigMap children of the absent Service on {node}")
         validate_equals(reading.has_child_in_file(), False, f"Generated configuration child of the absent Service on {node}")
@@ -103,7 +103,7 @@ def test_ipsec_policy_service_late_binding(request: FixtureRequest) -> None:
     get_logger().log_test_case_step("Create the workloads and the Service and verify every node selects exactly its endpoint")
     first_address = enforcement.bind_service(late)
     first_selector = late_traffic.get_endpoint_selector(first_address)
-    for node, reading in enforcement.wait_for_selectors(late, node_connections, first_address, None).items():
+    for node, reading in enforcement.wait_for_selectors(late, node_connections, [first_address], []).items():
         get_logger().log_info(f"Selectors on {node} after the Service exists: {reading}")
         validate_equals(reading.get_configmap_endpoints(), [first_selector], f"ConfigMap endpoints of the Service on {node}")
 
@@ -123,7 +123,7 @@ def test_ipsec_policy_service_late_binding(request: FixtureRequest) -> None:
     get_logger().log_test_case_step("Delete the Service and verify the selectors disappear and both policies remain")
     policies_before = policy_keywords.get_policy_snapshot()
     late_traffic.delete_service()
-    for node, reading in enforcement.wait_for_selectors(late, node_connections, None, first_address).items():
+    for node, reading in enforcement.wait_for_selectors(late, node_connections, [], [first_address]).items():
         get_logger().log_info(f"Selectors on {node} after the Service is deleted: {reading}")
         validate_equals(reading.get_configmap_child_names(), [], f"ConfigMap children of the deleted Service on {node}")
     validate_equals(policy_keywords.get_policy_snapshot(), policies_before, "Both policies are unchanged after the Service is deleted")
@@ -133,14 +133,14 @@ def test_ipsec_policy_service_late_binding(request: FixtureRequest) -> None:
     second_address = late_traffic.create_service()
     validate_not_equals(second_address, first_address, "The recreated server has a new endpoint address")
     second_selector = late_traffic.get_endpoint_selector(second_address)
-    for node, reading in enforcement.wait_for_selectors(late, node_connections, second_address, first_address).items():
+    for node, reading in enforcement.wait_for_selectors(late, node_connections, [second_address], [first_address]).items():
         get_logger().log_info(f"Selectors on {node} after the endpoint is recreated: {reading}")
         validate_equals(reading.get_configmap_endpoints(), [second_selector], f"ConfigMap endpoints of the recreated Service on {node}")
 
     get_logger().log_test_case_step("Verify the traffic uses an installed tunnel again and the unrelated selectors are unchanged")
     second_evidence = enforcement.verify_selected_flow(late, client_connection, server_connection)
     get_logger().log_info(f"Recreated flow evidence: {second_evidence}")
-    for node, reading in enforcement.wait_for_selectors(unrelated, node_connections, unrelated_address, None).items():
+    for node, reading in enforcement.wait_for_selectors(unrelated, node_connections, [unrelated_address], []).items():
         validate_equals(reading.get_configmap_endpoints(), unrelated_before[node].get_configmap_endpoints(), f"ConfigMap endpoints of the unrelated Service on {node}")
         validate_equals(reading.get_configmap_child_names(), unrelated_before[node].get_configmap_child_names(), f"ConfigMap children of the unrelated Service on {node}")
     validate_equals(policy_keywords.get_policy_snapshot(), policies_before, "Both policies are unchanged after the Service is recreated")
