@@ -1,3 +1,5 @@
+import re
+
 from framework.exceptions.keyword_exception import KeywordException
 from framework.logging.automation_logger import get_logger
 from keywords.cloud_platform.system.helm.objects.system_helm_override_show_object import HelmOverrideShowObject
@@ -27,6 +29,7 @@ class SystemHelmOverrideShowOutput:
             self.helm_override_show.set_name(output_values["name"])
             self.helm_override_show.set_namespace(output_values["namespace"])
             self.helm_override_show.set_attributes(output_values["attributes"])
+            self.helm_override_show.set_enabled(self.is_enabled_attribute_true(output_values["attributes"]))
             self.helm_override_show.set_combined_overrides(output_values["combined_overrides"])
             self.helm_override_show.set_system_overrides(output_values["system_overrides"])
             self.helm_override_show.set_user_overrides(output_values["user_overrides"])
@@ -41,6 +44,18 @@ class SystemHelmOverrideShowOutput:
             HelmOverrideShowObject: The parsed helm override object.
         """
         return self.helm_override_show
+
+    @staticmethod
+    def is_enabled_attribute_true(attributes: str) -> bool:
+        """Check whether the 'attributes' cell of 'system helm-override-show' sets 'enabled: true'.
+
+        Args:
+            attributes (str): The attributes cell, for example 'enabled: true'.
+
+        Returns:
+            bool: True if the cell has an 'enabled' attribute that is true.
+        """
+        return re.search(r"(?mi)^\s*enabled:\s*true\s*$", attributes or "") is not None
 
     @staticmethod
     def is_valid_output(value: dict) -> bool:

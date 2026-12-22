@@ -14,7 +14,8 @@ class HelmOverrideShowObject:
         """
         self.name: str = None
         self.namespace: str = None
-        self.attributes: dict = None
+        self.attributes: str = None
+        self.enabled: bool = False
         self.combined_overrides: dict = None
         self.system_overrides: dict = None
         self.user_overrides: str = None
@@ -55,21 +56,21 @@ class HelmOverrideShowObject:
         """
         return self.namespace
 
-    def set_attributes(self, attributes: dict):
+    def set_attributes(self, attributes: str):
         """
         Sets the attributes for the Helm chart.
 
         Args:
-            attributes (dict): Attributes dictionary (e.g., {'enabled': True}).
+            attributes (str): Attributes as 'system helm-override-show' prints them (e.g., 'enabled: true').
         """
         self.attributes = attributes
 
-    def get_attributes(self) -> dict:
+    def get_attributes(self) -> str:
         """
         Gets the attributes for the Helm chart.
 
         Returns:
-            dict: Attributes dictionary.
+            str: Attributes as 'system helm-override-show' prints them (e.g., 'enabled: true').
         """
         return self.attributes
 
@@ -126,6 +127,22 @@ class HelmOverrideShowObject:
             str: User override values.
         """
         return self.user_overrides
+
+    def set_enabled(self, enabled: bool):
+        """Set whether the chart is enabled in its application.
+
+        Args:
+            enabled (bool): True if the chart's 'enabled' attribute is true.
+        """
+        self.enabled = enabled
+
+    def is_enabled(self) -> bool:
+        """Check whether the chart is enabled in its application.
+
+        Returns:
+            bool: True if the chart's 'enabled' attribute is true.
+        """
+        return self.enabled
 
     def user_overrides_match(self, desired: str) -> bool:
         """Compare the current user overrides against a desired YAML string.
