@@ -69,6 +69,22 @@ class OpenstackUserListKeywords(BaseKeyword):
 
         return "\n".join(output) if isinstance(output, list) else output
 
+    def get_user_password_expires_at(self, username: str) -> str:
+        """
+        Get the password expiry date of an OpenStack user.
+
+        Args:
+            username (str): The username or ID of the user.
+
+        Returns:
+            str: The password_expires_at value, 'None' when the password does not expire.
+        """
+        cmd = f"openstack user show {shlex.quote(username)} -f value -c password_expires_at"
+        output = self.ssh_connection.send(source_openrc(cmd))
+        self.validate_success_return_code(self.ssh_connection)
+        lines = [line.strip() for line in output if line.strip()] if isinstance(output, list) else [str(output).strip()]
+        return lines[-1] if lines else ""
+
     def delete_user(self, user_id: str) -> str:
         """
         Delete an OpenStack user by ID.

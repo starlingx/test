@@ -4,14 +4,22 @@ from config.configuration_manager import ConfigurationManager
 from config.lab.objects.lab_type_enum import LabTypeEnum
 from framework.logging.automation_logger import get_logger
 from framework.ssh.ssh_connection import SSHConnection
-from framework.validation.validation import validate_equals, validate_none, validate_not_equals, validate_not_none, validate_str_contains
+from framework.validation.validation import validate_equals, validate_equals_with_retry, validate_none, validate_not_equals, validate_not_none, validate_str_contains
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_add_keywords import DcManagerSubcloudAddKeywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_delete_keywords import DcManagerSubcloudDeleteKeywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_list_keywords import DcManagerSubcloudListKeywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_manager_keywords import DcManagerSubcloudManagerKeywords
 from keywords.cloud_platform.dcmanager.dcmanager_subcloud_show_keywords import DcManagerSubcloudShowKeywords
 from keywords.cloud_platform.dcmanager.objects.dcmanger_subcloud_list_availability_enum import DcManagerSubcloudListAvailabilityEnum
-from keywords.cloud_platform.dcmanager.rehoming_utils import perform_rehome_operation, sync_deployment_assets_between_system_controllers, verify_subcloud_healthy
+from keywords.cloud_platform.dcmanager.rehoming_utils import (
+    perform_rehome_operation,
+    sync_deployment_assets_between_system_controllers,
+    verify_hwmon_service_enabled,
+    verify_registry_pull_secrets_match_sysinv_password,
+    verify_service_users_have_no_password_expiry,
+    verify_subcloud_endpoints_in_sync,
+    verify_subcloud_healthy,
+)
 from keywords.cloud_platform.dcmanager.subcloud_picker_keywords import SubcloudPickerKeywords
 from keywords.cloud_platform.fault_management.alarms.alarm_list_keywords import AlarmListKeywords
 from keywords.cloud_platform.fault_management.fm_client_cli.fm_client_cli_keywords import FaultManagementClientCLIKeywords
@@ -24,7 +32,6 @@ from keywords.cloud_platform.system.host.system_host_route_keywords import Syste
 from keywords.cloud_platform.system.host.system_host_swact_keywords import SystemHostSwactKeywords
 from keywords.cloud_platform.version_info.cloud_platform_version_manager import CloudPlatformVersionManagerClass
 from keywords.k8s.pods.kubectl_get_pods_keywords import KubectlGetPodsKeywords
-
 
 # --- Helper Functions ---
 
@@ -82,6 +89,47 @@ def validate_updated_host_route(ssh_connection: SSHConnection, subcloud_ssh: SSH
     validate_equals(oam_floating_address_after_rehome, oam_floating_address_destination, "System controller OAM floating address on subcloud should match destination system controller after rehoming")
 
 
+def validate_post_rehome_state(origin_ssh: SSHConnection, destination_ssh: SSHConnection, subcloud_ssh: SSHConnection, subcloud_name: str) -> None:
+    """Validate state a rehome can leave broken while still reporting success.
+
+    Each check guards against a rehome that completed but left the subcloud unhealthy:
+        - IPSec services and hw-mon were left unhealthy after a rehome.
+        - Sync endpoints stayed out-of-sync, for example platform after a rehome back to
+          the previous system controller, which the aggregate sync status cannot show for
+          subclouds on an older release.
+        - A host route to the subcloud was left behind on the previous system controller.
+        - Service user passwords were left with an expiry date and expired months later.
+        - Registry pull secrets kept the old sysinv password, so pods could not pull images.
+
+    Args:
+        origin_ssh (SSHConnection): SSH connection to the system controller that owned the subcloud.
+        destination_ssh (SSHConnection): SSH connection to the system controller that owns the subcloud now.
+        subcloud_ssh (SSHConnection): SSH connection to the subcloud.
+        subcloud_name (str): Name of the subcloud.
+    """
+    get_logger().log_info(f"Validating IPSec services and hw-mon on subcloud {subcloud_name}")
+    HealthKeywords(subcloud_ssh).validate_service_health()
+    verify_hwmon_service_enabled(subcloud_ssh)
+
+    get_logger().log_info(f"Validating sync endpoints of subcloud {subcloud_name}")
+    verify_subcloud_endpoints_in_sync(destination_ssh, subcloud_name)
+
+    get_logger().log_info(f"Validating the origin system controller has no host route left for subcloud {subcloud_name}")
+    mgmt_subnet = DcManagerSubcloudShowKeywords(destination_ssh).get_dcmanager_subcloud_show(subcloud_name).get_management_network()
+    origin_host_name = SystemHostListKeywords(origin_ssh).get_active_controller().get_host_name()
+    validate_equals_with_retry(
+        lambda: mgmt_subnet in SystemHostRouteKeywords(origin_ssh).get_system_host_route_list_networks(origin_host_name),
+        False,
+        f"Origin system controller should have no host route for management subnet {mgmt_subnet}",
+    )
+
+    get_logger().log_info(f"Validating service user password expiry on subcloud {subcloud_name}")
+    subcloud_version = DcManagerSubcloudShowKeywords(destination_ssh).get_dcmanager_subcloud_show(subcloud_name).get_dcmanager_subcloud_show_object().get_software_version()
+    verify_service_users_have_no_password_expiry(subcloud_ssh, subcloud_version)
+
+    get_logger().log_info(f"Validating registry pull secrets on subcloud {subcloud_name}")
+    verify_registry_pull_secrets_match_sysinv_password(subcloud_ssh)
+
 
 # --- Single Subcloud Test Cases ---
 
@@ -128,7 +176,6 @@ def test_rehome_single_duplex_subcloud_n_release():
     # Destination is whichever cloud is NOT the origin (compare by host IP, not object identity)
     destination_system_controller_ssh = cloud_b_ssh if origin_system_controller_ssh.host == cloud_a_ssh.host else cloud_a_ssh
 
-
     subcloud_ssh = LabConnectionKeywords().get_subcloud_ssh(subcloud_name)
     SystemHostSwactKeywords(subcloud_ssh).ensure_duplex_subcloud_c0_is_active(subcloud_name)
 
@@ -152,7 +199,9 @@ def test_rehome_single_duplex_subcloud_n_release():
 
     # Validate after rehome
     get_logger().log_info(f"Validating subcloud {subcloud_name} is healthy after rehome")
+    # The aggregate sync status is checked per endpoint in validate_post_rehome_state.
     verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
+    validate_post_rehome_state(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_ssh, subcloud_name)
 
     get_logger().log_info("Validating updated host route and floating addresses after rehome")
     validate_updated_host_route(destination_system_controller_ssh, subcloud_ssh, subcloud_name, mgmt_floating_address_before_rehome, oam_floating_address_before_rehome)
@@ -220,7 +269,9 @@ def test_rehome_single_simplex_subcloud_n_release():
 
     # Post-rehome validation
     get_logger().log_info("Validating subcloud health and counting pods after rehoming")
+    # The aggregate sync status is checked per endpoint in validate_post_rehome_state.
     verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
+    validate_post_rehome_state(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_ssh, subcloud_name)
     pods_after_rehome = count_pods_on_subcloud(subcloud_ssh)
     validate_equals(pods_before_rehome, pods_after_rehome, "Pod count should remain consistent after rehoming")
 
@@ -282,7 +333,9 @@ def test_rehome_single_duplex_subcloud_n_minus_1_release():
     perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values, release=str(CloudPlatformVersionManagerClass().get_last_major_release()))
 
     get_logger().log_info(f"Validating subcloud {subcloud_name} is healthy after rehome")
+    # The aggregate sync status is checked per endpoint in validate_post_rehome_state.
     verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
+    validate_post_rehome_state(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_ssh, subcloud_name)
 
     get_logger().log_info("Validating updated host route and floating addresses after rehome")
     validate_updated_host_route(destination_system_controller_ssh, subcloud_ssh, subcloud_name, mgmt_floating_address_before_rehome, oam_floating_address_before_rehome)
@@ -342,7 +395,9 @@ def test_rehome_single_simplex_subcloud_n_minus_1_release():
     perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values, release=str(CloudPlatformVersionManagerClass().get_last_major_release()))
 
     get_logger().log_info("Validating subcloud health and counting pods after rehoming")
+    # The aggregate sync status is checked per endpoint in validate_post_rehome_state.
     verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
+    validate_post_rehome_state(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_ssh, subcloud_name)
     pods_after_rehome = count_pods_on_subcloud(subcloud_ssh)
     validate_equals(pods_before_rehome, pods_after_rehome, "Pod count should remain consistent after rehoming")
 
@@ -404,11 +459,9 @@ def test_rehome_single_duplex_subcloud_n_minus_2_release():
     perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values, release=str(CloudPlatformVersionManagerClass().get_second_last_major_release()))
 
     get_logger().log_info(f"Validating subcloud {subcloud_name} is healthy after rehome")
+    # The aggregate sync status is checked per endpoint in validate_post_rehome_state.
     verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
-
-    # verify_subcloud_healthy above only inspects the system controller's view of the
-    # subcloud. Check the subcloud's own IPSec services, which the rehome re-establishes.
-    HealthKeywords(subcloud_ssh).validate_service_health()
+    validate_post_rehome_state(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_ssh, subcloud_name)
 
     get_logger().log_info("Validating updated host route and floating addresses after rehome")
     validate_updated_host_route(destination_system_controller_ssh, subcloud_ssh, subcloud_name, mgmt_floating_address_before_rehome, oam_floating_address_before_rehome)
@@ -468,14 +521,70 @@ def test_rehome_single_simplex_subcloud_n_minus_2_release():
     perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values, release=str(CloudPlatformVersionManagerClass().get_second_last_major_release()))
 
     get_logger().log_info("Validating subcloud health and counting pods after rehoming")
+    # The aggregate sync status is checked per endpoint in validate_post_rehome_state.
     verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
-
-    # verify_subcloud_healthy above only inspects the system controller's view of the
-    # subcloud. Check the subcloud's own IPSec services, which the rehome re-establishes.
-    HealthKeywords(subcloud_ssh).validate_service_health()
+    validate_post_rehome_state(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_ssh, subcloud_name)
 
     pods_after_rehome = count_pods_on_subcloud(subcloud_ssh)
     validate_equals(pods_before_rehome, pods_after_rehome, "Pod count should remain consistent after rehoming")
+
+
+@mark.p2
+@mark.subcloud_lab_is_simplex
+@mark.lab_has_secondary_system_controller
+def test_rehome_simplex_subcloud_back_to_origin_immediately():
+    """
+    Verify a simplex subcloud rehomed back to its previous system controller right away reaches in-sync.
+
+    A previous defect left a subcloud out-of-sync indefinitely when it was rehomed back less
+    than about an hour after the previous rehome: a cached keystone token, invalidated by the
+    first rehome, broke the certificate update of the second one. The subcloud is validated
+    after the first rehome, and the rehome back is then always driven, even if the subcloud is
+    already in-sync, so a subcloud that stays stuck after the rehome back fails the test.
+
+    Prerequisites:
+        - A healthy simplex subcloud running N release must be online.
+        - A secondary system controller.
+
+    Test Steps:
+        1. Rehome the subcloud to the other system controller
+        2. Validate the subcloud state on that system controller
+        3. Immediately rehome the subcloud back to its original system controller
+        4. Validate the subcloud state on the original system controller
+    """
+    cloud_a_ssh = LabConnectionKeywords().get_active_controller_ssh()
+    cloud_b_ssh = LabConnectionKeywords().get_secondary_active_controller_ssh()
+
+    get_logger().log_info("Selecting healthy simplex subcloud for a rehome and an immediate rehome back")
+    origin_system_controller_ssh, result = SubcloudPickerKeywords.pick_with_fallback(
+        availability=DcManagerSubcloudListAvailabilityEnum.ONLINE,
+        load="N",
+        lab_type=LabTypeEnum.SIMPLEX,
+    )
+    subcloud_name = result.get_name()
+
+    # Destination is whichever cloud is NOT the origin (compare by host IP, not object identity)
+    destination_system_controller_ssh = cloud_b_ssh if origin_system_controller_ssh.host == cloud_a_ssh.host else cloud_a_ssh
+
+    subcloud_ssh = LabConnectionKeywords().get_subcloud_ssh(subcloud_name)
+
+    deployment_assets_config = ConfigurationManager.get_deployment_assets_config()
+    subcloud_bootstrap_values = deployment_assets_config.get_subcloud_deployment_assets(subcloud_name).get_bootstrap_file()
+    subcloud_install_values = deployment_assets_config.get_subcloud_deployment_assets(subcloud_name).get_install_file()
+
+    get_logger().log_test_case_step(f"Rehome subcloud {subcloud_name} to the other system controller")
+    perform_rehome_operation(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values)
+
+    get_logger().log_test_case_step(f"Validate subcloud {subcloud_name} state after the first rehome")
+    verify_subcloud_healthy(destination_system_controller_ssh, subcloud_name, check_sync=False)
+    validate_post_rehome_state(origin_system_controller_ssh, destination_system_controller_ssh, subcloud_ssh, subcloud_name)
+
+    get_logger().log_test_case_step(f"Rehome subcloud {subcloud_name} back to its original system controller")
+    perform_rehome_operation(destination_system_controller_ssh, origin_system_controller_ssh, subcloud_name, subcloud_bootstrap_values, subcloud_install_values)
+
+    get_logger().log_test_case_step(f"Validate subcloud {subcloud_name} state after the rehome back")
+    verify_subcloud_healthy(origin_system_controller_ssh, subcloud_name, check_sync=False)
+    validate_post_rehome_state(destination_system_controller_ssh, origin_system_controller_ssh, subcloud_ssh, subcloud_name)
 
 
 # --- Negative Test Cases ---
