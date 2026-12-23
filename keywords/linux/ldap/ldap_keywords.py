@@ -1,5 +1,6 @@
 """Keywords for LDAP user management via manage_local_ldap_account.yml playbook."""
 
+import shlex
 import time
 
 from config.configuration_manager import ConfigurationManager
@@ -23,6 +24,7 @@ class LdapKeywords(BaseKeyword):
     PLAYBOOK_PATH = "/usr/share/ansible/stx-ansible/playbooks/manage_local_ldap_account.yml"
     INVENTORY_PATH = "secure-inventory"
     USER_BASE_DN = "ou=People,dc=cgcs,dc=local"
+    GROUP_BASE_DN = "ou=Group,dc=cgcs,dc=local"
     BIND_DN = "CN=ldapadmin,DC=cgcs,DC=local"
 
     def __init__(self, ssh_connection: SSHConnection, ansible_password: str) -> None:
@@ -226,23 +228,62 @@ class LdapKeywords(BaseKeyword):
         ]
         self.ssh_connection.send_expect_prompts(cmd, prompts, command_timeout=120)
 
+    def group_exists_in_ldap(self, group_name: str) -> bool:
+        """Check if an LDAP group entry exists in the directory.
+
+        Args:
+            group_name (str): LDAP group name (cn) to check.
+
+        Returns:
+            bool: True if the group exists in the LDAP directory.
+        """
+        ldap_admin_pw = KeyringKeywords(self.ssh_connection).get_keyring(service="ldap", identifier="ldapadmin")
+        cmd = f"ldapsearch -x -D '{self.BIND_DN}' -w '{ldap_admin_pw}' -b '{self.GROUP_BASE_DN}' '(&(objectClass=posixGroup)(cn={shlex.quote(group_name)}))' dn 2>/dev/null | grep -q 'dn:'"
+        self.ssh_connection.send(cmd)
+        exists = self.ssh_connection.get_return_code() == 0
+        get_logger().log_info(f"LDAP group '{group_name}' exists in directory: {exists}")
+        return exists
+
+    def is_user_in_group(self, username: str, group_name: str) -> bool:
+        """Check if an LDAP user is already a member of a group.
+
+        Args:
+            username (str): LDAP username (memberUid) to check.
+            group_name (str): LDAP group name (cn).
+
+        Returns:
+            bool: True if the user is a member of the group.
+        """
+        ldap_admin_pw = KeyringKeywords(self.ssh_connection).get_keyring(service="ldap", identifier="ldapadmin")
+        cmd = f"ldapsearch -x -D '{self.BIND_DN}' -w '{ldap_admin_pw}' -b '{self.GROUP_BASE_DN}' '(&(objectClass=posixGroup)(cn={shlex.quote(group_name)})(memberUid={shlex.quote(username)}))' dn 2>/dev/null | grep -q 'dn:'"
+        self.ssh_connection.send(cmd)
+        is_member = self.ssh_connection.get_return_code() == 0
+        get_logger().log_info(f"LDAP user '{username}' is member of group '{group_name}': {is_member}")
+        return is_member
+
     def create_group(self, group_name: str) -> None:
-        """Create an LDAP group via sudo ldapaddgroup.
+        """Create an LDAP group via sudo ldapaddgroup if it does not already exist.
 
         Args:
             group_name (str): Group name to create.
         """
+        if self.group_exists_in_ldap(group_name):
+            get_logger().log_info(f"LDAP group '{group_name}' already exists, skipping creation")
+            return
         get_logger().log_info(f"Creating LDAP group: {group_name}")
         self.ssh_connection.send_as_sudo(f"ldapaddgroup {group_name}")
         self.validate_success_return_code(self.ssh_connection)
 
     def add_user_to_group(self, username: str, group_name: str) -> None:
-        """Add an LDAP user to a group via sudo ldapaddusertogroup.
+        """Add an LDAP user to a group via sudo ldapaddusertogroup if not already a member.
 
         Args:
             username (str): Username to add.
             group_name (str): Group to add the user to.
         """
+        if self.is_user_in_group(username, group_name):
+            get_logger().log_info(f"LDAP user '{username}' is already in group '{group_name}', skipping")
+            return
         get_logger().log_info(f"Adding LDAP user {username} to group {group_name}")
         self.ssh_connection.send_as_sudo(f"ldapaddusertogroup {username} {group_name}")
         self.validate_success_return_code(self.ssh_connection)
