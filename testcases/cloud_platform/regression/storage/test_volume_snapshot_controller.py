@@ -34,6 +34,8 @@ VERSION_COMPARISON_LIST = {
     "1.33": "snapshot-controller:v8.1.0",
     "1.34": "snapshot-controller:v8.1.0",
     "1.35": "snapshot-controller:v8.1.0",
+    "1.36": "snapshot-controller:v8.6.0",
+    "1.37": "snapshot-controller:v8.6.0",
 }
 
 REMOTE_HOME = "/home/sysadmin"
